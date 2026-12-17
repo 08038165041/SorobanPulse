@@ -675,3 +675,6 @@ conditions.
 
 <!-- handsoff-issue-1692 -->
 - #1692: [Fix] Preserve timestamp precision through query cursors and filters
+
+<!-- handsoff-issue-1693 -->
+- #1693: [Fix] Escape user search terms before building contract and event filters
