@@ -675,3 +675,6 @@ conditions.
 
 <!-- handsoff-issue-1704 -->
 - #1704: [Fix] Make empty-page pagination metadata match the requested cursor
+
+<!-- handsoff-issue-1705 -->
+- #1705: [Fix] Emit empty time-series buckets consistently for sparse event windows
