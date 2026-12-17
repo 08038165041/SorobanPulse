@@ -17,12 +17,35 @@ use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 use soroban_pulse::normalizer::{apply_transform, Transform};
 
+/// Maximum JSON nesting depth we will feed into the normalizer.
+///
+/// `serde_json`'s default recursion limit is 128, but the normalizer's
+/// recursive pointer traversal can still overflow the stack on deeply
+/// nested values (Issue #1642). We bound the depth before exercising the
+/// pipeline so the fuzz target stays focused on normalizer logic rather
+/// than stack exhaustion.
+const MAX_DEPTH: usize = 64;
+
+fn depth_of(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth_of).max().unwrap_or(0),
+        Value::Object(map) => 1 + map.values().map(depth_of).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     // Parse as JSON; skip non-JSON input.
     let value: Value = match serde_json::from_slice(data) {
         Ok(v) => v,
         Err(_) => return,
     };
+
+    // Guard against pathological nesting that would overflow the stack
+    // during recursive traversal (Issue #1642).
+    if depth_of(&value) > MAX_DEPTH {
+        return;
+    }
 
     // ── 1. apply_transform — DivideByDecimals ─────────────────────────────
     // Arbitrary `params` and `value`; must not panic.

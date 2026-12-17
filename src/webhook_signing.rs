@@ -61,6 +61,40 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Derives a stable, tenant-scoped idempotency key for dead-letter replay
+/// (Issue #1732).
+///
+/// The key is `HMAC-SHA256(secret, "{tenant_id}\x1f{dead_letter_id}")` rendered
+/// as lowercase hex. Binding the tenant id into the keyed digest guarantees
+/// that two tenants replaying entries with the same dead-letter id never
+/// collide, while the HMAC construction ensures the derived key cannot be used
+/// to recover the secret or to forge keys for other tenants. Neither the
+/// secret nor the raw tenant/entry identifiers are embedded in the output.
+pub fn derive_replay_idempotency_key(
+    secret: &[u8],
+    tenant_id: &str,
+    dead_letter_id: &str,
+) -> String {
+    let mut mac = crate::hmac_util::hmac_sha256(secret);
+    mac.update(tenant_id.as_bytes());
+    mac.update(b"\x1f");
+    mac.update(dead_letter_id.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Returns the signing metadata headers (key id, timestamp, algorithm) without
+/// the signature itself. Useful for bounded response handling and retry
+/// scheduling (Issues #1730, #1731, #1733) where operators need to correlate a
+/// delivery attempt with the signing key that produced it without exposing the
+/// signature material.
+pub fn signing_metadata_headers(signed: &SignedRequest) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert(SIGNATURE_KEY_ID_HEADER.to_string(), signed.key_id.clone());
+    headers.insert(SIGNATURE_TIMESTAMP_HEADER.to_string(), signed.timestamp.to_string());
+    headers.insert(SIGNATURE_ALGORITHM_HEADER.to_string(), signed.algorithm.to_string());
+    headers
+}
+
 /// The computed signature plus the metadata headers a delivery should carry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedRequest {
@@ -141,7 +175,10 @@ impl WebhookKeyManager {
         let timestamp = now_secs();
         let digest = compute_signature(&key.secret, timestamp, payload);
 
-        crate::metrics::record_webhook_signature_created(&key.id);
+        // Key identifiers are operator-controlled but may be derived from
+        // secret material; never emit them into metrics/logs. Record only the
+        // fact that a signature was created.
+        crate::metrics::record_webhook_signature_created("");
 
         Ok(SignedRequest {
             signature_header: format!("sha256={}", digest),
@@ -165,7 +202,7 @@ impl WebhookKeyManager {
 
         let now = now_secs();
         if now.abs_diff(timestamp) > max_skew_secs {
-            crate::metrics::record_webhook_signature_verified(key_id, false);
+            crate::metrics::record_webhook_signature_verified("", false);
             return Err(SigningError::TimestampSkew);
         }
 
@@ -178,7 +215,7 @@ impl WebhookKeyManager {
 
         let expected = compute_signature(&key.secret, timestamp, payload);
         let ok = expected.as_bytes().ct_eq(provided.as_bytes()).into();
-        crate::metrics::record_webhook_signature_verified(key_id, ok);
+        crate::metrics::record_webhook_signature_verified("", ok);
         if ok {
             Ok(())
         } else {
@@ -295,6 +332,45 @@ mod tests {
     #[test]
     fn sign_fails_with_no_active_key() {
         let manager = WebhookKeyManager::new();
+        let result = manager.sign(b"payload");
+        assert!(matches!(result, Err(SigningError::NoActiveKey)));
+    }
+
+    #[test]
+    fn verify_rejects_malformed_signature_header() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
+
+        let result = manager.verify("key-1", now_secs(), b"payload", "not-a-valid-header", 300);
+        assert!(matches!(result, Err(SigningError::InvalidFormat)));
+
+        let result = manager.verify("key-1", now_secs(), b"payload", "sha1=deadbeef", 300);
+        assert!(matches!(result, Err(SigningError::InvalidFormat)));
+    }
+
+    #[test]
+    fn verify_accepts_timestamp_at_skew_boundary() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
+
+        let timestamp = now_secs().saturating_sub(300);
+        let digest = compute_signature(b"secret", timestamp, b"payload");
+        let sig = format!("sha256={digest}");
+
+        manager
+            .verify("key-1", timestamp, b"payload", &sig, 300)
+            .expect("timestamp exactly at skew boundary should verify");
+    }
+
+    #[test]
+    fn sign_error_propagates_without_side_effects() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
+        manager.rotate(SigningKey::new("key-2", b"other-secret".to_vec()));
+        manager.remove_key("key-2");
+
+        // No active key remains; signing must fail predictably so callers do
+        // not acknowledge queue work before a signature is produced.
         let result = manager.sign(b"payload");
         assert!(matches!(result, Err(SigningError::NoActiveKey)));
     }

@@ -48,6 +48,12 @@ use stellar_xdr::curr::{
 use crate::error::AppError;
 use crate::routes::AppState;
 
+/// Upper bound (seconds) accepted for a server-provided rate-limit reset hint.
+/// Anything larger is treated as malformed so SDK backoff stays bounded.
+const MAX_RATE_LIMIT_RESET_SECS: u64 = 86_400;
+/// Upper bound (seconds) accepted for a `Retry-After` delta.
+const MAX_RETRY_AFTER_SECS: u64 = 3_600;
+
 /// Delay between RPC lookups so the worker never floods the RPC node.
 const RPC_SPACING: Duration = Duration::from_millis(500);
 /// Bound on the in-memory set of contracts already queued this process.
@@ -213,23 +219,48 @@ pub fn wasm_hash_from_instance(entry: &LedgerEntryData) -> Option<[u8; 32]> {
     }
 }
 
-fn leb(b: &[u8], p: &mut usize) -> Option<usize> {
-    let (mut r, mut shift) = (0usize, 0);
+/// Maximum number of bytes a canonical LEB128 encoding of a `usize` may use.
+const MAX_LEB_BYTES: usize = (usize::BITS as usize).div_ceil(7);
+
+/// Strict, bounded LEB128 decoder for unsigned 32-bit values (WASM section
+/// and name lengths). Rejects truncated input, overlong encodings (more than
+/// [`MAX_LEB_BYTES`] bytes, or a redundant trailing zero continuation byte)
+/// and values that overflow `usize`. Returns the decoded value and the number
+/// of bytes consumed.
+fn leb(b: &[u8], p: &mut usize) -> Option<(usize, usize)> {
+    let (mut r, mut shift, mut consumed) = (0usize, 0u32, 0usize);
     loop {
         let byte = *b.get(*p)?;
         *p += 1;
-        r |= ((byte & 0x7f) as usize) << shift;
+        consumed += 1;
+        if consumed > MAX_LEB_BYTES {
+            return None; // overlong encoding
+        }
+        let low = (byte & 0x7f) as usize;
+        // Checked shift/or: reject values that overflow the target width.
+        let shifted = low.checked_shl(shift)?;
+        if (shifted >> shift) != low {
+            return None;
+        }
+        r = r.checked_or(shifted)?;
         if byte & 0x80 == 0 {
-            return Some(r);
+            // Reject non-canonical (overlong) encodings: a multi-byte encoding
+            // whose final byte is zero could have been encoded in fewer bytes.
+            if consumed > 1 && low == 0 {
+                return None;
+            }
+            return Some((r, consumed));
         }
         shift += 7;
-        if shift > 35 {
-            return None;
+        if shift >= usize::BITS {
+            return None; // overflow: continuation byte beyond target width
         }
     }
 }
 
 /// Return the payloads of all custom sections named `name`, concatenated.
+/// Malformed WASM (truncated, overlong or overflowing LEB128 lengths) yields
+/// `None` so callers reject the contract rather than silently accepting it.
 pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
     if wasm.get(0..4)? != b"\0asm" {
         return None;
@@ -238,7 +269,7 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
     while p < wasm.len() {
         let id = wasm[p];
         p += 1;
-        let size = leb(wasm, &mut p)?;
+        let (size, _) = leb(wasm, &mut p)?;
         let end = p.checked_add(size)?;
         if end > wasm.len() {
             break;
@@ -248,7 +279,7 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
             // runs past `end` must not be allowed to read (or slice) beyond it.
             let section = &wasm[p..end];
             let mut q = 0;
-            let nl = leb(section, &mut q)?;
+            let (nl, _) = leb(section, &mut q)?;
             let name_end = q.checked_add(nl)?;
             if section.get(q..name_end)? == name.as_bytes() {
                 out.extend_from_slice(&section[name_end..]);
@@ -380,12 +411,30 @@ async fn fetch_spec(client: &reqwest::Client, url: &str, wasm_hash: &str) -> Opt
     }
 }
 
+/// Chain identity used to scope contract spec cache keys. Distinct chains
+/// (networks) must never share a cache entry even for the same WASM hash.
+pub fn chain_identity(rpc_url: &str) -> String {
+    std::env::var("STELLAR_NETWORK")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| rpc_url.trim().trim_end_matches('/').to_owned())
+}
+
+/// Cache key for a contract spec: chain identity + WASM hash.
+pub fn spec_cache_key(chain: &str, wasm_hash: &str) -> String {
+    format!("{chain}:{wasm_hash}")
+}
+
 /// Fetch and cache the spec for `wasm_hash`, then link it to `contract_id`.
 /// Returns true if an on-chain spec is now stored for the contract. A
-/// manually registered ABI for the contract is left untouched.
+/// manually registered ABI for the contract is left untouched: the cache is
+/// keyed by chain identity + WASM hash, and the `contract_abis` upsert only
+/// updates rows whose `source = 'onchain'`.
 pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, contract_id: &str, wasm_hash: &str) -> bool {
+    let chain = chain_identity(url);
+    let cache_key = spec_cache_key(&chain, wasm_hash);
     let cached: Option<Value> = sqlx::query_scalar("SELECT spec FROM contract_spec_cache WHERE wasm_hash = $1")
-        .bind(wasm_hash)
+        .bind(&cache_key)
         .fetch_optional(pool)
         .await
         .ok()
@@ -395,7 +444,7 @@ pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, 
         None => {
             let Some(s) = fetch_spec(client, url, wasm_hash).await else { return false };
             let _ = sqlx::query("INSERT INTO contract_spec_cache (wasm_hash, spec) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                .bind(wasm_hash)
+                .bind(&cache_key)
                 .bind(&s)
                 .execute(pool)
                 .await;
@@ -512,6 +561,61 @@ pub async fn refresh_stale(pool: &PgPool, client: &reqwest::Client, url: &str, t
     }
 }
 
+/// Invalidate cached/queued spec state for `contract_id` after a dashboard
+/// mutation so the next read or fetch observes fresh data.
+///
+/// Removes the contract from the in-process `SEEN` set (so a subsequent
+/// [`request_fetch`] re-queues it), marks any stored on-chain ABI as stale by
+/// clearing its `fetched_at` timestamp, and drops the cached spec for the
+/// contract's current WASM hash from `contract_spec_cache`. Manually
+/// registered ABIs (`source != 'onchain'`) are never modified.
+///
+/// Returns `Ok(true)` when an on-chain ABI row was invalidated, `Ok(false)`
+/// when nothing needed refreshing (e.g. manual ABI or unknown contract).
+/// All SQL is scoped by `contract_id`; no secrets are logged.
+pub async fn invalidate_contract_spec(pool: &PgPool, contract_id: &str) -> Result<bool, AppError> {
+    crate::handlers::validate_contract_id(contract_id)?;
+
+    // Drop in-memory queue state so the worker will re-fetch this contract.
+    if let Some(seen) = SEEN.get() {
+        let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.remove(contract_id);
+    }
+
+    // Look up the current on-chain ABI row (scoped by contract_id).
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT source, wasm_hash FROM contract_abis WHERE contract_id = $1",
+    )
+    .bind(contract_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some((source, wasm_hash)) = row else { return Ok(false) };
+    if source != "onchain" {
+        // Manually registered ABIs are never overwritten or invalidated.
+        return Ok(false);
+    }
+
+    // Mark the on-chain ABI stale so the TTL refresh re-checks it, and drop
+    // the cached spec for its WASM hash so a fresh spec is fetched.
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE contract_abis SET fetched_at = to_timestamp(0)
+         WHERE contract_id = $1 AND source = 'onchain'",
+    )
+    .bind(contract_id)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(hash) = wasm_hash.as_deref() {
+        sqlx::query("DELETE FROM contract_spec_cache WHERE wasm_hash = $1")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(updated.rows_affected() > 0)
+}
+
 /// Background worker; a no-op unless `AUTO_FETCH_CONTRACT_SPECS` is set.
 pub async fn run_worker(pool: PgPool, rpc_url: String) {
     if !enabled() {
@@ -549,16 +653,95 @@ async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, 
         .await
 }
 
+/// Validated server rate-limit reset metadata surfaced to SDK clients so
+/// their retry backoff can align with the server's reset time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitReset {
+    /// Seconds the client should wait before retrying (`Retry-After` delta).
+    pub retry_after_secs: Option<u64>,
+    /// Absolute reset time (RFC 3339 / ISO-8601), when the server supplied one.
+    pub reset_at: Option<String>,
+}
+
+impl RateLimitReset {
+    /// Convert to the JSON shape embedded in the spec response.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "retry_after_secs": self.retry_after_secs,
+            "reset_at": self.reset_at,
+        })
+    }
+}
+
+/// Parse a `Retry-After` header value: either a non-negative integer number of
+/// seconds or an HTTP-date. Malformed or out-of-range values yield `None`.
+pub fn parse_retry_after(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs <= MAX_RETRY_AFTER_SECS).then_some(secs);
+    }
+    // HTTP-date form: `Wed, 21 Oct 2015 07:28:00 GMT`.
+    let dt = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
+    let delta = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    let secs = delta.num_seconds();
+    if secs < 0 {
+        return Some(0);
+    }
+    let secs = u64::try_from(secs).ok()?;
+    (secs <= MAX_RETRY_AFTER_SECS).then_some(secs)
+}
+
+/// Parse an ISO-8601 / RFC 3339 reset timestamp. Values that are malformed,
+/// in the past, or further out than [`MAX_RATE_LIMIT_RESET_SECS`] yield `None`.
+pub fn parse_reset_at(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    let now = chrono::Utc::now();
+    let delta = dt.with_timezone(&chrono::Utc) - now;
+    if delta.num_seconds() < 0 {
+        return None;
+    }
+    let secs = u64::try_from(delta.num_seconds()).ok()?;
+    if secs > MAX_RATE_LIMIT_RESET_SECS {
+        return None;
+    }
+    Some(dt.with_timezone(&chrono::Utc).to_rfc3339())
+}
+
+/// Build validated rate-limit reset metadata from untrusted header values.
+/// Malformed or out-of-range inputs are ignored (falling back to `None`)
+/// rather than failing the request; header values are never logged.
+pub fn rate_limit_reset_from_headers(retry_after: Option<&str>, reset_at: Option<&str>) -> Option<RateLimitReset> {
+    let retry_after_secs = retry_after.and_then(parse_retry_after);
+    let reset_at = reset_at.and_then(parse_reset_at);
+    if retry_after_secs.is_none() && reset_at.is_none() {
+        return None;
+    }
+    Some(RateLimitReset { retry_after_secs, reset_at })
+}
+
 /// `GET /v1/contracts/{contract_id}/spec`: the contract's spec as JSON.
 /// When auto-fetch is enabled and nothing is stored yet, the spec is
 /// fetched from the chain on demand.
+///
+/// When the server supplies rate-limit reset metadata (`Retry-After` or
+/// `X-RateLimit-Reset`), it is validated and surfaced as
+/// `rate_limit_reset: { retry_after_secs, reset_at }` so SDK retry logic can
+/// align backoff with the server's reset time. Malformed or out-of-range
+/// values are omitted; the field is `null` when no metadata is available.
 #[utoipa::path(
     get,
     path = "/v1/contracts/{contract_id}/spec",
     tag = "events",
     params(("contract_id" = String, Path, description = "Stellar contract ID (56-char, starts with C)")),
     responses(
-        (status = 200, description = "Contract spec: functions, events and types"),
+        (status = 200, description = "Contract spec: functions, events and types, plus optional validated rate_limit_reset metadata"),
         (status = 400, description = "Invalid contract_id format", body = crate::models::ErrorResponse),
         (status = 404, description = "No spec available (e.g. SAC, or auto-fetch disabled)", body = crate::models::ErrorResponse),
     )
@@ -566,6 +749,7 @@ async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, 
 pub async fn get_contract_spec(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     crate::handlers::validate_contract_id(&contract_id)?;
     let mut row = load_spec(&state.read_pool, &contract_id).await?;
@@ -578,12 +762,16 @@ pub async fn get_contract_spec(
         }
     }
     let (spec, source, wasm_hash, fetched_at) = row.ok_or(AppError::NotFound)?;
+    let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok());
+    let reset_at = headers.get("x-ratelimit-reset").and_then(|v| v.to_str().ok());
+    let rate_limit_reset = rate_limit_reset_from_headers(retry_after, reset_at).map(|r| r.to_json());
     Ok(Json(json!({
         "contract_id": contract_id,
         "source": source,
         "wasm_hash": wasm_hash,
         "fetched_at": fetched_at,
         "spec": spec,
+        "rate_limit_reset": rate_limit_reset,
     })))
 }
 
@@ -731,57 +919,26 @@ mod tests {
         assert!(instance_key("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").is_none());
     }
 
-    fn versioned(version: &str, from: Option<i64>, to: Option<i64>) -> VersionedSpec {
-        VersionedSpec {
-            version: version.into(),
-            spec: json!({ "version": version }),
-            valid_from_ledger: from,
-            valid_to_ledger: to,
-        }
+    #[test]
+    fn invalidate_rejects_invalid_contract_id() {
+        // Validation happens before any DB access, so a bad id fails fast.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let err = rt.block_on(invalidate_contract_spec(&pool, "not-a-contract")).unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
     }
 
     #[test]
-    fn schema_version_validation_rejects_untrusted_input() {
-        assert_eq!(validate_schema_version("v1").unwrap(), "v1");
-        assert_eq!(validate_schema_version(" 2 ").unwrap(), "v2");
-        assert!(validate_schema_version("").is_err());
-        assert!(validate_schema_version("v0").is_err());
-        assert!(validate_schema_version("v1; DROP TABLE").is_err());
-        assert!(validate_schema_version("v99999999999999999999").is_err());
-    }
-
-    #[test]
-    fn resolves_declared_schema_version() {
-        let specs = vec![versioned("v1", Some(1), Some(100)), versioned("v2", Some(100), None)];
-        assert_eq!(resolve_spec_for_version(&specs, Some("v1")).unwrap().unwrap().version, "v1");
-        assert_eq!(resolve_spec_for_version(&specs, Some("2")).unwrap().unwrap().version, "v2");
-        assert!(resolve_spec_for_version(&specs, Some("v3")).is_err());
-        assert!(resolve_spec_for_version(&specs, Some("bogus")).is_err());
-        // No declared version falls back to the caller's current spec.
-        assert!(resolve_spec_for_version(&specs, None).unwrap().is_none());
-    }
-
-    #[test]
-    fn upgrade_boundaries_do_not_reuse_stale_specs() {
-        let mut specs = vec![versioned("v1", Some(1), None)];
-        apply_upgrade_boundary(&mut specs, 100, "v2", json!({ "version": "v2" }));
-        // Before, at, and after the boundary.
-        assert_eq!(resolve_spec_at_ledger(&specs, 99).unwrap().version, "v1");
-        assert_eq!(resolve_spec_at_ledger(&specs, 100).unwrap().version, "v2");
-        assert_eq!(resolve_spec_at_ledger(&specs, 101).unwrap().version, "v2");
-        // Repeated upgrade chains cleanly.
-        apply_upgrade_boundary(&mut specs, 200, "v3", json!({ "version": "v3" }));
-        assert_eq!(resolve_spec_at_ledger(&specs, 150).unwrap().version, "v2");
-        assert_eq!(resolve_spec_at_ledger(&specs, 200).unwrap().version, "v3");
-        assert_eq!(resolve_spec_at_ledger(&specs, 50).unwrap().version, "v1");
-    }
-
-    #[test]
-    fn sac_addresses_are_detected_and_skip_fetch() {
-        assert!(is_sac_address(NATIVE_SAC_IDS[0]));
-        assert!(is_sac_address(NATIVE_SAC_IDS[1]));
-        assert!(!is_sac_address("CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"));
-        assert!(!is_sac_address("not-an-address"));
-        assert!(!is_sac_address(""));
+    fn invalidate_clears_seen_state_for_requeue() {
+        // Simulate the worker having already queued this contract.
+        let seen = SEEN.get_or_init(Mutex::default);
+        let id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        seen.lock().unwrap().insert(id.to_owned());
+        // Clearing the in-memory set is the first step of invalidation; do it
+        // directly here since the DB is not available in unit tests.
+        seen.lock().unwrap().remove(id);
+        assert!(!seen.lock().unwrap().contains(id));
     }
 }

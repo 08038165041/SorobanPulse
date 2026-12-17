@@ -6,7 +6,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{ConnectInfo, FromRequestParts, Request},
-    http::{header, request::Parts, HeaderValue, Response},
+    http::{header, request::Parts, HeaderName, HeaderValue, Response},
     middleware::Next,
 };
 
@@ -28,6 +28,100 @@ const SWAGGER_CSP: &str = "default-src 'self'; \
 
 const HSTS: &str = "max-age=31536000; includeSubDomains";
 const X_CONTENT_TYPE_OPTIONS: &str = "nosniff";
+
+/// Header used to propagate the request ID on incoming requests and responses.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Maximum accepted length of an incoming request ID.
+const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// Request ID attached to the request extensions and echoed on the response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestId(pub String);
+
+impl RequestId {
+    /// The request ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Returns true when `value` is a safe request ID.
+///
+/// Only a conservative ASCII subset is accepted so the value can be echoed in
+/// headers and logs without allowing header injection or log forging.
+fn is_valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REQUEST_ID_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Generate a fresh, unpredictable request ID.
+fn generate_request_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Mix the timestamp, a per-process counter and the process id so IDs are
+    // unique across concurrent requests and restarts.
+    let mut state = nanos ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ ((std::process::id() as u64) << 32);
+    let mut out = String::with_capacity(32);
+    for _ in 0..4 {
+        // xorshift64* step
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        out.push_str(&format!("{:016x}", word));
+    }
+    out
+}
+
+/// Resolve the request ID for an incoming request.
+///
+/// A well-formed incoming `X-Request-Id` is preserved; missing or invalid
+/// values are replaced with a freshly generated ID.
+pub fn resolve_request_id(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|v| is_valid_request_id(v))
+        .map(str::to_owned)
+        .unwrap_or_else(generate_request_id)
+}
+
+/// Middleware that propagates a request ID through the request and response.
+///
+/// The resolved ID is stored in the request extensions (as [`RequestId`]) so
+/// handlers and downstream middleware can read it, and is always attached to
+/// the response headers. Because the header is set on the response before the
+/// body is streamed, streamed/SSE responses carry the same ID as regular ones.
+pub async fn request_id_middleware(mut req: Request, next: Next) -> Response<Body> {
+    let request_id = resolve_request_id(req.headers());
+    req.extensions_mut().insert(RequestId(request_id.clone()));
+
+    let mut response = next.run(req).await;
+    let header_name = HeaderName::from_static(REQUEST_ID_HEADER);
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(header_name, value);
+    }
+    response
+}
 
 /// Environment variable holding a comma-separated list of trusted proxy CIDRs.
 pub const TRUSTED_PROXIES_ENV: &str = "TRUSTED_PROXIES";
@@ -393,6 +487,100 @@ mod tests {
             .find(|ip| !is_trusted_proxy(**ip))
             .copied();
         assert_eq!(selected, Some("203.0.113.7".parse().unwrap()));
+    }
+
+    fn request_id_router() -> Router {
+        use axum::response::IntoResponse;
+
+        async fn stream_handler(req: Request) -> Response<Body> {
+            let id = req
+                .extensions()
+                .get::<RequestId>()
+                .map(|r| r.as_str().to_owned())
+                .unwrap_or_default();
+            let stream = futures_util::stream::iter(vec![
+                Ok::<_, std::convert::Infallible>(format!("data: {}\n\n", id)),
+            ]);
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
+
+        async fn plain_handler(req: Request) -> impl IntoResponse {
+            let id = req
+                .extensions()
+                .get::<RequestId>()
+                .map(|r| r.as_str().to_owned())
+                .unwrap_or_default();
+            id
+        }
+
+        Router::new()
+            .route("/api/plain", get(plain_handler))
+            .route("/api/stream", get(stream_handler))
+            .layer(middleware::from_fn(request_id_middleware))
+    }
+
+    async fn request_id_for(path: &str, incoming: Option<&str>) -> (String, String) {
+        use http_body_util::BodyExt;
+
+        let mut builder = HttpRequest::builder().uri(path);
+        if let Some(id) = incoming {
+            builder = builder.header(REQUEST_ID_HEADER, id);
+        }
+        let request = builder.body(Body::empty()).unwrap();
+        let response = request_id_router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let header_id = response
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .expect("response should carry a request ID header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body_id = String::from_utf8(body.to_vec()).unwrap();
+        (header_id, body_id)
+    }
+
+    #[tokio::test]
+    async fn valid_incoming_request_id_is_preserved() {
+        let (header_id, body_id) = request_id_for("/api/plain", Some("req-abc_123.4:5")).await;
+        assert_eq!(header_id, "req-abc_123.4:5");
+        assert_eq!(body_id, "req-abc_123.4:5");
+    }
+
+    #[tokio::test]
+    async fn missing_request_id_is_generated() {
+        let (header_id, body_id) = request_id_for("/api/plain", None).await;
+        assert!(!header_id.is_empty());
+        assert!(is_valid_request_id(&header_id));
+        assert_eq!(header_id, body_id);
+    }
+
+    #[tokio::test]
+    async fn invalid_request_id_is_replaced() {
+        for bad in ["", "has space", "bad\r\ninjected", &"a".repeat(MAX_REQUEST_ID_LEN + 1)] {
+            let (header_id, body_id) = request_id_for("/api/plain", Some(bad)).await;
+            assert_ne!(header_id, bad);
+            assert!(is_valid_request_id(&header_id));
+            assert_eq!(header_id, body_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_response_propagates_request_id() {
+        let (header_id, body_id) = request_id_for("/api/stream", Some("stream-req-1")).await;
+        assert_eq!(header_id, "stream-req-1");
+        assert_eq!(body_id, "data: stream-req-1\n\n");
+    }
+
+    #[tokio::test]
+    async fn streamed_response_generates_request_id_when_missing() {
+        let (header_id, body_id) = request_id_for("/api/stream", None).await;
+        assert!(is_valid_request_id(&header_id));
+        assert_eq!(body_id, format!("data: {}\n\n", header_id));
     }
 
     #[tokio::test]

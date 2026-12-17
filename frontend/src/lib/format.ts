@@ -6,11 +6,37 @@ export function formatNumber(n: number | null | undefined): string {
   return n === null || n === undefined || Number.isNaN(n) ? "—" : n.toLocaleString();
 }
 
-export function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return "—";
 export function formatNumber(n: number | null | undefined): string {
   if (n === null || n === undefined || Number.isNaN(n)) return '—';
   return new Intl.NumberFormat().format(n);
+}
+
+/**
+ * Deterministic, locale-independent timestamp formatter for dashboard filter
+ * values and display. Always renders ISO-8601 UTC (`YYYY-MM-DDTHH:mm:ss.sssZ`)
+ * so filter values stay consistent across locales and time zones.
+ *
+ * Untrusted input is validated: empty, non-string, unparseable or out-of-range
+ * values return the safe fallback ("—") instead of throwing or leaking input.
+ */
+export function formatEventTimestamp(
+  value: string | number | Date | null | undefined,
+  fallback = '—',
+): string {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string' && value.trim() === '') return fallback;
+  if (typeof value === 'number' && !Number.isFinite(value)) return fallback;
+  const d = value instanceof Date ? value : new Date(value);
+  const ms = d.getTime();
+  if (!Number.isFinite(ms)) return fallback;
+  // Reject values outside the representable ECMAScript date range.
+  if (Math.abs(ms) > 8.64e15) return fallback;
+  return d.toISOString();
+}
+
+/** Format a timestamp for display in dashboard filters (ISO-8601 UTC). */
+export function formatDateTime(iso: string | null | undefined): string {
+  return formatEventTimestamp(iso);
 }
 
 export function formatCompact(n: number): string {
@@ -21,6 +47,12 @@ export function formatDate(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+/** Format a timestamp as a date-only UTC string (`YYYY-MM-DD`) for filters. */
+export function formatEventDate(value: string | number | Date | null | undefined): string {
+  const ts = formatEventTimestamp(value);
+  return ts === '—' ? ts : ts.slice(0, 10);
 }
 
 export function formatDuration(secs: number): string {
@@ -35,9 +67,13 @@ export function formatDuration(secs: number): string {
 
 export function formatPercent(ratio: number, digits = 2): string {
   return Number.isFinite(ratio) ? `${(ratio * 100).toFixed(digits)}%` : "—";
+}
+
 export function formatRelative(iso: string | null | undefined): string {
   if (!iso) return '—';
-  const diff = Date.now() - new Date(iso).getTime();
+  const parsed = new Date(iso).getTime();
+  if (!Number.isFinite(parsed)) return '—';
+  const diff = Date.now() - parsed;
   const abs = Math.abs(diff);
   const units: [number, Intl.RelativeTimeFormatUnit][] = [
     [86_400_000, 'day'],
