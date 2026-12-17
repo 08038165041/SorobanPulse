@@ -314,6 +314,9 @@ where
 /// concurrent replicas starting simultaneously do not race each other.
 /// The lock is always released — even if migration fails.
 /// Returns the number of migrations applied.
+///
+/// Any migration failure is propagated as an error so callers (e.g. startup)
+/// abort rather than continue with a partial schema (issue #1724).
 pub async fn run_migrations(pool: &PgPool) -> Result<usize, sqlx::migrate::MigrateError> {
     const MIGRATION_LOCK_ID: i64 = 0xD0C0_1234_i64; // arbitrary stable key
 
@@ -334,13 +337,19 @@ pub async fn run_migrations(pool: &PgPool) -> Result<usize, sqlx::migrate::Migra
         // Validate connection before acquiring lock
         lock.validate_connection(&mut conn)
             .await
-            .map_err(|e| sqlx::Error::Configuration(format!("Connection validation failed: {}", e).into()))?;
+            .map_err(|e| {
+                tracing::error!(error = %sanitize_error(&e.to_string()), "Migration connection validation failed");
+                sqlx::Error::Configuration(format!("Connection validation failed: {}", e).into())
+            })?;
 
         // Acquire the advisory lock with retry logic
         let lock_guard = lock
             .acquire(&mut conn)
             .await
-            .map_err(|e| sqlx::Error::Configuration(format!("Advisory lock acquisition failed: {}", e).into()))?;
+            .map_err(|e| {
+                tracing::error!(error = %sanitize_error(&e.to_string()), "Migration advisory lock acquisition failed");
+                sqlx::Error::Configuration(format!("Advisory lock acquisition failed: {}", e).into())
+            })?;
 
         // Record which migrations are already applied before running, so we can
         // identify exactly which ones this run applies.
@@ -368,7 +377,16 @@ pub async fn run_migrations(pool: &PgPool) -> Result<usize, sqlx::migrate::Migra
         // Always release — ignore unlock errors so the migration result is returned.
         let _ = lock.release(&mut conn, lock_guard).await;
 
-        result?;
+        if let Err(err) = result {
+            // Surface the failure with a sanitized message (no connection
+            // strings or credentials) so startup aborts instead of continuing
+            // with a partially migrated schema (issue #1724).
+            tracing::error!(
+                error = %sanitize_error(&err.to_string()),
+                "Database migration failed; aborting startup"
+            );
+            return Err(err);
+        }
 
         let newly_applied: Vec<&(i64, String, i64)> = after
             .iter()

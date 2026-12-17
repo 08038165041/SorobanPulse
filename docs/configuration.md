@@ -376,6 +376,18 @@ After upgrading:
 | `EVENT_COMPRESSION_ENABLED` | bool | `false` | no | — | Gzip-compress `event_data` into `event_data_compressed`. |
 | `EVENT_COMPRESSION_MIGRATION_BATCH_SIZE` | integer | `500` | no | — | Batch size when migrating existing events to compressed storage. |
 
+### Event deduplication across replicas and restarts
+
+Event deduplication is coordinated through the database rather than in-process memory, so it behaves the same whether one indexer replica is running or several are, and whether the process has restarted or not.
+
+- **Persistent fingerprints.** When `ENABLE_CONTENT_DEDUP=true`, a SHA-256 fingerprint of each event's content is recorded in the database alongside the event. Because the fingerprint is persisted, a restart does not reset the deduplication state: an event that was already indexed before the restart is still recognised as a duplicate afterwards.
+- **Replica coordination.** Concurrent indexer replicas (for example during a rolling deploy, or when `ROLE=indexer` is scaled horizontally) all consult and update the same fingerprint store. A duplicate is therefore suppressed even when the original event was written by a different replica, and the suppression is atomic — two replicas racing on the same event cannot both insert it.
+- **Tenant scoping.** Fingerprints are scoped to the tenant that owns the event (`INDEXER_TENANT_ID` in multi-tenant mode). Two tenants indexing byte-identical event content each receive their own copy; deduplication never suppresses an event across tenant boundaries.
+- **Window.** Only events within `DEDUP_WINDOW_SECS` of the current time are considered duplicates. Events older than the window are treated as new, which keeps the fingerprint store bounded and allows legitimate re-emission of identical content after the window has elapsed.
+- **Compatibility.** With `ENABLE_CONTENT_DEDUP=false` (the default) behaviour is unchanged: every event returned by the RPC is inserted. Enabling the flag is safe to do on a running deployment — the first indexer to observe an event records its fingerprint, and any replica that observes the same event afterwards skips it. Disabling the flag stops new fingerprint checks but does not delete fingerprints already stored; they are pruned with the rest of the retention data.
+- **Operational notes.** Deduplication adds one indexed lookup per event, so expect a small increase in write latency when the flag is enabled. Fingerprint rows are subject to the same `RETENTION_DAYS` pruning as events, and the deduplication window should be kept well below the retention period so that pruning never removes a fingerprint that is still needed.
+=======
+
 ## Encryption
 
 | Name | Type | Default | Required | Feature | Description |

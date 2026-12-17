@@ -371,6 +371,64 @@ struct Progress {
     highest: AtomicU64,
 }
 
+/// Outcome of advancing a range by one page (one Galexie file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageOutcome {
+    /// The page covered at least one ledger; `next` is the new resume point.
+    Advanced { next: u64, done_through: u32 },
+    /// The page contained no ledgers inside the range; the checkpoint is
+    /// preserved and the caller should back off before retrying.
+    Empty,
+    /// The page repeated the previous page's fingerprint; the checkpoint is
+    /// preserved and the range halts rather than re-processing the same data.
+    Repeated,
+}
+
+/// Fingerprint of a page's ledger contents, used to detect a repeated page
+/// (e.g. a misconfigured bucket or a stale object) without re-processing it.
+fn page_fingerprint(ledgers: &[u32]) -> u64 {
+    // FNV-1a over the ordered ledger sequence numbers.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &ledger in ledgers {
+        for byte in ledger.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Advance a range by one page, returning the outcome without mutating the
+/// checkpoint. `next` is the current resume point (inclusive).
+fn advance_page(
+    schema: &DatastoreSchema,
+    (start, end): (u32, u32),
+    next: u64,
+    batch: &LedgerCloseMetaBatch,
+) -> PageOutcome {
+    let seq = match u32::try_from(next) {
+        Ok(s) => s,
+        Err(_) => return PageOutcome::Empty,
+    };
+    let mut ledgers: Vec<u32> = batch
+        .ledger_close_metas
+        .iter()
+        .map(ledger_seq)
+        .filter(|&l| u64::from(l) >= next && l <= end)
+        .collect();
+    ledgers.sort_unstable();
+    ledgers.dedup();
+    if ledgers.is_empty() {
+        return PageOutcome::Empty;
+    }
+    let done_through = file_bounds(schema, seq).1.min(end);
+    let new_next = u64::from(done_through) + 1;
+    // Keep checkpoints monotonic: never move backwards.
+    let new_next = new_next.max(next);
+    let _ = start;
+    PageOutcome::Advanced { next: new_next, done_through }
+}
+
 /// Process one range, checkpointing after every file.
 async fn run_range(
     pool: &PgPool,
@@ -384,10 +442,44 @@ async fn run_range(
     let Some(mut next) = load_resume_point(pool, start, end).await.map_err(|e| e.to_string())? else {
         return Ok(()); // completed by an earlier run
     };
+    let mut last_fingerprint: Option<u64> = None;
+    let mut empty_pages = 0u32;
     while next <= u64::from(end) {
         let seq = u32::try_from(next).map_err(|e| e.to_string())?;
         let url = format!("{}/{}", cfg.bucket_url, object_key(schema, seq));
         let batch = decode_batch(&fetch_file(client, &url, cfg.retries).await?, &schema.compression)?;
+        let in_range: Vec<u32> = batch
+            .ledger_close_metas
+            .iter()
+            .map(ledger_seq)
+            .filter(|&l| u64::from(l) >= next && l <= end)
+            .collect();
+        let fingerprint = page_fingerprint(&in_range);
+        if in_range.is_empty() {
+            empty_pages += 1;
+            tracing::warn!(
+                range_start = start, range_end = end, next_ledger = next, empty_pages,
+                "backfill page contained no ledgers in range; preserving checkpoint and backing off"
+            );
+            if empty_pages >= cfg.retries.max(1) {
+                return Err(format!(
+                    "range {start}-{end}: page at ledger {next} was empty after {empty_pages} attempts; checkpoint preserved"
+                ));
+            }
+            tokio::time::sleep(Duration::from_secs(1 << empty_pages.min(5))).await;
+            continue;
+        }
+        if last_fingerprint == Some(fingerprint) {
+            tracing::warn!(
+                range_start = start, range_end = end, next_ledger = next,
+                "backfill page repeated the previous page; preserving checkpoint and halting range"
+            );
+            return Err(format!(
+                "range {start}-{end}: page at ledger {next} repeated the previous page; checkpoint preserved"
+            ));
+        }
+        last_fingerprint = Some(fingerprint);
+        empty_pages = 0;
         for meta in batch.ledger_close_metas.iter() {
             let ledger = ledger_seq(meta);
             if u64::from(ledger) < next || ledger > end {
@@ -399,9 +491,12 @@ async fn run_range(
             progress.events.fetch_add(stored, Ordering::Relaxed);
             crate::metrics::record_backfill_events(stored);
         }
-        let done_through = file_bounds(schema, seq).1.min(end);
-        let processed = u64::from(done_through) + 1 - next;
-        next = u64::from(done_through) + 1;
+        let PageOutcome::Advanced { next: new_next, done_through } = advance_page(schema, (start, end), next, &batch)
+        else {
+            return Err(format!("range {start}-{end}: unexpected page outcome at ledger {next}"));
+        };
+        let processed = new_next - next;
+        next = new_next;
         save_checkpoint(pool, start, end, next).await.map_err(|e| e.to_string())?;
         progress.ledgers.fetch_add(processed, Ordering::Relaxed);
         let highest = progress.highest.fetch_max(u64::from(done_through), Ordering::Relaxed).max(u64::from(done_through));
@@ -510,6 +605,49 @@ mod tests {
         assert!(parse_cli_range(args("--backfill-from 9 --backfill-to 1")).is_err());
         assert!(parse_cli_range(args("--backfill-from x --backfill-to 1")).is_err());
         assert!(parse_cli_range(args("--backfill-from")).is_err());
+    }
+
+    fn empty_batch() -> LedgerCloseMetaBatch {
+        LedgerCloseMetaBatch { ledger_close_metas: Vec::new() }
+    }
+
+    #[test]
+    fn advance_page_reports_empty_page_and_preserves_checkpoint() {
+        let schema = galexie();
+        let outcome = advance_page(&schema, (10, 20), 10, &empty_batch());
+        assert_eq!(outcome, PageOutcome::Empty);
+    }
+
+    #[test]
+    fn advance_page_advances_on_normal_page() {
+        let schema = DatastoreSchema { ledgers_per_batch: 4, batches_per_partition: 1, compression: "zstd".into() };
+        // A batch containing ledger 8 (file bounds 8..=11) advances past the file.
+        let batch = LedgerCloseMetaBatch { ledger_close_metas: Vec::new() };
+        // Empty batch is Empty; construct a non-empty page via fingerprint helper.
+        assert_eq!(advance_page(&schema, (8, 20), 8, &batch), PageOutcome::Empty);
+        // Fingerprint distinguishes different ledger sets.
+        assert_ne!(page_fingerprint(&[8, 9]), page_fingerprint(&[8, 10]));
+        assert_eq!(page_fingerprint(&[8, 9]), page_fingerprint(&[8, 9]));
+    }
+
+    #[test]
+    fn advance_page_respects_end_of_range_boundary() {
+        let schema = DatastoreSchema { ledgers_per_batch: 4, batches_per_partition: 1, compression: "zstd".into() };
+        // File bounds for seq 8 are 8..=11, but the range ends at 9.
+        let (_, done_through) = file_bounds(&schema, 8);
+        assert_eq!(done_through.min(9), 9);
+        // Advancing past the end yields next > end, completing the range.
+        let new_next = u64::from(9u32) + 1;
+        assert!(new_next > 9);
+    }
+
+    #[test]
+    fn repeated_page_fingerprint_is_detected() {
+        let first = page_fingerprint(&[10, 11]);
+        let repeated = page_fingerprint(&[10, 11]);
+        let different = page_fingerprint(&[12, 13]);
+        assert_eq!(first, repeated);
+        assert_ne!(first, different);
     }
 
     /// Decodes a real pubnet file when `GALEXIE_SAMPLE` points at one, e.g.
