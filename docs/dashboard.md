@@ -46,6 +46,26 @@ dashboard makes goes to the normal `/v1/*` API and needs an API key when `API_KE
 enter the key in the dashboard's **Settings** tab. It is kept in the browser's `localStorage` and
 sent as the `X-Api-Key` header, never in URLs. `/ui` is also exempt from API rate limiting.
 
+**Credential cache clearing.** Cached credentials (the stored API key and any derived request
+state) are cleared from browser storage immediately when the user logs out or when an API key is
+revoked. After either event the dashboard drops its in-memory copy as well, so subsequent requests
+are sent without credentials until a new key is entered. Revocation responses are handled the same
+way as an explicit logout, and no key material is written to the console or any log.
+
+**Notification channel forms.** The dashboard validates notification channel forms (webhook,
+email, and similar targets) against the same field constraints the backend enforces before a
+request is sent: required fields, maximum lengths, and URL/address formats. Invalid input is
+rejected client-side with a field-level error message that mirrors the backend's validation
+error, and the form is not submitted. Backend validation errors returned by the API are surfaced
+inline on the offending field rather than as a generic failure. Secrets such as webhook signing
+keys or tokens are never echoed back in error messages or logged.
+
+**Subscription secrets.** Subscription secrets are masked by default in every reveal and copy
+interaction. Revealing a secret requires an explicit user action and is re-masked when the view
+loses focus or is refreshed; copying a secret copies the value to the clipboard without rendering
+it in plain text in the DOM, and the clipboard is not read back into the UI. Masked values are
+never included in logs, telemetry, or error reports.
+
 **Content-Security-Policy.** The dashboard gets its own policy instead of the API's
 `default-src 'none'`:
 
