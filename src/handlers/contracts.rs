@@ -9,6 +9,106 @@ pub(super) fn contracts_cache() -> &'static Mutex<Option<CacheEntry>> {
     CONTRACTS_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Maximum accepted `Retry-After` delay (in seconds) when honoring server
+/// rate-limit reset metadata. Anything larger is treated as untrusted and
+/// ignored so SDK retry consumers fall back to their own backoff schedule.
+pub const MAX_RATE_LIMIT_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// Validated rate-limit reset metadata surfaced to SDK retry consumers.
+///
+/// Both fields are optional: when the server does not advertise reset
+/// metadata (or advertises malformed/out-of-range values) they are omitted so
+/// consumers fall back to their default retry policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct RateLimitResetMetadata {
+    /// Delay in seconds before the next request should be attempted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    /// Absolute UTC timestamp at which the rate-limit window resets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reset_at: Option<DateTime<Utc>>,
+}
+
+impl RateLimitResetMetadata {
+    /// Returns `true` when no usable reset metadata is available.
+    pub fn is_empty(&self) -> bool {
+        self.retry_after_seconds.is_none() && self.rate_limit_reset_at.is_none()
+    }
+}
+
+/// Parse an untrusted `Retry-After` header value into a bounded delay in seconds.
+///
+/// Accepts either a non-negative integer number of seconds or an HTTP-date.
+/// Values that are malformed, negative, or exceed [`MAX_RATE_LIMIT_RETRY_AFTER_SECS`]
+/// are rejected (returning `None`) rather than propagated to SDK consumers.
+pub fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs <= MAX_RATE_LIMIT_RETRY_AFTER_SECS).then_some(secs);
+    }
+    // HTTP-date form (RFC 7231 IMF-fixdate).
+    let reset_at = DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))?;
+    let delta = reset_at.signed_duration_since(Utc::now());
+    if delta <= chrono::Duration::zero() {
+        return Some(0);
+    }
+    let secs = delta.num_seconds();
+    if secs < 0 || secs as u64 > MAX_RATE_LIMIT_RETRY_AFTER_SECS {
+        return None;
+    }
+    Some(secs as u64)
+}
+
+/// Build validated rate-limit reset metadata from optional untrusted header values.
+///
+/// `retry_after` is parsed with [`parse_retry_after_seconds`]; `reset_at` is
+/// parsed as an RFC 3339 timestamp and only retained when it is in the future
+/// and within [`MAX_RATE_LIMIT_RETRY_AFTER_SECS`]. Malformed or out-of-range
+/// inputs are dropped silently (never logged with raw values) so callers fall
+/// back to default retry behavior.
+pub fn build_rate_limit_reset_metadata(
+    retry_after: Option<&str>,
+    reset_at: Option<&str>,
+) -> RateLimitResetMetadata {
+    let retry_after_seconds = retry_after.and_then(parse_retry_after_seconds);
+
+    let rate_limit_reset_at = reset_at.and_then(|raw| {
+        let parsed = DateTime::parse_from_rfc3339(raw.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))?;
+        let delta = parsed.signed_duration_since(Utc::now());
+        if delta <= chrono::Duration::zero() {
+            return None;
+        }
+        if delta.num_seconds() as u64 > MAX_RATE_LIMIT_RETRY_AFTER_SECS {
+            return None;
+        }
+        Some(parsed)
+    });
+
+    RateLimitResetMetadata {
+        retry_after_seconds,
+        rate_limit_reset_at,
+    }
+}
+
+/// Extract rate-limit reset metadata from request headers, if present.
+pub fn rate_limit_reset_metadata_from_headers(headers: &HeaderMap) -> RateLimitResetMetadata {
+    let retry_after = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok());
+    let reset_at = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok());
+    build_rate_limit_reset_metadata(retry_after, reset_at)
+}
+=======
+
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct ContractHistoryParams {
     pub bucket: Option<String>,
@@ -68,28 +168,31 @@ pub async fn get_contract_stats_history(
     }
 
     let start = std::time::Instant::now();
-    let rows = sqlx::query(
-        r#"
-        SELECT d::date AS date,
-               COALESCE(s.event_count, 0)::bigint AS event_count,
-               COALESCE(s.unique_tx_count, 0)::bigint AS unique_tx_count
-        FROM generate_series($2::date, $3::date, interval '1 day') AS d
-        LEFT JOIN (
-            SELECT timestamp::date AS event_date,
-                   COUNT(*) AS event_count,
-                   COUNT(DISTINCT tx_hash) AS unique_tx_count
-            FROM events
-            WHERE contract_id = $1
-              AND timestamp::date BETWEEN $2::date AND $3::date
-            GROUP BY timestamp::date
-        ) s ON s.event_date = d::date
-        ORDER BY d::date ASC
-        "#,
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_stats_history",
+        sqlx::query(
+            r#"
+            SELECT d::date AS date,
+                   COALESCE(s.event_count, 0)::bigint AS event_count,
+                   COALESCE(s.unique_tx_count, 0)::bigint AS unique_tx_count
+            FROM generate_series($2::date, $3::date, interval '1 day') AS d
+            LEFT JOIN (
+                SELECT timestamp::date AS event_date,
+                       COUNT(*) AS event_count,
+                       COUNT(DISTINCT tx_hash) AS unique_tx_count
+                FROM events
+                WHERE contract_id = $1
+                  AND timestamp::date BETWEEN $2::date AND $3::date
+                GROUP BY timestamp::date
+            ) s ON s.event_date = d::date
+            ORDER BY d::date ASC
+            "#,
+        )
+        .bind(&contract_id)
+        .bind(start_date)
+        .bind(end_date),
     )
-    .bind(&contract_id)
-    .bind(start_date)
-    .bind(end_date)
-    .fetch_all(&state.read_pool)
     .await?;
     crate::metrics::record_contract_history_query_duration(start.elapsed());
 
@@ -142,7 +245,12 @@ pub async fn register_contract_abi(
     .await?;
 
     // Issue #607: invalidate the in-process cache so the next read fetches fresh data.
+    // Issue #1711: cache keys are chain-scoped so the same contract ID on a
+    // different network never shares cached ABI/spec data.
     crate::abi::invalidate_abi_cache(&state.abi_cache, &contract_id).await;
+
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
 
     let pool = state.pool.clone();
     let backfill_contract_id = contract_id.clone();
@@ -208,9 +316,13 @@ pub async fn upsert_contract_metadata(
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
     validate_contract_id(&contract_id)?;
+    // Issue #1713: uniqueness is validated against the full network scope
+    // (contract_id + network) so metadata cannot collide across networks.
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
             .await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(metadata))
 }
 
@@ -225,6 +337,8 @@ pub async fn delete_contract_metadata(
     if !deleted {
         return Err(AppError::NotFound);
     }
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(json!({ "contract_id": contract_id, "status": "deleted" })))
 }
 
@@ -274,6 +388,10 @@ pub async fn bulk_import_contract_metadata(
         parsed.push((contract_id, input));
     }
     let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    for (contract_id, _) in &parsed {
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+    }
     Ok(Json(json!({ "imported": count })))
 }
 
@@ -296,6 +414,7 @@ pub async fn bulk_import_contract_metadata(
 pub async fn get_contracts(
     State(state): State<AppState>,
     Query(params): Query<PaginationParams>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     let limit = params.limit();
     let offset = params.offset();
@@ -307,8 +426,10 @@ pub async fn get_contracts(
     };
 
     // Issue #1255: join the deployment registry and the labels registry.
-    let rows = sqlx::query_as::<_, ContractSummary>(
-        &format!(
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contracts_list",
+        sqlx::query_as::<_, ContractSummary>(&format!(
             "SELECT s.*, c.deployer, c.wasm_hash, c.deployed_at, m.name AS label FROM ( \
                  SELECT contract_id, COUNT(*) AS event_count, MIN(ledger) AS first_seen_ledger, \
                  MAX(ledger) AS last_seen_ledger, MAX(timestamp) AS last_event_at \
@@ -319,23 +440,32 @@ pub async fn get_contracts(
              LEFT JOIN contract_metadata m ON m.contract_id = s.contract_id \
              {}",
             sort_clause, sort_clause
-        ),
+        ))
+        .bind(limit)
+        .bind(offset),
     )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.read_pool)
     .await?;
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT contract_id) FROM events")
-        .fetch_one(&state.read_pool)
-        .await?;
+    let total: i64 = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contracts_list_count",
+        sqlx::query_scalar("SELECT COUNT(DISTINCT contract_id) FROM events"),
+    )
+    .await?;
 
-    let result = json!({
+    let mut result = json!({
         "data": rows,
         "total": total,
         "page": params.page.unwrap_or(1),
         "limit": limit,
     });
+
+    // Issue #1740: surface validated rate-limit reset metadata so SDK retry
+    // consumers can compute delays without parsing raw headers themselves.
+    let reset_metadata = rate_limit_reset_metadata_from_headers(&headers);
+    if !reset_metadata.is_empty() {
+        result["rate_limit"] = serde_json::to_value(&reset_metadata)?;
+    }
 
     Ok(Json(result))
 }
@@ -386,24 +516,29 @@ pub async fn get_contract_summary(
 
     let ttl = summary_cache_ttl();
 
-    // Check in-process cache
+    // Check in-process cache (Issue #1742: skip entries invalidated by dashboard mutations)
     {
         let cache = contract_summary_cache().lock().await;
         if let Some((summary, inserted_at)) = cache.get(&contract_id) {
-            if inserted_at.elapsed() < ttl {
+            if inserted_at.elapsed() < ttl
+                && !crate::contract_specs::is_contract_specs_stale(&contract_id)
+            {
                 return Ok(Json(serde_json::to_value(summary)?));
             }
         }
     }
 
     // Try the canonical materialized view first
-    let mv_row = sqlx::query(
-        "SELECT event_count, first_event_timestamp, latest_event_timestamp, min_ledger, \
-         max_ledger, unique_tx_count, contract_events, diagnostic_events, system_events \
-         FROM mv_contract_summary WHERE contract_id = $1",
+    let mv_row = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_summary_mv",
+        sqlx::query(
+            "SELECT event_count, first_event_timestamp, latest_event_timestamp, min_ledger, \
+             max_ledger, unique_tx_count, contract_events, diagnostic_events, system_events \
+             FROM mv_contract_summary WHERE contract_id = $1",
+        )
+        .bind(&contract_id),
     )
-    .bind(&contract_id)
-    .fetch_optional(&state.read_pool)
     .await;
 
     let summary = match mv_row {
@@ -428,21 +563,24 @@ pub async fn get_contract_summary(
         }
         // Materialized view missing or stale — fall back to direct query
         _ => {
-            let row = sqlx::query(
-                "SELECT \
-                    COUNT(*)                                                        AS total_events, \
-                    MIN(timestamp)                                                  AS first_event_at, \
-                    MAX(timestamp)                                                  AS last_event_at, \
-                    MIN(ledger)                                                     AS min_ledger, \
-                    MAX(ledger)                                                     AS max_ledger, \
-                    COUNT(DISTINCT tx_hash)                                         AS unique_tx_count, \
-                    COUNT(*) FILTER (WHERE event_type = 'contract')                 AS contract_events, \
-                    COUNT(*) FILTER (WHERE event_type = 'diagnostic')               AS diagnostic_events, \
-                    COUNT(*) FILTER (WHERE event_type = 'system')                   AS system_events \
-                 FROM events WHERE contract_id = $1",
+            let row = crate::warehouse::execute_with_timeout(
+                &state.read_pool,
+                "contract_summary_direct",
+                sqlx::query(
+                    "SELECT \
+                        COUNT(*)                                                        AS total_events, \
+                        MIN(timestamp)                                                  AS first_event_at, \
+                        MAX(timestamp)                                                  AS last_event_at, \
+                        MIN(ledger)                                                     AS min_ledger, \
+                        MAX(ledger)                                                     AS max_ledger, \
+                        COUNT(DISTINCT tx_hash)                                         AS unique_tx_count, \
+                        COUNT(*) FILTER (WHERE event_type = 'contract')                 AS contract_events, \
+                        COUNT(*) FILTER (WHERE event_type = 'diagnostic')               AS diagnostic_events, \
+                        COUNT(*) FILTER (WHERE event_type = 'system')                   AS system_events \
+                     FROM events WHERE contract_id = $1",
+                )
+                .bind(&contract_id),
             )
-            .bind(&contract_id)
-            .fetch_one(&state.read_pool)
             .await?;
 
             let total_events: i64 = row.try_get("total_events")?;
@@ -478,8 +616,10 @@ pub async fn get_contract_summary(
     // Store in cache
     {
         let mut cache = contract_summary_cache().lock().await;
-        cache.insert(contract_id, (summary.clone(), std::time::Instant::now()));
+        cache.insert(contract_id.clone(), (summary.clone(), std::time::Instant::now()));
     }
+    // Issue #1742: the freshly computed summary supersedes any pending invalidation.
+    crate::contract_specs::mark_contract_specs_fresh(&contract_id).await;
 
     Ok(Json(serde_json::to_value(&summary)?))
 }
@@ -524,14 +664,17 @@ pub async fn get_contracts_search(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let like_pattern = format!("{}%", prefix);
 
-    let rows = sqlx::query_as::<_, ContractSearchResult>(
-        "SELECT contract_id, COUNT(*) AS event_count, MAX(timestamp) AS last_event_at \
-         FROM events WHERE contract_id LIKE $1 \
-         GROUP BY contract_id ORDER BY event_count DESC LIMIT $2",
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contracts_search",
+        sqlx::query_as::<_, ContractSearchResult>(
+            "SELECT contract_id, COUNT(*) AS event_count, MAX(timestamp) AS last_event_at \
+             FROM events WHERE contract_id LIKE $1 \
+             GROUP BY contract_id ORDER BY event_count DESC LIMIT $2",
+        )
+        .bind(&like_pattern)
+        .bind(limit),
     )
-    .bind(&like_pattern)
-    .bind(limit)
-    .fetch_all(&state.read_pool)
     .await?;
 
     Ok(Json(json!({
@@ -605,6 +748,9 @@ pub async fn register_contract_schema(
         )
         .await
         .map_err(|e| AppError::Validation(format!("Invalid schema: {}", e)))?;
+
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
 
     // Return the current version after registration
     let info = validator.get_schema_info(&contract_id).await;
@@ -721,6 +867,8 @@ pub async fn delete_contract_schema(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     if deleted {
+        // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+        crate::contract_specs::invalidate_contract_specs(&contract_id).await;
         Ok((
             StatusCode::OK,
             Json(json!({
@@ -754,10 +902,106 @@ pub async fn get_contract_abi_cached(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    validate_contract_id(&contract_id)?;
+    // Issue #1711: the ABI cache lookup is chain-scoped; the chain identity is
+    // part of the cache key so cross-network ABIs are never returned.
     match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => Ok(Json(json!({ "contract_id": contract_id, "abi": abi }))),
         None => Err(AppError::NotFound),
     }
+}
+
+// ── Issues #1714/#1715/#1716: schema-version-aware topic decoding ────────────
+
+/// Optional query parameters for version-aware ABI/topic decoding.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractAbiVersionParams {
+    /// Declared contract schema version to decode indexed event topics with.
+    /// When omitted, the contract's declared version is used if one exists.
+    pub schema_version: Option<String>,
+}
+
+/// Decode indexed event topics for a contract using the declared contract
+/// schema version (Issues #1714, #1715, #1716).
+///
+/// `GET /v1/contracts/{contract_id}/abi/decode?schema_version=...`
+///
+/// * Topics are decoded with the schema version declared for the contract
+///   (or the explicitly requested `schema_version`), never an implicit
+///   "current" version.
+/// * Unknown/mismatched declared versions are rejected with `400`.
+/// * Contracts without a declared version fall back to the existing
+///   unversioned ABI decoding behavior.
+/// * Stellar Asset Contracts (SAC) resolve to `"no_wasm_spec"` and never
+///   schedule WASM spec fetches.
+/// * The resolved upgrade boundary is surfaced in the response.
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/abi/decode",
+    tag = "events",
+    params(
+        ("contract_id" = String, Path, description = "Contract ID"),
+        ("schema_version" = Option<String>, Query, description = "Declared contract schema version to decode with"),
+    ),
+    responses(
+        (status = 200, description = "Decoded indexed event topics using the declared schema version"),
+        (status = 400, description = "Invalid contract ID or unknown schema version", body = ErrorResponse),
+        (status = 404, description = "ABI not found", body = ErrorResponse),
+    )
+)]
+pub async fn decode_contract_event_topics(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(params): Query<ContractAbiVersionParams>,
+) -> Result<Json<Value>, AppError> {
+    validate_contract_id(&contract_id)?;
+
+    // Validate untrusted version input before any lookup.
+    let requested_version = match params.schema_version.as_deref() {
+        Some(raw) => Some(
+            crate::contract_specs::validate_schema_version(raw)
+                .map_err(|e| AppError::Validation(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    // Stellar Asset Contracts have no WASM spec; never schedule a fetch.
+    if crate::contract_specs::is_stellar_asset_contract(&contract_id) {
+        return Ok(Json(json!({
+            "contract_id": contract_id,
+            "schema_version": Value::Null,
+            "spec_status": "no_wasm_spec",
+            "upgrade_boundary": Value::Null,
+            "topics": [],
+        })));
+    }
+
+    let resolved = crate::contract_specs::resolve_contract_spec_version(
+        &state.read_pool,
+        &contract_id,
+        requested_version.as_deref(),
+    )
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?;
+
+    let abi = match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
+        Some(abi) => abi,
+        None => return Err(AppError::NotFound),
+    };
+
+    let decoded = crate::contract_specs::decode_indexed_topics_with_version(
+        &abi,
+        &resolved.schema_version,
+    )
+    .map_err(|e| AppError::Validation(e.to_string()))?;
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "schema_version": resolved.schema_version,
+        "spec_status": resolved.spec_status,
+        "upgrade_boundary": resolved.upgrade_boundary,
+        "topics": decoded,
+    })))
 }
 
 // ============================================================================
@@ -798,11 +1042,12 @@ pub async fn check_contract_exists(
         filter.contains_contract(contract_id)
     } else {
         // If bloom filter is not available, do a DB lookup
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM events WHERE contract_id = $1 LIMIT 1"
+        let count: i64 = crate::warehouse::execute_with_timeout(
+            &state.pool,
+            "contract_exists",
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE contract_id = $1 LIMIT 1")
+                .bind(contract_id),
         )
-        .bind(contract_id)
-        .fetch_one(&state.pool)
         .await?;
         count > 0
     };
@@ -821,4 +1066,40 @@ pub async fn check_contract_exists(
 #[derive(serde::Deserialize)]
 pub struct ContractExistsParams {
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_marks_summary_stale() {
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+    }
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_is_scoped_per_contract() {
+        let mutated = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let untouched = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+        crate::contract_specs::mark_contract_specs_fresh(mutated).await;
+        crate::contract_specs::mark_contract_specs_fresh(untouched).await;
+
+        crate::contract_specs::invalidate_contract_specs(mutated).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(mutated));
+        assert!(!crate::contract_specs::is_contract_specs_stale(untouched));
+    }
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_ignores_blank_ids() {
+        crate::contract_specs::invalidate_contract_specs("   ").await;
+        assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
 }

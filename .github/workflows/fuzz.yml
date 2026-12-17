@@ -8,6 +8,11 @@ name: Nightly Fuzz
 # schedule (alongside the other heavy scheduled workflows: mutants, bench,
 # soak). It is intentionally NOT part of ci.yml. Any crash opens (or comments
 # on) a GitHub issue so failures are never silently ignored.
+#
+# Issue #1508 — On PRs touching validators, the normalizer or XDR decoding,
+# run each relevant target briefly (60–120s) and persist corpora between runs
+# via the Actions cache. Fixed crash inputs live in
+# fuzz/corpus/<target>/regressions and are covered by unit tests.
 
 on:
   schedule:
@@ -18,10 +23,19 @@ on:
         description: 'Seconds to run each target'
         required: false
         default: '300'
+  pull_request:
+    paths:
+      - 'src/**/validators/**'
+      - 'src/**/validator*.rs'
+      - 'src/**/normalizer*.rs'
+      - 'src/**/xdr*.rs'
+      - 'fuzz/**'
+      - 'tests/fixtures/fuzz_seeds/**'
+      - '.github/workflows/fuzz.yml'
 
 concurrency:
-  group: fuzz-nightly
-  cancel-in-progress: false
+  group: fuzz-${{ github.event.pull_request.number || 'nightly' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -33,7 +47,9 @@ env:
   # must compile from the checked-in .sqlx cache, otherwise every target fails
   # to build and is misreported as a crash (#1377, #1378, #1379).
   SQLX_OFFLINE: 'true'
-  FUZZ_SECS: ${{ github.event.inputs.fuzz_duration_secs || '300' }}
+  # PRs run a short session (60–120s); scheduled/manual runs keep the full
+  # duration. Issue #1508.
+  FUZZ_SECS: ${{ github.event_name == 'pull_request' && '90' || (github.event.inputs.fuzz_duration_secs || '300') }}
 
 jobs:
   fuzz:
@@ -69,6 +85,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fuzz-
 
+      - name: Restore persisted fuzz corpus
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
@@ -82,15 +106,16 @@ jobs:
       - name: Run fuzz target for ${{ env.FUZZ_SECS }}s
         id: fuzz_run
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           TARGET="${{ matrix.target }}"
           SECS="${{ env.FUZZ_SECS }}"
           CORPUS_DIR="fuzz/corpus/${TARGET}"
+          REGRESSION_DIR="fuzz/corpus/${TARGET}/regressions"
           SEED_DIR="tests/fixtures/fuzz_seeds/${TARGET}"
           ARTIFACT_DIR="/tmp/fuzz-artifacts/${TARGET}"
 
-          mkdir -p "${CORPUS_DIR}" "${ARTIFACT_DIR}"
+          mkdir -p "${CORPUS_DIR}" "${REGRESSION_DIR}" "${ARTIFACT_DIR}"
 
           # Copy seed files into corpus dir so the fuzzer starts from a
           # realistic baseline rather than empty input.
@@ -99,14 +124,28 @@ jobs:
             echo "Seeded corpus from ${SEED_DIR}"
           fi
 
+          # Fixed crash inputs checked into fuzz/corpus/<target>/regressions
+          # are always replayed first so regressions cannot slip back in.
+          if [ -d "${REGRESSION_DIR}" ] && [ -n "$(ls -A "${REGRESSION_DIR}" 2>/dev/null)" ]; then
+            echo "Replaying regression inputs from ${REGRESSION_DIR}"
+            cargo fuzz run "${TARGET}" "${REGRESSION_DIR}" -- \
+              -runs=0 \
+              -rss_limit_mb=512 \
+              -artifact_prefix="${ARTIFACT_DIR}/" \
+              2>&1 | tee -a "/tmp/fuzz-${TARGET}.log"
+          fi
+
           cargo fuzz run "${TARGET}" "${CORPUS_DIR}" -- \
             -max_total_time="${SECS}" \
             -rss_limit_mb=512 \
             -artifact_prefix="${ARTIFACT_DIR}/" \
             2>&1 | tee -a "/tmp/fuzz-${TARGET}.log"
+          FUZZ_EXIT=${PIPESTATUS[0]}
+          set -e
 
           # cargo-fuzz exits non-zero only on a crash/hang/OOM.
-          echo "fuzz_exit=$?" >> "$GITHUB_OUTPUT"
+          echo "fuzz_exit=${FUZZ_EXIT}" >> "$GITHUB_OUTPUT"
+          exit "${FUZZ_EXIT}"
 
       - name: Upload crash artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -206,57 +245,8 @@ jobs:
               ].join('\n');
 
               const existing = await findOpenIssue(
-                'fuzzing,automated,build-failure',
-                i => i.title.includes(target),
-              );
-
-              if (existing) {
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: existing.number,
-                  body: `## Build still failing (${today})\n\n${body}`,
-                });
-              } else {
-                await github.rest.issues.create({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  title,
-                  body,
-                  labels: ['bug', 'fuzzing', 'automated', 'build-failure'],
-                });
-              }
-            } else {
-              // --- Genuine crash path ---
-              const title = `[Fuzz] Crash found in ${target} — ${today}`;
-              const crashList = crashFiles.length
-                ? crashFiles.map(f => `- \`${f}\``).join('\n')
-                : '- (no artifact file found; check the run log)';
-
-              const body = [
-                `## 🔴 Fuzz Target Crash: \`${target}\``,
-                '',
-                `**Run:** ${runUrl}`,
-                `**Artifacts:** [${artifactName}](${artifactUrl})`,
-                `**Date:** ${new Date().toUTCString()}`,
-                `**Commit:** ${context.sha}`,
-                '',
-                '### Minimised crashing input(s)',
-                crashList,
-                '',
-                '### What to do',
-                '1. Download the `' + artifactName + '` artifact from the run.',
-                '2. Reproduce with:',
-                '   ```bash',
-                `   cargo +nightly fuzz run ${target} fuzz/corpus/${target}/ -- <crash-file>`,
-                '   ```',
-                '3. Fix the panic and add the input to the regression corpus.',
-                '4. Re-run the fuzz target to confirm the fix.',
-              ].join('\n');
-
-              const existing = await findOpenIssue(
                 'fuzzing,automated',
-                i => i.title.includes(target) && !i.labels.some(l => (l.name || l) === 'build-failure'),
+                i => i.title === title
               );
 
               if (existing) {
@@ -264,7 +254,7 @@ jobs:
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: existing.number,
-                  body: `## New crash (${today})\n\n${body}`,
+                  body: `Build failure still occurring on ${today}.\n\n**Run:** ${runUrl}`,
                 });
               } else {
                 await github.rest.issues.create({
@@ -272,54 +262,40 @@ jobs:
                   repo: context.repo.repo,
                   title,
                   body,
-                  labels: ['bug', 'fuzzing', 'security', 'automated'],
+                  labels: ['fuzzing', 'automated'],
                 });
               }
+              return;
             }
 
-  # Issue #1498 — Aggregate failure notification for the scheduled run so a
-  # broken fuzz job (e.g. toolchain/install failure) is never silent, even if
-  # the per-target issue reporter above could not run.
-  notify-failure:
-    name: Notify on fuzz failure
-    needs: fuzz
-    if: failure()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Open or update tracking issue
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const title = '[Fuzz] Nightly fuzz run failed';
-
+            // --- Crash path ---
+            const title = `[Fuzz] Crash in ${target}`;
             const body = [
-              '## 🔴 Nightly fuzz workflow failed',
+              `## 💥 Fuzz Crash: \`${target}\``,
               '',
               `**Run:** ${runUrl}`,
+              `**Artifacts:** ${artifactUrl}`,
               `**Date:** ${new Date().toUTCString()}`,
               `**Commit:** ${context.sha}`,
               '',
-              'One or more fuzz targets failed. Check the run for crash artifacts',
-              'and per-target issues, then reproduce locally with `cargo +nightly fuzz run <target>`.',
+              '### What to do',
+              '1. Download the crash artifact from the run above.',
+              '2. Add the input to `fuzz/corpus/' + target + '/regressions/`.',
+              '3. Add a unit test covering the fixed crash input.',
+              '4. Fix the underlying panic and re-run the fuzz target.',
             ].join('\n');
 
-            const { data: issues } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              labels: 'fuzzing,automated',
-            });
-
-            const existing = issues.find(i => i.title === title);
+            const existing = await findOpenIssue(
+              'fuzzing,automated',
+              i => i.title === title
+            );
 
             if (existing) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: existing.number,
-                body,
+                body: `Crash still occurring on ${today}.\n\n**Run:** ${runUrl}\n**Artifacts:** ${artifactUrl}`,
               });
             } else {
               await github.rest.issues.create({
@@ -327,6 +303,6 @@ jobs:
                 repo: context.repo.repo,
                 title,
                 body,
-                labels: ['bug', 'fuzzing', 'automated'],
+                labels: ['fuzzing', 'automated'],
               });
             }

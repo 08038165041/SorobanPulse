@@ -19,7 +19,9 @@ fuzz_target!(|data: &[u8]| {
         let _ = params.columns();
 
         // Determinism: same input → same output.
-        let params2: PaginationParams = serde_json::from_str(s).unwrap();
+        let params2: Result<PaginationParams, _> = serde_json::from_str(s);
+        assert!(params2.is_ok());
+        let params2 = params2.unwrap();
         assert_eq!(params.limit(), params2.limit());
         assert_eq!(params.offset(), params2.offset());
     }

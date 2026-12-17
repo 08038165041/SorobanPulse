@@ -957,6 +957,13 @@ impl<R: RpcClient> Indexer<R> {
             last_page_fingerprint = Some(fingerprint);
 
             // Store events and checkpoint atomically in one transaction.
+            //
+            // Durability guarantee: the checkpoint (last_cursor and
+            // indexer_state.current_ledger/latest_ledger) is only advanced
+            // after the event writes in this transaction have committed. If
+            // the transaction fails or is rolled back, the checkpoint is left
+            // untouched so the next cycle re-fetches the same page and retries
+            // idempotently (duplicates are absorbed by the unique constraint).
             let mut db_tx = self.pool.begin().await?;
             let db_start = std::time::Instant::now();
             for event in result.events {

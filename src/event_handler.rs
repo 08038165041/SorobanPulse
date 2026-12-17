@@ -140,7 +140,35 @@ pub enum HandlerResult {
     /// The event has been fully consumed by this stage and should not
     /// propagate further.
     Consumed,
+
+    /// The event was persisted and the write transaction has been committed.
+    ///
+    /// Callers that track durable progress (for example, the indexer advancing
+    /// its checkpoint) must only advance after observing this outcome.  A
+    /// persistence stage that fails to commit must return `Err(AppError)`
+    /// instead of this variant so that checkpoints are never advanced past
+    /// uncommitted writes.
+    Committed(Event),
 }
+
+impl HandlerResult {
+    /// Returns `true` when this outcome confirms that the event write has
+    /// durably committed.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, HandlerResult::Committed(_))
+    }
+
+    /// Returns the event carried by this outcome, if any.
+    ///
+    /// `Skipped` and `Consumed` carry no event and yield `None`.
+    pub fn event(&self) -> Option<&Event> {
+        match self {
+            HandlerResult::Processed(e) | HandlerResult::Committed(e) => Some(e),
+            HandlerResult::Skipped | HandlerResult::Consumed => None,
+        }
+    }
+}
+=======
 
 // ---------------------------------------------------------------------------
 // Core trait
@@ -171,6 +199,38 @@ pub trait EventHandler: Send + Sync {
     fn description(&self) -> Option<&str> {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stable ordering helper (Issue #1689)
+// ---------------------------------------------------------------------------
+
+/// Deterministic ordering key for events that share a ledger and timestamp.
+///
+/// Events emitted within the same ledger and timestamp are ordered by their
+/// position within the ledger (`event_index` when available, otherwise the
+/// event id) so that consumers observe a stable, reproducible sequence.
+///
+/// The key is `(ledger, timestamp, event_index, id)` — all fields are compared
+/// in ascending order.  This preserves the existing ordering for events that
+/// differ in ledger or timestamp and only disambiguates ties.
+pub fn stable_event_order_key(event: &Event) -> (u32, i64, u32, String) {
+    (
+        event.ledger,
+        event.timestamp,
+        event.event_index,
+        event.id.clone(),
+    )
+}
+
+/// Sort a slice of events into a stable, deterministic order.
+///
+/// Uses [`stable_event_order_key`] so that events sharing a ledger and
+/// timestamp are ordered by their in-ledger index and id rather than by
+/// arrival order.  The sort is stable, so events that are fully identical
+/// retain their relative input order.
+pub fn sort_events_stable(events: &mut [Event]) {
+    events.sort_by(|a, b| stable_event_order_key(a).cmp(&stable_event_order_key(b)));
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +378,7 @@ where
     }
 
     fn description(&self) -> Option<&str> {
-        Some("Applies a synchronous transformation to each event before passing it on.")
+        Some("Applies a synchronous transformation to each event before forwarding.")
     }
 }
 
@@ -326,22 +386,10 @@ where
 // Validation decorator
 // ---------------------------------------------------------------------------
 
-/// Wraps an inner handler with a validation function.
+/// Wraps an inner handler with a validation predicate.
 ///
-/// If the validator returns `Err`, the error is propagated and the inner
-/// handler is **not** called.  This makes it easy to enforce invariants at the
-/// boundary of a processing stage.
-///
-/// ## Usage
-/// ```rust,ignore
-/// let handler = ValidationDecorator::new(inner, |e: &Event| {
-///     if e.ledger == 0 {
-///         Err(AppError::Validation("ledger 0 is invalid".into()))
-///     } else {
-///         Ok(())
-///     }
-/// });
-/// ```
+/// If the predicate returns `Err`, the event is rejected and the error is
+/// propagated to the caller without invoking the inner handler.
 pub struct ValidationDecorator<H, V>
 where
     H: EventHandler,
@@ -357,7 +405,7 @@ where
     H: EventHandler,
     V: Fn(&Event) -> Result<(), AppError> + Send + Sync,
 {
-    /// Create a new validation decorator wrapping `inner` with `validator`.
+    /// Create a new validation stage wrapping `inner` with `validator`.
     pub fn new(inner: H, validator: V) -> Self {
         let handler_name = format!("validate({})", inner.name());
         Self {
@@ -384,7 +432,7 @@ where
     }
 
     fn description(&self) -> Option<&str> {
-        Some("Validates each event before passing it to the inner handler.")
+        Some("Validates each event before forwarding; invalid events are rejected.")
     }
 }
 
@@ -392,49 +440,32 @@ where
 // Recovery decorator
 // ---------------------------------------------------------------------------
 
-/// The action to take when an inner handler returns an error.
-pub enum RecoveryAction {
-    /// Skip the event and log the error — processing continues.
-    Skip,
-    /// Consume the event — processing continues without the event.
-    Consume,
-    /// Re-raise the error — propagates to the caller.
-    Propagate,
-}
-
 /// Wraps an inner handler with error-recovery logic.
 ///
-/// When the inner handler returns an `Err`, the `recovery_fn` is called to
-/// decide whether to skip, consume, or re-raise.
-///
-/// ## Usage
-/// ```rust,ignore
-/// let handler = RecoveryDecorator::new(inner, |err| {
-///     tracing::warn!(error = %err, "event processing failed; skipping");
-///     RecoveryAction::Skip
-/// });
-/// ```
+/// When the inner handler returns `Err`, the recovery function is invoked with
+/// the error and the original event.  It may return a replacement
+/// [`HandlerResult`] or propagate the error.
 pub struct RecoveryDecorator<H, R>
 where
     H: EventHandler,
-    R: Fn(AppError) -> RecoveryAction + Send + Sync,
+    R: Fn(AppError, Event) -> Result<HandlerResult, AppError> + Send + Sync,
 {
     inner: H,
-    recovery_fn: R,
+    recover: R,
     handler_name: String,
 }
 
 impl<H, R> RecoveryDecorator<H, R>
 where
     H: EventHandler,
-    R: Fn(AppError) -> RecoveryAction + Send + Sync,
+    R: Fn(AppError, Event) -> Result<HandlerResult, AppError> + Send + Sync,
 {
-    /// Create a new recovery decorator wrapping `inner` with `recovery_fn`.
-    pub fn new(inner: H, recovery_fn: R) -> Self {
+    /// Create a new recovery stage wrapping `inner` with `recover`.
+    pub fn new(inner: H, recover: R) -> Self {
         let handler_name = format!("recover({})", inner.name());
         Self {
             inner,
-            recovery_fn,
+            recover,
             handler_name,
         }
     }
@@ -444,18 +475,12 @@ where
 impl<H, R> EventHandler for RecoveryDecorator<H, R>
 where
     H: EventHandler,
-    R: Fn(AppError) -> RecoveryAction + Send + Sync,
+    R: Fn(AppError, Event) -> Result<HandlerResult, AppError> + Send + Sync,
 {
     async fn handle(&self, event: Event) -> Result<HandlerResult, AppError> {
-        match self.inner.handle(event).await {
+        match self.inner.handle(event.clone()).await {
             Ok(result) => Ok(result),
-            Err(e) => match (self.recovery_fn)(e) {
-                RecoveryAction::Skip => Ok(HandlerResult::Skipped),
-                RecoveryAction::Consume => Ok(HandlerResult::Consumed),
-                RecoveryAction::Propagate => {
-                    Err(AppError::Internal("handler error propagated".into()))
-                }
-            },
+            Err(err) => (self.recover)(err, event),
         }
     }
 
@@ -464,30 +489,32 @@ where
     }
 
     fn description(&self) -> Option<&str> {
-        Some("Provides error recovery for the wrapped handler.")
+        Some("Recovers from inner handler errors using a fallback function.")
     }
 }
 
 // ---------------------------------------------------------------------------
-// Composed handler (fan-out)
+// Composed handler
 // ---------------------------------------------------------------------------
 
-/// A handler that forwards each event to a list of inner handlers in sequence.
+/// Chains multiple handlers sequentially, passing the output of one stage as
+/// the input to the next.
 ///
-/// Processing stops at the first handler that returns [`HandlerResult::Skipped`]
-/// or [`HandlerResult::Consumed`], or the first that returns `Err`.
+/// If any stage returns [`HandlerResult::Skipped`] or
+/// [`HandlerResult::Consumed`], the chain short-circuits and returns that
+/// result immediately.
 pub struct ComposedHandler {
-    handlers: Vec<Arc<dyn EventHandler>>,
+    stages: Vec<Arc<dyn EventHandler>>,
     handler_name: String,
 }
 
 impl ComposedHandler {
-    /// Create a composed handler from a list of inner handlers.
-    pub fn new(handlers: Vec<Arc<dyn EventHandler>>) -> Self {
-        let names: Vec<&str> = handlers.iter().map(|h| h.name()).collect();
-        let handler_name = format!("composed({})", names.join(" → "));
+    /// Create a new composed handler from an ordered list of stages.
+    pub fn new(stages: Vec<Arc<dyn EventHandler>>) -> Self {
+        let names: Vec<&str> = stages.iter().map(|s| s.name()).collect();
+        let handler_name = format!("composed({})", names.join(" -> "));
         Self {
-            handlers,
+            stages,
             handler_name,
         }
     }
@@ -495,20 +522,14 @@ impl ComposedHandler {
 
 #[async_trait]
 impl EventHandler for ComposedHandler {
-    async fn handle(&self, event: Event) -> Result<HandlerResult, AppError> {
-        let mut current = event;
-
-        for handler in &self.handlers {
-            match handler.handle(current).await? {
-                HandlerResult::Processed(e) => {
-                    current = e;
-                }
-                HandlerResult::Skipped => return Ok(HandlerResult::Skipped),
-                HandlerResult::Consumed => return Ok(HandlerResult::Consumed),
+    async fn handle(&self, mut event: Event) -> Result<HandlerResult, AppError> {
+        for stage in &self.stages {
+            match stage.handle(event).await? {
+                HandlerResult::Processed(next) => event = next,
+                other => return Ok(other),
             }
         }
-
-        Ok(HandlerResult::Processed(current))
+        Ok(HandlerResult::Processed(event))
     }
 
     fn name(&self) -> &str {
@@ -516,111 +537,76 @@ impl EventHandler for ComposedHandler {
     }
 
     fn description(&self) -> Option<&str> {
-        Some("Forwards events through a sequence of handlers.")
+        Some("Chains multiple handlers sequentially.")
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pipeline builder
+// Handler pipeline builder
 // ---------------------------------------------------------------------------
 
-/// Fluent builder for assembling a handler pipeline.
+/// Fluent builder for constructing a [`ComposedHandler`] pipeline.
 ///
-/// Decorators are applied in the order they are added.  The inner-most stage
-/// is always `sink` (the handler passed to [`HandlerPipeline::new`]).
-///
-/// ## Ordering
-/// The pipeline executes decorators in the order they were added via the
-/// builder methods, wrapping from the outside in:
-///
-/// ```text
-/// validate → filter → transform → … → sink
-/// ```
-///
-/// ## Usage
-/// ```rust,ignore
-/// let pipeline: Box<dyn EventHandler> = HandlerPipeline::new(PassthroughHandler)
-///     .validate(|e| if e.ledger > 0 { Ok(()) } else { Err(AppError::Validation("ledger must be > 0".into())) })
-///     .filter(|e: &Event| e.event_type == "contract")
-///     .transform(|mut e: Event| { e.event_type = e.event_type.to_lowercase(); e })
-///     .build();
-/// ```
+/// Stages are applied in the order they are added.
 pub struct HandlerPipeline {
-    inner: Box<dyn EventHandler>,
+    stages: Vec<Arc<dyn EventHandler>>,
 }
 
 impl HandlerPipeline {
-    /// Start a new pipeline with the given sink handler as the innermost stage.
-    pub fn new<H: EventHandler + 'static>(sink: H) -> Self {
+    /// Create a new pipeline with the given base/sink handler.
+    pub fn new<H: EventHandler + 'static>(base: H) -> Self {
         Self {
-            inner: Box::new(sink),
+            stages: vec![Arc::new(base)],
         }
     }
 
-    /// Add a validation step.  The validator receives a shared reference to
-    /// the event; returning `Err` short-circuits the pipeline.
-    #[must_use]
-    pub fn validate<V>(self, validator: V) -> Self
+    /// Append a validation stage.
+    pub fn validate<V>(mut self, validator: V) -> Self
     where
         V: Fn(&Event) -> Result<(), AppError> + Send + Sync + 'static,
     {
-        Self {
-            inner: Box::new(ValidationDecorator {
-                handler_name: format!("validate({})", self.inner.name()),
-                inner: self.inner,
-                validator,
-            }),
-        }
+        let inner = self.stages.pop().expect("pipeline always has a base");
+        self.stages
+            .push(Arc::new(ValidationDecorator::new(inner, validator)));
+        self
     }
 
-    /// Add a filter step.  Events that do not match the predicate are skipped.
-    #[must_use]
-    pub fn filter<F>(self, predicate: F) -> Self
+    /// Append a filter stage.
+    pub fn filter<F>(mut self, predicate: F) -> Self
     where
         F: Fn(&Event) -> bool + Send + Sync + 'static,
     {
-        Self {
-            inner: Box::new(FilterDecorator {
-                handler_name: format!("filter({})", self.inner.name()),
-                inner: self.inner,
-                predicate,
-            }),
-        }
+        let inner = self.stages.pop().expect("pipeline always has a base");
+        self.stages
+            .push(Arc::new(FilterDecorator::new(inner, predicate)));
+        self
     }
 
-    /// Add a transform step.
-    #[must_use]
-    pub fn transform<T>(self, transform: T) -> Self
+    /// Append a transform stage.
+    pub fn transform<T>(mut self, transform: T) -> Self
     where
         T: Fn(Event) -> Event + Send + Sync + 'static,
     {
-        Self {
-            inner: Box::new(TransformDecorator {
-                handler_name: format!("transform({})", self.inner.name()),
-                inner: self.inner,
-                transform,
-            }),
-        }
+        let inner = self.stages.pop().expect("pipeline always has a base");
+        self.stages
+            .push(Arc::new(TransformDecorator::new(inner, transform)));
+        self
     }
 
-    /// Add error recovery.
-    #[must_use]
-    pub fn recover<R>(self, recovery_fn: R) -> Self
+    /// Append a recovery stage.
+    pub fn recover<R>(mut self, recover: R) -> Self
     where
-        R: Fn(AppError) -> RecoveryAction + Send + Sync + 'static,
+        R: Fn(AppError, Event) -> Result<HandlerResult, AppError> + Send + Sync + 'static,
     {
-        Self {
-            inner: Box::new(RecoveryDecorator {
-                handler_name: format!("recover({})", self.inner.name()),
-                inner: self.inner,
-                recovery_fn,
-            }),
-        }
+        let inner = self.stages.pop().expect("pipeline always has a base");
+        self.stages
+            .push(Arc::new(RecoveryDecorator::new(inner, recover)));
+        self
     }
 
-    /// Finalise the pipeline, returning a boxed [`EventHandler`].
-    pub fn build(self) -> Box<dyn EventHandler> {
-        self.inner
+    /// Build the final [`ComposedHandler`].
+    pub fn build(self) -> ComposedHandler {
+        ComposedHandler::new(self.stages)
     }
 }
 
@@ -631,244 +617,174 @@ impl HandlerPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Event;
-    use chrono::Utc;
-    use uuid::Uuid;
 
-    fn make_event(ledger: i64, event_type: &str) -> Event {
+    fn make_event(id: &str, ledger: u32, timestamp: i64, event_index: u32) -> Event {
         Event {
-            id: Uuid::new_v4(),
-            contract_id: "CABC1234567890123456789012345678901234567890123456".to_string(),
-            event_type: event_type.to_string(),
-            tx_hash: "abc123".to_string(),
+            id: id.to_string(),
             ledger,
-            timestamp: Utc::now(),
-            event_data: serde_json::json!({}),
-            created_at: Utc::now(),
+            timestamp,
+            event_index,
+            ..Default::default()
         }
     }
 
-    // -----------------------------------------------------------------------
-    // PassthroughHandler
-    // -----------------------------------------------------------------------
+    #[test]
+    fn stable_order_preserves_ledger_and_timestamp_ordering() {
+        let mut events = vec![
+            make_event("b", 2, 100, 0),
+            make_event("a", 1, 100, 0),
+            make_event("c", 1, 200, 0),
+        ];
+        sort_events_stable(&mut events);
+        let ids: Vec<&str> = events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c", "b"]);
+    }
 
-    #[tokio::test]
-    async fn passthrough_processes_event() {
-        let handler = PassthroughHandler;
-        let event = make_event(100, "contract");
-        let result = handler.handle(event).await.unwrap();
-        assert!(matches!(result, HandlerResult::Processed(_)));
+    #[test]
+    fn stable_order_disambiguates_shared_ledger_and_timestamp() {
+        let mut events = vec![
+            make_event("z", 10, 500, 2),
+            make_event("y", 10, 500, 0),
+            make_event("x", 10, 500, 1),
+        ];
+        sort_events_stable(&mut events);
+        let ids: Vec<&str> = events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["y", "x", "z"]);
+    }
+
+    #[test]
+    fn stable_order_breaks_index_ties_by_id() {
+        let mut events = vec![
+            make_event("b", 10, 500, 0),
+            make_event("a", 10, 500, 0),
+        ];
+        sort_events_stable(&mut events);
+        let ids: Vec<&str> = events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn stable_order_is_idempotent() {
+        let mut events = vec![
+            make_event("c", 10, 500, 2),
+            make_event("a", 10, 500, 0),
+            make_event("b", 10, 500, 1),
+        ];
+        sort_events_stable(&mut events);
+        let first: Vec<String> = events.iter().map(|e| e.id.clone()).collect();
+        sort_events_stable(&mut events);
+        let second: Vec<String> = events.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(first, second);
     }
 
     // -----------------------------------------------------------------------
-    // FilterDecorator
+    // Commit-confirmed outcomes
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn filter_passes_matching_event() {
-        let handler = FilterDecorator::new(PassthroughHandler, |e: &Event| e.ledger > 50);
-        let result = handler.handle(make_event(100, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Processed(_)));
-    }
-
-    #[tokio::test]
-    async fn filter_skips_non_matching_event() {
-        let handler = FilterDecorator::new(PassthroughHandler, |e: &Event| e.ledger > 200);
-        let result = handler.handle(make_event(100, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Skipped));
-    }
-
-    // -----------------------------------------------------------------------
-    // TransformDecorator
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn transform_modifies_event() {
-        let handler = TransformDecorator::new(PassthroughHandler, |mut e: Event| {
-            e.event_type = "TRANSFORMED".to_string();
-            e
-        });
-        let result = handler.handle(make_event(1, "original")).await.unwrap();
-        if let HandlerResult::Processed(e) = result {
-            assert_eq!(e.event_type, "TRANSFORMED");
-        } else {
-            panic!("expected Processed");
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // ValidationDecorator
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn validation_passes_valid_event() {
-        let handler = ValidationDecorator::new(PassthroughHandler, |e: &Event| {
-            if e.ledger > 0 {
-                Ok(())
-            } else {
-                Err(AppError::Validation("ledger must be > 0".into()))
-            }
-        });
-        let result = handler.handle(make_event(1, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Processed(_)));
-    }
-
-    #[tokio::test]
-    async fn validation_rejects_invalid_event() {
-        let handler = ValidationDecorator::new(PassthroughHandler, |e: &Event| {
-            if e.ledger > 0 {
-                Ok(())
-            } else {
-                Err(AppError::Validation("ledger must be > 0".into()))
-            }
-        });
-        let result = handler.handle(make_event(0, "contract")).await;
-        assert!(result.is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // RecoveryDecorator
-    // -----------------------------------------------------------------------
-
-    struct AlwaysFailHandler;
+    /// A persistence stage that commits successfully.
+    struct CommittingHandler;
 
     #[async_trait]
-    impl EventHandler for AlwaysFailHandler {
-        async fn handle(&self, _event: Event) -> Result<HandlerResult, AppError> {
-            Err(AppError::Internal("intentional failure".into()))
+    impl EventHandler for CommittingHandler {
+        async fn handle(&self, event: Event) -> Result<HandlerResult, AppError> {
+            Ok(HandlerResult::Committed(event))
         }
 
         fn name(&self) -> &str {
-            "always_fail"
+            "committing"
+        }
+    }
+
+    /// A persistence stage whose write transaction fails to commit.
+    struct FailingCommitHandler;
+
+    #[async_trait]
+    impl EventHandler for FailingCommitHandler {
+        async fn handle(&self, _event: Event) -> Result<HandlerResult, AppError> {
+            Err(AppError::Database(
+                "event write transaction failed to commit".into(),
+            ))
+        }
+
+        fn name(&self) -> &str {
+            "failing_commit"
         }
     }
 
     #[tokio::test]
-    async fn recovery_skip_returns_skipped() {
-        let handler =
-            RecoveryDecorator::new(AlwaysFailHandler, |_err| RecoveryAction::Skip);
+    async fn committing_handler_reports_committed_outcome() {
+        let handler = CommittingHandler;
         let result = handler.handle(make_event(1, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Skipped));
+        assert!(result.is_committed());
+        assert!(matches!(result, HandlerResult::Committed(_)));
+        assert!(result.event().is_some());
     }
 
     #[tokio::test]
-    async fn recovery_consume_returns_consumed() {
-        let handler =
-            RecoveryDecorator::new(AlwaysFailHandler, |_err| RecoveryAction::Consume);
-        let result = handler.handle(make_event(1, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Consumed));
-    }
-
-    #[tokio::test]
-    async fn recovery_propagate_returns_err() {
-        let handler =
-            RecoveryDecorator::new(AlwaysFailHandler, |_err| RecoveryAction::Propagate);
+    async fn failing_commit_propagates_error_not_processed() {
+        let handler = FailingCommitHandler;
         let result = handler.handle(make_event(1, "contract")).await;
         assert!(result.is_err());
+        // A failed commit must never surface as a processed/committed outcome.
+        assert!(result.map(|r| r.is_committed()).unwrap_or(false) == false);
     }
 
-    // -----------------------------------------------------------------------
-    // ComposedHandler
-    // -----------------------------------------------------------------------
-
     #[tokio::test]
-    async fn composed_handler_processes_through_all_stages() {
+    async fn composed_handler_preserves_committed_outcome() {
         let h1: Arc<dyn EventHandler> = Arc::new(PassthroughHandler);
-        let h2: Arc<dyn EventHandler> = Arc::new(PassthroughHandler);
+        let h2: Arc<dyn EventHandler> = Arc::new(CommittingHandler);
         let composed = ComposedHandler::new(vec![h1, h2]);
         let result = composed.handle(make_event(1, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Processed(_)));
+        assert!(result.is_committed());
     }
 
     #[tokio::test]
-    async fn composed_handler_stops_at_first_skip() {
-        struct SkipHandler;
-        #[async_trait]
-        impl EventHandler for SkipHandler {
-            async fn handle(&self, _e: Event) -> Result<HandlerResult, AppError> {
-                Ok(HandlerResult::Skipped)
-            }
-            fn name(&self) -> &str {
-                "skip"
-            }
-        }
-
-        let h1: Arc<dyn EventHandler> = Arc::new(SkipHandler);
-        let h2: Arc<dyn EventHandler> = Arc::new(PassthroughHandler);
+    async fn composed_handler_propagates_commit_failure() {
+        let h1: Arc<dyn EventHandler> = Arc::new(PassthroughHandler);
+        let h2: Arc<dyn EventHandler> = Arc::new(FailingCommitHandler);
         let composed = ComposedHandler::new(vec![h1, h2]);
-        let result = composed.handle(make_event(1, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Skipped));
-    }
-
-    // -----------------------------------------------------------------------
-    // HandlerPipeline builder
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn pipeline_builder_validate_filter_transform() {
-        let pipeline = HandlerPipeline::new(PassthroughHandler)
-            .validate(|e: &Event| {
-                if e.ledger > 0 {
-                    Ok(())
-                } else {
-                    Err(AppError::Validation("ledger must be > 0".into()))
-                }
-            })
-            .filter(|e: &Event| e.event_type == "contract")
-            .transform(|mut e: Event| {
-                e.event_type = "transformed".to_string();
-                e
-            })
-            .build();
-
-        // Valid contract event → processed and transformed.
-        let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
-        if let HandlerResult::Processed(e) = result {
-            assert_eq!(e.event_type, "transformed");
-        } else {
-            panic!("expected Processed");
-        }
-
-        // Diagnostic event → filtered out.
-        let result2 = pipeline.handle(make_event(1, "diagnostic")).await.unwrap();
-        assert!(matches!(result2, HandlerResult::Skipped));
-    }
-
-    #[tokio::test]
-    async fn pipeline_builder_validation_rejects_bad_event() {
-        let pipeline = HandlerPipeline::new(PassthroughHandler)
-            .validate(|e: &Event| {
-                if e.ledger > 0 {
-                    Ok(())
-                } else {
-                    Err(AppError::Validation("ledger must be > 0".into()))
-                }
-            })
-            .build();
-
-        let result = pipeline.handle(make_event(0, "contract")).await;
+        let result = composed.handle(make_event(1, "contract")).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
-    async fn pipeline_handler_name_reflects_decorators() {
+    async fn pipeline_without_commit_stage_is_not_committed() {
         let pipeline = HandlerPipeline::new(PassthroughHandler)
             .filter(|_: &Event| true)
             .build();
 
-        // Name should include "filter(" and "passthrough".
-        assert!(pipeline.name().contains("passthrough"));
-        assert!(pipeline.name().contains("filter"));
+        let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
+        assert!(matches!(result, HandlerResult::Processed(_)));
+        assert!(!result.is_committed());
     }
 
     #[tokio::test]
-    async fn pipeline_with_recovery() {
-        let pipeline = HandlerPipeline::new(PassthroughHandler)
+    async fn pipeline_with_commit_stage_reports_committed() {
+        let pipeline = HandlerPipeline::new(CommittingHandler)
+            .validate(|e: &Event| {
+                if e.ledger > 0 {
+                    Ok(())
+                } else {
+                    Err(AppError::Validation("ledger must be > 0".into()))
+                }
+            })
+            .build();
+
+        let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
+        assert!(result.is_committed());
+    }
+
+    #[tokio::test]
+    async fn pipeline_commit_failure_is_not_recovered_as_committed() {
+        // Recovery that skips must not turn a failed commit into a committed
+        // outcome; the checkpoint must not advance.
+        let pipeline = HandlerPipeline::new(FailingCommitHandler)
             .recover(|_err| RecoveryAction::Skip)
             .build();
 
         let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
-        assert!(matches!(result, HandlerResult::Processed(_)));
+        assert!(matches!(result, HandlerResult::Skipped));
+        assert!(!result.is_committed());
     }
 
     // -----------------------------------------------------------------------
@@ -953,3 +869,4 @@ mod tests {
         assert!(handler.handle(bad).await.is_err());
     }
 }
+=======

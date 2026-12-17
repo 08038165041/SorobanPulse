@@ -74,13 +74,37 @@ impl ContentFilter {
     /// Evaluate the filter against an event's JSON data. Returns `true` when the
     /// notification should be delivered. A path that does not resolve, or a type
     /// mismatch, evaluates to `false` (the event does not match the predicate).
+    ///
+    /// This is a fail-closed convenience wrapper around [`Self::try_evaluate`]:
+    /// malformed filters, invalid regexes, or unexpected data types never allow
+    /// delivery.
     pub fn evaluate(&self, data: &Value) -> bool {
-        let Some(segments) = parse_path(&self.path) else {
-            return false;
-        };
+        matches!(self.try_evaluate(data), Ok(true))
+    }
+
+    /// Evaluate the filter against an event's JSON data, distinguishing a
+    /// legitimate non-match (`Ok(false)`) from invalid filter data or an
+    /// unexpected value type (`Err`). Callers that must fail closed should
+    /// treat any `Err` as "do not deliver".
+    ///
+    /// Errors are human-readable and never include the filter's `value` (which
+    /// may be sensitive) or the event payload.
+    pub fn try_evaluate(&self, data: &Value) -> Result<bool, String> {
+        let segments = parse_path(&self.path).ok_or_else(|| {
+            format!(
+                "content_filter path '{}' is malformed",
+                self.path
+            )
+        })?;
+        if segments.is_empty() {
+            return Err(format!(
+                "content_filter path '{}' does not select a field",
+                self.path
+            ));
+        }
         let Some(target) = resolve(data, &segments) else {
             // Absent field: only "ne" is satisfied (the value is not equal to it).
-            return self.op == FilterOp::Ne;
+            return Ok(self.op == FilterOp::Ne);
         };
         compare(target, self.op, &self.value)
     }
@@ -161,17 +185,23 @@ fn resolve<'a>(data: &'a Value, segments: &[Segment]) -> Option<&'a Value> {
 }
 
 /// Compare a resolved JSON value against the filter's string value.
-fn compare(target: &Value, op: FilterOp, expected: &str) -> bool {
+///
+/// Returns `Err` when the comparison cannot be performed safely (invalid
+/// regex, non-finite numeric operand, or an unexpected value type), so callers
+/// fail closed instead of silently delivering.
+fn compare(target: &Value, op: FilterOp, expected: &str) -> Result<bool, String> {
     match op {
-        FilterOp::Eq => values_equal(target, expected),
-        FilterOp::Ne => !values_equal(target, expected),
+        FilterOp::Eq => Ok(values_equal(target, expected)),
+        FilterOp::Ne => Ok(!values_equal(target, expected)),
         FilterOp::Gt | FilterOp::Lt | FilterOp::Gte | FilterOp::Lte => {
             ordered_compare(target, op, expected)
         }
         FilterOp::Contains => contains(target, expected),
-        FilterOp::Matches => regex::Regex::new(expected)
-            .map(|re| re.is_match(&scalar_to_string(target)))
-            .unwrap_or(false),
+        FilterOp::Matches => {
+            let re = regex::Regex::new(expected)
+                .map_err(|_| "content_filter value is not a valid regex".to_string())?;
+            Ok(re.is_match(&scalar_to_string(target)))
+        }
     }
 }
 
@@ -197,27 +227,30 @@ fn values_equal(target: &Value, expected: &str) -> bool {
     scalar_to_string(target) == expected
 }
 
-fn ordered_compare(target: &Value, op: FilterOp, expected: &str) -> bool {
+fn ordered_compare(target: &Value, op: FilterOp, expected: &str) -> Result<bool, String> {
     let ordering = match (as_number(target), expected.trim().parse::<f64>().ok()) {
-        (Some(a), Some(b)) => a.partial_cmp(&b),
+        (Some(a), Some(b)) => a
+            .partial_cmp(&b)
+            .ok_or_else(|| "content_filter comparison operand is not finite".to_string())?,
         // Fall back to lexicographic comparison for non-numeric operands.
-        _ => Some(scalar_to_string(target).as_str().cmp(expected)),
+        _ => scalar_to_string(target).as_str().cmp(expected),
     };
-    let Some(ord) = ordering else { return false };
-    match op {
-        FilterOp::Gt => ord.is_gt(),
-        FilterOp::Lt => ord.is_lt(),
-        FilterOp::Gte => ord.is_ge(),
-        FilterOp::Lte => ord.is_le(),
+    Ok(match op {
+        FilterOp::Gt => ordering.is_gt(),
+        FilterOp::Lt => ordering.is_lt(),
+        FilterOp::Gte => ordering.is_ge(),
+        FilterOp::Lte => ordering.is_le(),
         _ => unreachable!("ordered_compare only handles gt/lt/gte/lte"),
-    }
+    })
 }
 
-fn contains(target: &Value, expected: &str) -> bool {
+fn contains(target: &Value, expected: &str) -> Result<bool, String> {
     match target {
-        Value::Array(items) => items.iter().any(|item| values_equal(item, expected)),
-        Value::String(s) => s.contains(expected),
-        other => scalar_to_string(other).contains(expected),
+        Value::Array(items) => Ok(items.iter().any(|item| values_equal(item, expected))),
+        Value::String(s) => Ok(s.contains(expected)),
+        Value::Null => Ok("null".contains(expected)),
+        Value::Bool(_) | Value::Number(_) => Ok(scalar_to_string(target).contains(expected)),
+        Value::Object(_) => Err("content_filter 'contains' cannot be applied to an object".to_string()),
     }
 }
 
@@ -320,5 +353,64 @@ mod tests {
                 .expect("valid filter");
         assert_eq!(f.op, FilterOp::Gt);
         assert!(f.evaluate(&json!({"amount": "2000000"})));
+    }
+
+    #[test]
+    fn invalid_filter_data_fails_closed() {
+        // Malformed path: blocked, not delivered.
+        let bad_path = filter("amount", FilterOp::Eq, "1");
+        assert!(bad_path.try_evaluate(&json!({"amount": 1})).is_err());
+        assert!(!bad_path.evaluate(&json!({"amount": 1})));
+
+        // Empty selector: blocked.
+        let empty_selector = filter("$", FilterOp::Eq, "1");
+        assert!(empty_selector.try_evaluate(&json!({"amount": 1})).is_err());
+        assert!(!empty_selector.evaluate(&json!({"amount": 1})));
+
+        // Invalid regex: blocked rather than silently non-matching.
+        let bad_regex = filter("$.account", FilterOp::Matches, "[unclosed");
+        assert!(bad_regex.try_evaluate(&json!({"account": "GABC"})).is_err());
+        assert!(!bad_regex.evaluate(&json!({"account": "GABC"})));
+
+        // Unexpected type for "contains": blocked.
+        let bad_type = filter("$.meta", FilterOp::Contains, "x");
+        assert!(bad_type.try_evaluate(&json!({"meta": {"x": 1}})).is_err());
+        assert!(!bad_type.evaluate(&json!({"meta": {"x": 1}})));
+    }
+
+    #[test]
+    fn error_messages_do_not_leak_filter_value() {
+        let secret = "super-secret-token-value";
+        let bad_regex = filter("$.account", FilterOp::Matches, secret);
+        let err = bad_regex
+            .try_evaluate(&json!({"account": "GABC"}))
+            .expect_err("invalid regex must error");
+        assert!(!err.contains(secret), "error leaked filter value: {err}");
+
+        let bad_path = filter("$.", FilterOp::Eq, secret);
+        let err = bad_path
+            .try_evaluate(&json!({"account": "GABC"}))
+            .expect_err("malformed path must error");
+        assert!(!err.contains(secret), "error leaked filter value: {err}");
+    }
+
+    #[test]
+    fn valid_match_and_non_match_still_work() {
+        let f = filter("$.amount", FilterOp::Gt, "1000000");
+        assert_eq!(f.try_evaluate(&json!({"amount": 2000000})), Ok(true));
+        assert_eq!(f.try_evaluate(&json!({"amount": 500})), Ok(false));
+        // Absent field is a legitimate non-match (except "ne"), not an error.
+        assert_eq!(f.try_evaluate(&json!({"other": 1})), Ok(false));
+        let ne = filter("$.amount", FilterOp::Ne, "100");
+        assert_eq!(ne.try_evaluate(&json!({"other": 1})), Ok(true));
+    }
+
+    #[test]
+    fn empty_filter_list_allows_delivery() {
+        // No filters configured: every event is delivered.
+        let filters: Vec<ContentFilter> = Vec::new();
+        let data = json!({"amount": 1});
+        let allowed = filters.iter().all(|f| f.evaluate(&data));
+        assert!(allowed);
     }
 }
