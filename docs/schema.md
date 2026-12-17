@@ -72,6 +72,25 @@ CHECK (
 
 Enforces that `event_data` always has the expected shape. Prevents malformed payloads from being stored if the indexer or a replay job encounters unexpected RPC output.
 
+### Ledger hash encoding
+
+Stored chain links (the `ledger_hash` values persisted by the indexer and
+compared by the event handler when verifying continuity between ledgers)
+are expected to be **lowercase hexadecimal** strings of the exact length
+required by the Stellar protocol (64 hex characters for a SHA-256 ledger
+hash). Before comparing a stored chain link against a value reported by the
+RPC, the indexer validates the encoding of both values:
+
+- Values are normalized to lowercase before comparison, so an uppercase
+  hash from an RPC response still matches its stored lowercase counterpart.
+- Any value that is not valid hexadecimal, or that has an unexpected
+  length, is rejected as a chain-link mismatch rather than being compared
+  byte-for-byte. This prevents a malformed or attacker-supplied hash from
+  being treated as a valid link.
+- A mismatch is surfaced as an error (logged without the raw hash value)
+  and stops the affected ledger range from being indexed; the service does
+  not silently skip the ledger.
+
 ---
 
 ## Indexes
@@ -195,6 +214,15 @@ ALTER ROLE soroban_pulse SET plan_cache_mode = force_custom_plan;
 ---
 
 ## Migration History
+
+> **Fail-fast migrations:** Migrations are applied at startup and are
+> all-or-nothing. If any migration fails (SQL error, checksum mismatch,
+> lock timeout, or a partially applied migration), the indexer **aborts
+> startup** and exits with a non-zero status instead of continuing to
+> serve traffic against a partial schema. Operators should inspect the
+> error log, resolve the underlying issue (e.g. restore connectivity or
+> repair the schema), and restart the service. The service never
+> silently degrades to a partially migrated schema.
 
 | File | Description |
 |------|-------------|

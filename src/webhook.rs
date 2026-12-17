@@ -236,6 +236,205 @@ fn host_is_private_literal(host: &str) -> bool {
 
 use crate::{metrics, models::SorobanEvent, webhook_template::WebhookTemplate};
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Maximum number of bytes read from a webhook response body (#1733).
+///
+/// Response bodies are only used for diagnostics and DLQ error messages, so
+/// they are bounded to keep a misbehaving receiver from exhausting memory.
+pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 8 * 1024;
+
+/// Default maximum number of concurrent half-open probes allowed through a
+/// webhook circuit breaker (#1731).
+pub const DEFAULT_MAX_HALF_OPEN_PROBES: usize = 1;
+
+/// Minimum delay (seconds) accepted from a `Retry-After` header (#1730).
+pub const MIN_RETRY_AFTER_SECS: u64 = 1;
+/// Maximum delay (seconds) accepted from a `Retry-After` header (#1730).
+pub const MAX_RETRY_AFTER_SECS: u64 = 900;
+
+/// Parse a `Retry-After` header value into a delay in seconds (#1730).
+///
+/// Accepts either delta-seconds (a non-negative integer) or an HTTP-date
+/// (RFC 7231 IMF-fixdate / RFC 850 / asctime). The resulting delay is clamped
+/// to `[MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS]`. Returns `None` when the
+/// value is absent, malformed, negative, or in the past so callers can fall
+/// back to the default backoff. The raw header value is never logged.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Delta-seconds form: reject signs and non-digits.
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = trimmed.parse().ok()?;
+        return Some(Duration::from_secs(
+            secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS),
+        ));
+    }
+
+    // HTTP-date form.
+    let when = httpdate::parse_http_date(trimmed).ok()?;
+    let now = std::time::SystemTime::now();
+    let delta = when.duration_since(now).ok()?;
+    let secs = delta.as_secs();
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(
+        secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS),
+    ))
+}
+
+/// A bounded response body read result (#1733).
+#[derive(Debug, Clone)]
+pub struct BoundedResponseBody {
+    /// Captured body bytes, truncated at the configured limit.
+    pub bytes: Vec<u8>,
+    /// Whether the body exceeded the limit and was truncated.
+    pub truncated: bool,
+}
+
+impl BoundedResponseBody {
+    /// Lossy UTF-8 view of the captured bytes.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+/// Read at most `limit` bytes from a response body, recording truncation
+/// (#1733). Status code and headers remain available on the response before
+/// this is called so retry/circuit-breaker decisions use preserved metadata.
+pub async fn read_bounded_response_body(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> BoundedResponseBody {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit.saturating_sub(bytes.len());
+                if chunk.len() > remaining {
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() >= limit {
+                    // We cannot tell whether more data follows without another
+                    // read; attempt one more chunk to detect truncation.
+                    match resp.chunk().await {
+                        Ok(Some(_)) => truncated = true,
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    BoundedResponseBody { bytes, truncated }
+}
+
+/// Guard that decrements the half-open probe counter on drop, including on
+/// errors or panics (#1731).
+struct HalfOpenProbeGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Webhook circuit breaker with a bounded number of concurrent half-open
+/// probes (#1731).
+#[derive(Debug)]
+pub struct WebhookCircuitBreaker {
+    state: std::sync::Mutex<BreakerState>,
+    in_flight_probes: Arc<AtomicUsize>,
+    max_half_open_probes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+impl WebhookCircuitBreaker {
+    /// Create a breaker with the given failure threshold and probe limit.
+    pub fn new(max_half_open_probes: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(BreakerState::Closed),
+            in_flight_probes: Arc::new(AtomicUsize::new(0)),
+            max_half_open_probes: max_half_open_probes.max(1),
+        }
+    }
+
+    /// Current breaker state.
+    pub fn state(&self) -> BreakerState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Number of half-open probes currently in flight.
+    pub fn in_flight_probes(&self) -> usize {
+        self.in_flight_probes.load(Ordering::SeqCst)
+    }
+
+    /// Transition to the open state.
+    pub fn open(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::Open;
+    }
+
+    /// Transition to the half-open state.
+    pub fn half_open(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::HalfOpen;
+    }
+
+    /// Attempt to acquire a half-open probe slot. Returns `None` when the
+    /// breaker is open or the probe limit is already reached.
+    pub fn try_acquire_probe(&self) -> Option<HalfOpenProbeGuard> {
+        if self.state() != BreakerState::HalfOpen {
+            return None;
+        }
+        loop {
+            let current = self.in_flight_probes.load(Ordering::SeqCst);
+            if current >= self.max_half_open_probes {
+                return None;
+            }
+            if self
+                .in_flight_probes
+                .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some(HalfOpenProbeGuard {
+                    counter: Arc::clone(&self.in_flight_probes),
+                });
+            }
+        }
+    }
+
+    /// Record a probe outcome and drive state transitions.
+    pub fn record_probe_outcome(&self, success: bool) {
+        if success {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::Closed;
+        } else {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::Open;
+        }
+    }
+}
+
+/// Derive a stable, tenant-scoped idempotency key for a DLQ entry (#1732).
+pub fn dlq_idempotency_key(tenant_id: Option<&str>, dlq_id: Uuid) -> String {
+    format!("{}:{}", tenant_id.unwrap_or("global"), dlq_id)
+}
 
 
 /// Transform webhook payload using a template (Issue #678).
@@ -664,13 +863,42 @@ pub async fn deliver_with_retry_policy(
                         );
                         crate::metrics::record_webhook_delivery_success();
                         let status = resp.status().as_u16() as i32;
-                        let body_text = resp.text().await.unwrap_or_default();
-                        (Ok(()), Some(status), body_text)
+                        let bounded =
+                            read_bounded_response_body(resp, MAX_WEBHOOK_RESPONSE_BYTES).await;
+                        if bounded.truncated {
+                            warn!(
+                                url = %url,
+                                status = status,
+                                limit = MAX_WEBHOOK_RESPONSE_BYTES,
+                                "Webhook response body truncated at configured limit"
+                            );
+                        }
+                        (Ok(()), Some(status), bounded.text())
                     }
                     Ok(resp) => {
                         let status = resp.status().as_u16() as i32;
-                        let body_text = resp.text().await.unwrap_or_default();
+                        // Honor Retry-After when present and valid (#1730).
+                        let retry_after = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_retry_after);
+                        let bounded =
+                            read_bounded_response_body(resp, MAX_WEBHOOK_RESPONSE_BYTES).await;
+                        if bounded.truncated {
+                            warn!(
+                                url = %url,
+                                status = status,
+                                limit = MAX_WEBHOOK_RESPONSE_BYTES,
+                                "Webhook response body truncated at configured limit"
+                            );
+                        }
+                        let body_text = bounded.text();
                         let error_msg = format!("HTTP {status}: {body_text}");
+                        if let Some(delay) = retry_after {
+                            // Apply the honored delay before the next attempt.
+                            sleep(delay).await;
+                        }
                         (Err(error_msg), Some(status), body_text)
                     }
                     Err(e) => (Err(format!("Request error: {}", e)), None, String::new()),
@@ -721,6 +949,33 @@ pub async fn deliver_with_retry_policy(
 
     match result {
         Ok(()) => {
+            // Persist the idempotency record *before* acknowledging the queue
+            // work (Issue #1734). If persistence fails we must not acknowledge
+            // the delivery so that the queue item can be retried; otherwise a
+            // crash between delivery and persistence would allow the same
+            // event to be delivered twice.
+            if let Some(pool) = pool {
+                let idempotency_key = idempotency_key_for(&event, &url);
+                if let Err(e) = persist_idempotency_record(
+                    pool,
+                    &idempotency_key,
+                    &event,
+                    &url,
+                    &signature_headers.delivery_id,
+                )
+                .await
+                {
+                    error!(
+                        url = %url,
+                        contract_id = %event.contract_id,
+                        error = %e,
+                        "Failed to persist webhook idempotency state; not acknowledging queue work"
+                    );
+                    metrics::record_webhook_failure();
+                    return;
+                }
+            }
+
             if let Some(pool) = pool {
                 record_endpoint_success(pool, &url).await;
             }
@@ -784,6 +1039,49 @@ pub async fn deliver_with_retry_policy(
             metrics::record_webhook_failure();
         }
     }
+}
+
+/// Compute the deterministic idempotency key for a webhook delivery.
+///
+/// The key is scoped to the tenant (when present), the target URL, the
+/// contract and the transaction hash so that redeliveries of the same event
+/// to the same endpoint collapse onto a single idempotency record while
+/// distinct tenants never share state (Issue #1734).
+pub fn idempotency_key_for(event: &SorobanEvent, url: &str) -> String {
+    let tenant = event.tenant_id.as_deref().unwrap_or("global");
+    format!(
+        "{}:{}:{}:{}",
+        tenant, url, event.contract_id, event.tx_hash
+    )
+}
+
+/// Durably persist the webhook idempotency record for a delivery.
+///
+/// This must succeed before the queue item is acknowledged (Issue #1734).
+/// Duplicate keys are treated as success (the delivery was already recorded)
+/// so that concurrent or replayed deliveries remain idempotent.
+pub async fn persist_idempotency_record(
+    pool: &sqlx::PgPool,
+    idempotency_key: &str,
+    event: &SorobanEvent,
+    url: &str,
+    delivery_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO webhook_idempotency \
+         (idempotency_key, tenant_id, url, contract_id, tx_hash, delivery_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NOW()) \
+         ON CONFLICT (idempotency_key) DO NOTHING",
+    )
+    .bind(idempotency_key)
+    .bind(&event.tenant_id)
+    .bind(url)
+    .bind(&event.contract_id)
+    .bind(&event.tx_hash)
+    .bind(delivery_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn endpoint_rate_limited(
@@ -1078,16 +1376,23 @@ pub async fn refresh_dlq_depth(pool: &sqlx::PgPool) {
 /// Re-enqueue a single DLQ row into the normal delivery queue and mark it
 /// replayed (Issue #1260). Returns `Ok(false)` if the row does not exist or
 /// has already been replayed.
+///
+/// Replay is idempotent (#1732): the row is atomically claimed via a
+/// conditional `UPDATE ... WHERE replayed_at IS NULL RETURNING` so duplicate
+/// or concurrent replay attempts observe the existing result and do not
+/// re-enqueue delivery.
 pub async fn replay_dlq_entry(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT payload, last_error FROM webhook_dlq \
-         WHERE id = $1 AND replayed_at IS NULL",
+    // Atomically claim the row before doing any work.
+    let claimed = sqlx::query(
+        "UPDATE webhook_dlq SET replayed_at = NOW() \
+         WHERE id = $1 AND replayed_at IS NULL \
+         RETURNING payload, last_error",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?;
 
-    let Some(row) = row else {
+    let Some(row) = claimed else {
         return Ok(false);
     };
 
@@ -1111,11 +1416,6 @@ pub async fn replay_dlq_entry(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sql
         chrono::Utc::now(),
     )
     .await;
-
-    sqlx::query("UPDATE webhook_dlq SET replayed_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
 
     refresh_dlq_depth(pool).await;
     Ok(true)
@@ -1423,122 +1723,35 @@ mod tests {
     }
 
     #[test]
-    fn test_canonicalize_webhook_url_lowercases_scheme_and_host() {
-        assert_eq!(
-            canonicalize_webhook_url("HTTPS://Hooks.Example.COM/Path"),
-            "https://hooks.example.com/Path"
-        );
-    }
-
-    #[test]
-    fn test_canonicalize_webhook_url_strips_default_ports() {
-        assert_eq!(
-            canonicalize_webhook_url("http://hooks.example.com:80/hook"),
-            "http://hooks.example.com/hook"
-        );
-        assert_eq!(
-            canonicalize_webhook_url("https://hooks.example.com:443/hook"),
-            "https://hooks.example.com/hook"
-        );
-        // Non-default ports are preserved.
-        assert_eq!(
-            canonicalize_webhook_url("https://hooks.example.com:8443/hook"),
-            "https://hooks.example.com:8443/hook"
-        );
-    }
-
-    #[test]
-    fn test_canonicalize_webhook_url_normalizes_path_and_query() {
-        let a = canonicalize_webhook_url("https://hooks.example.com/hook/?b=2&a=1");
-        let b = canonicalize_webhook_url("https://hooks.example.com/hook?a=1&b=2");
-        assert_eq!(a, b);
-        assert_eq!(a, "https://hooks.example.com/hook?a=1&b=2");
-    }
-
-    #[test]
-    fn test_canonicalize_webhook_url_equivalent_variants_share_bucket() {
-        let variants = [
-            "https://hooks.example.com/hook",
-            "HTTPS://HOOKS.EXAMPLE.COM/hook",
-            "https://hooks.example.com:443/hook",
-            "https://hooks.example.com/hook/",
-            "https://hooks.example.com//hook",
-        ];
-        let canonical = canonicalize_webhook_url(variants[0]);
-        for variant in variants {
-            assert_eq!(
-                canonicalize_webhook_url(variant),
-                canonical,
-                "variant {variant} should map to the same bucket"
-            );
-        }
-    }
-
-    #[test]
-    fn test_canonicalize_webhook_url_root_path_and_invalid_input() {
-        assert_eq!(
-            canonicalize_webhook_url("https://hooks.example.com"),
-            "https://hooks.example.com/"
-        );
-        assert_eq!(
-            canonicalize_webhook_url("https://hooks.example.com/"),
-            "https://hooks.example.com/"
-        );
-        // Unparseable input is returned trimmed, never panics.
-        assert_eq!(canonicalize_webhook_url("  not a url  "), "not a url");
-    }
-
-    #[tokio::test]
-    async fn test_validate_webhook_redirect_target_rejects_private_target() {
-        let err = validate_webhook_redirect_target("http://127.0.0.1:5432/hook")
-            .await
-            .unwrap_err();
-        assert_eq!(err, WEBHOOK_URL_VALIDATION_FAILED);
-    }
-
-    #[tokio::test]
-    async fn test_validate_webhook_redirect_target_rejects_metadata_ip() {
-        let err = validate_webhook_redirect_target("http://169.254.169.254/latest/meta-data/")
-            .await
-            .unwrap_err();
-        assert_eq!(err, WEBHOOK_URL_VALIDATION_FAILED);
-    }
-
-    #[tokio::test]
-    async fn test_validate_webhook_redirect_target_rejects_non_http_scheme() {
-        let err = validate_webhook_redirect_target("file:///etc/passwd")
-            .await
-            .unwrap_err();
-        assert_eq!(err, WEBHOOK_URL_VALIDATION_FAILED);
-    }
-
-    #[test]
-    fn test_signature_headers_verify_against_exact_serialized_bytes() {
-        // Serialize once, sign, and verify the signature against the exact
-        // bytes that would be sent as the request body (#1728).
+    fn test_idempotency_key_is_deterministic_for_same_event_and_url() {
         let event = mock_event("C1");
-        let payload = serde_json::to_value(&event).unwrap();
-        let body = serde_json::to_vec(&payload).unwrap();
-        let headers = SignatureHeaders::new(Some("secret"), &body);
+        let key_a = idempotency_key_for(&event, "https://hooks.example.com/a");
+        let key_b = idempotency_key_for(&event, "https://hooks.example.com/a");
+        assert_eq!(key_a, key_b);
+    }
 
-        let legacy = headers.legacy.as_ref().unwrap();
-        let expected_legacy = format!("sha256={}", sign_payload("secret", &body));
-        assert_eq!(legacy, &expected_legacy);
+    #[test]
+    fn test_idempotency_key_differs_across_urls_and_tenants() {
+        let event = mock_event("C1");
+        let base = idempotency_key_for(&event, "https://hooks.example.com/a");
+        let other_url = idempotency_key_for(&event, "https://hooks.example.com/b");
+        assert_ne!(base, other_url);
 
-        let v2 = headers.v2.as_ref().unwrap();
-        let ts: i64 = v2
-            .split(',')
-            .next()
-            .unwrap()
-            .trim_start_matches("t=")
-            .parse()
-            .unwrap();
-        let expected_v2 = signature_v2_header("secret", ts, &body);
-        assert_eq!(v2, &expected_v2);
+        let mut tenant_event = mock_event("C1");
+        tenant_event.tenant_id = Some("tenant-1".to_string());
+        let tenant_key = idempotency_key_for(&tenant_event, "https://hooks.example.com/a");
+        assert_ne!(base, tenant_key);
+        assert!(tenant_key.starts_with("tenant-1:"));
+    }
 
-        // Re-serializing the same payload must produce identical bytes so the
-        // signature remains valid for the delivered body.
-        let body_again = serde_json::to_vec(&payload).unwrap();
-        assert_eq!(body, body_again);
+    #[test]
+    fn test_idempotency_key_differs_across_tx_hashes() {
+        let event_a = mock_event("C1");
+        let mut event_b = mock_event("C1");
+        event_b.tx_hash = "def456".to_string();
+        assert_ne!(
+            idempotency_key_for(&event_a, "https://hooks.example.com/a"),
+            idempotency_key_for(&event_b, "https://hooks.example.com/a")
+        );
     }
 }

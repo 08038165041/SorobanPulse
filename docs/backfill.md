@@ -20,6 +20,15 @@ files to object storage (GCS or S3); `soroban_pulse::backfill` replays them.
 - Progress is checkpointed per chunk in `backfill_checkpoints`, so re-running resumes.
 - Events use the same idempotent insert as live indexing, so overlap with live indexing is safe.
 - Metric: `soroban_pulse_backfill_ledgers_total`.
+- Empty RPC pages (no events returned for a ledger range) do not reset or regress the
+  checkpoint: the cursor advances past the empty page so the backfill continues from the
+  next ledger instead of re-scanning the same range.
+- Repeated RPC pages (the same page/cursor returned twice in a row) are detected and
+  treated as the end of the current page rather than looping forever; the checkpoint is
+  preserved at the last successfully processed ledger so a re-run resumes cleanly.
+- Both cases are logged at `warn` level with the affected ledger range (no secrets or
+  credentials are included) so operators can spot stalled or misbehaving RPC endpoints.
+=======
 
 ## Costs and credentials
 

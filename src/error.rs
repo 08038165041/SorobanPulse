@@ -270,6 +270,23 @@ pub enum IndexerError {
 
     #[error("Indexer stalled: last ledger {last_ledger}")]
     Stalled { last_ledger: u64 },
+
+    /// A stored ledger hash could not be decoded as a valid 32-byte hex hash.
+    ///
+    /// The offending value is deliberately not included in the message so that
+    /// untrusted chain data never reaches logs or API responses.
+    #[error("Invalid ledger hash encoding")]
+    InvalidLedgerHash,
+
+    /// A schema migration failed; the indexer must not continue with a
+    /// partially applied schema.
+    #[error("Schema migration failed: {migration}")]
+    MigrationFailed { migration: String },
+
+    /// Event deduplication state could not be persisted or coordinated across
+    /// indexer replicas / restarts.
+    #[error("Event deduplication persistence failed")]
+    DedupPersistenceFailed,
 }
 
 /// Errors originating from webhook delivery.
@@ -659,6 +676,15 @@ impl AppError {
             AppError::Indexer(IndexerError::Stalled { .. }) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "INDEXER_STALLED")
             }
+            AppError::Indexer(IndexerError::InvalidLedgerHash) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "INVALID_LEDGER_HASH")
+            }
+            AppError::Indexer(IndexerError::MigrationFailed { .. }) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "MIGRATION_FAILED")
+            }
+            AppError::Indexer(IndexerError::DedupPersistenceFailed) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "DEDUP_PERSISTENCE_FAILED")
+            }
             AppError::Indexer(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INDEXER_ERROR"),
 
             AppError::Webhook(WebhookError::InvalidEndpoint(_)) => {
@@ -731,6 +757,18 @@ impl AppError {
             AppError::Rpc(e) => {
                 tracing::error!(error = %e, "RPC error");
                 ("internal server error".to_string(), None)
+            }
+            AppError::Indexer(IndexerError::InvalidLedgerHash) => {
+                tracing::error!("Indexer error: invalid ledger hash encoding");
+                ("invalid ledger hash encoding".to_string(), None)
+            }
+            AppError::Indexer(IndexerError::MigrationFailed { migration }) => {
+                tracing::error!(migration = %migration, "Indexer error: schema migration failed");
+                ("schema migration failed".to_string(), None)
+            }
+            AppError::Indexer(IndexerError::DedupPersistenceFailed) => {
+                tracing::error!("Indexer error: event deduplication persistence failed");
+                ("event deduplication persistence failed".to_string(), None)
             }
             AppError::Indexer(e) => {
                 tracing::error!(error = %e, "Indexer error");
@@ -909,6 +947,9 @@ pub fn generate_error_docs() -> String {
     doc.push_str("| `Rpc(RpcError::RateLimited)` | 429 | UPSTREAM_RATE_LIMITED | Upstream rate limit exceeded |\n");
     doc.push_str("| `Indexer(IndexerError::LockNotAcquired)` | 503 | INDEXER_LOCK_NOT_ACQUIRED | Advisory lock not acquired |\n");
     doc.push_str("| `Indexer(IndexerError::Stalled)` | 503 | INDEXER_STALLED | Indexer has stalled |\n");
+    doc.push_str("| `Indexer(IndexerError::InvalidLedgerHash)` | 500 | INVALID_LEDGER_HASH | Stored ledger hash is not valid hex |\n");
+    doc.push_str("| `Indexer(IndexerError::MigrationFailed)` | 500 | MIGRATION_FAILED | Schema migration failed; indexer halted |\n");
+    doc.push_str("| `Indexer(IndexerError::DedupPersistenceFailed)` | 500 | DEDUP_PERSISTENCE_FAILED | Event deduplication state could not be persisted |\n");
     doc.push_str("| `Webhook(WebhookError::InvalidEndpoint)` | 400 | INVALID_WEBHOOK_ENDPOINT | Invalid webhook URL |\n");
     doc.push_str("| `Webhook(WebhookError::SignatureMismatch)` | 401 | WEBHOOK_SIGNATURE_MISMATCH | HMAC signature mismatch |\n");
     doc.push_str("| `Subscription(SubscriptionError::NotFound)` | 404 | NOT_FOUND | Subscription not found |\n");
@@ -1203,5 +1244,55 @@ mod tests {
         assert_eq!(problem.detail.as_deref(), Some("internal server error"));
         assert_eq!(problem.correlation_id.as_deref(), Some("req-sqlx"));
         assert!(matches!(app_err, AppError::InternalWithId { .. }));
+    }
+
+    // Issue #1722 / #1724 / #1725: indexer error variants.
+
+    #[test]
+    fn invalid_ledger_hash_maps_to_500_with_stable_code() {
+        let e: AppError = IndexerError::InvalidLedgerHash.into();
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::INTERNAL_SERVER_ERROR, "INVALID_LEDGER_HASH")
+        );
+    }
+
+    #[test]
+    fn invalid_ledger_hash_detail_is_sanitized() {
+        let problem = AppError::Indexer(IndexerError::InvalidLedgerHash).to_problem_detail(None);
+        assert_eq!(problem.status, 500);
+        assert_eq!(
+            problem.type_uri,
+            "https://sorobanpulse.dev/errors/invalid_ledger_hash"
+        );
+        assert_eq!(problem.detail.as_deref(), Some("invalid ledger hash encoding"));
+    }
+
+    #[test]
+    fn migration_failed_maps_to_500_with_stable_code() {
+        let e: AppError = IndexerError::MigrationFailed {
+            migration: "0007_event_dedup".into(),
+        }
+        .into();
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::INTERNAL_SERVER_ERROR, "MIGRATION_FAILED")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.detail.as_deref(), Some("schema migration failed"));
+    }
+
+    #[test]
+    fn dedup_persistence_failed_maps_to_500_with_stable_code() {
+        let e: AppError = IndexerError::DedupPersistenceFailed.into();
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::INTERNAL_SERVER_ERROR, "DEDUP_PERSISTENCE_FAILED")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("event deduplication persistence failed")
+        );
     }
 }
