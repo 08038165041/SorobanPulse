@@ -61,7 +61,14 @@ pub async fn tenant_context_middleware(
         .get(TENANT_HEADER)
         .and_then(|h| h.to_str().ok());
 
-    let _ctx = TenantContext::from_header(tenant_header);
+    let ctx = TenantContext::from_header(tenant_header);
+
+    // Expose the resolved tenant scope to downstream handlers so that
+    // cache validators (e.g. ETags) can be scoped per tenant and cannot
+    // collide between tenant-scoped and filtered responses.
+    if let Ok(value) = http::HeaderValue::from_str(ctx.tenant_id.as_str()) {
+        parts.headers.insert("x-resolved-tenant-id", value);
+    }
 
     let request = Request::from_parts(parts, body);
     Ok(next.run(request).await)
@@ -81,5 +88,13 @@ mod tests {
     fn default_tenant_when_no_header() {
         let ctx = TenantContext::from_header(None);
         assert!(ctx.tenant_id.is_default());
+    }
+
+    #[test]
+    fn resolved_tenant_header_is_sanitized() {
+        // Untrusted header values that are not valid header values must not
+        // be propagated downstream.
+        let ctx = TenantContext::from_header(Some("tenant\nwith-newline"));
+        assert!(http::HeaderValue::from_str(ctx.tenant_id.as_str()).is_err());
     }
 }
