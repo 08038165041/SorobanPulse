@@ -64,6 +64,9 @@
   description: Guides, runbooks and ADRs
 
 # ── Workflow state ──────────────────────────────────────────────────────────
+- name: needs-triage
+  color: "fbca04"
+  description: Newly filed issue awaiting triage by the weekly rotation
 - name: stale
   color: "ededed"
   description: Claimed issue with no activity; assignee will be released
