@@ -29,6 +29,12 @@ use stellar_xdr::curr::{
 use crate::error::AppError;
 use crate::routes::AppState;
 
+/// Upper bound (seconds) accepted for a server-provided rate-limit reset hint.
+/// Anything larger is treated as malformed so SDK backoff stays bounded.
+const MAX_RATE_LIMIT_RESET_SECS: u64 = 86_400;
+/// Upper bound (seconds) accepted for a `Retry-After` delta.
+const MAX_RETRY_AFTER_SECS: u64 = 3_600;
+
 /// Delay between RPC lookups so the worker never floods the RPC node.
 const RPC_SPACING: Duration = Duration::from_millis(500);
 /// Bound on the in-memory set of contracts already queued this process.
@@ -465,16 +471,95 @@ async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, 
         .await
 }
 
+/// Validated server rate-limit reset metadata surfaced to SDK clients so
+/// their retry backoff can align with the server's reset time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitReset {
+    /// Seconds the client should wait before retrying (`Retry-After` delta).
+    pub retry_after_secs: Option<u64>,
+    /// Absolute reset time (RFC 3339 / ISO-8601), when the server supplied one.
+    pub reset_at: Option<String>,
+}
+
+impl RateLimitReset {
+    /// Convert to the JSON shape embedded in the spec response.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "retry_after_secs": self.retry_after_secs,
+            "reset_at": self.reset_at,
+        })
+    }
+}
+
+/// Parse a `Retry-After` header value: either a non-negative integer number of
+/// seconds or an HTTP-date. Malformed or out-of-range values yield `None`.
+pub fn parse_retry_after(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs <= MAX_RETRY_AFTER_SECS).then_some(secs);
+    }
+    // HTTP-date form: `Wed, 21 Oct 2015 07:28:00 GMT`.
+    let dt = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
+    let delta = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    let secs = delta.num_seconds();
+    if secs < 0 {
+        return Some(0);
+    }
+    let secs = u64::try_from(secs).ok()?;
+    (secs <= MAX_RETRY_AFTER_SECS).then_some(secs)
+}
+
+/// Parse an ISO-8601 / RFC 3339 reset timestamp. Values that are malformed,
+/// in the past, or further out than [`MAX_RATE_LIMIT_RESET_SECS`] yield `None`.
+pub fn parse_reset_at(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    let now = chrono::Utc::now();
+    let delta = dt.with_timezone(&chrono::Utc) - now;
+    if delta.num_seconds() < 0 {
+        return None;
+    }
+    let secs = u64::try_from(delta.num_seconds()).ok()?;
+    if secs > MAX_RATE_LIMIT_RESET_SECS {
+        return None;
+    }
+    Some(dt.with_timezone(&chrono::Utc).to_rfc3339())
+}
+
+/// Build validated rate-limit reset metadata from untrusted header values.
+/// Malformed or out-of-range inputs are ignored (falling back to `None`)
+/// rather than failing the request; header values are never logged.
+pub fn rate_limit_reset_from_headers(retry_after: Option<&str>, reset_at: Option<&str>) -> Option<RateLimitReset> {
+    let retry_after_secs = retry_after.and_then(parse_retry_after);
+    let reset_at = reset_at.and_then(parse_reset_at);
+    if retry_after_secs.is_none() && reset_at.is_none() {
+        return None;
+    }
+    Some(RateLimitReset { retry_after_secs, reset_at })
+}
+
 /// `GET /v1/contracts/{contract_id}/spec`: the contract's spec as JSON.
 /// When auto-fetch is enabled and nothing is stored yet, the spec is
 /// fetched from the chain on demand.
+///
+/// When the server supplies rate-limit reset metadata (`Retry-After` or
+/// `X-RateLimit-Reset`), it is validated and surfaced as
+/// `rate_limit_reset: { retry_after_secs, reset_at }` so SDK retry logic can
+/// align backoff with the server's reset time. Malformed or out-of-range
+/// values are omitted; the field is `null` when no metadata is available.
 #[utoipa::path(
     get,
     path = "/v1/contracts/{contract_id}/spec",
     tag = "events",
     params(("contract_id" = String, Path, description = "Stellar contract ID (56-char, starts with C)")),
     responses(
-        (status = 200, description = "Contract spec: functions, events and types"),
+        (status = 200, description = "Contract spec: functions, events and types, plus optional validated rate_limit_reset metadata"),
         (status = 400, description = "Invalid contract_id format", body = crate::models::ErrorResponse),
         (status = 404, description = "No spec available (e.g. SAC, or auto-fetch disabled)", body = crate::models::ErrorResponse),
     )
@@ -482,6 +567,7 @@ async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, 
 pub async fn get_contract_spec(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     crate::handlers::validate_contract_id(&contract_id)?;
     let mut row = load_spec(&state.read_pool, &contract_id).await?;
@@ -494,12 +580,16 @@ pub async fn get_contract_spec(
         }
     }
     let (spec, source, wasm_hash, fetched_at) = row.ok_or(AppError::NotFound)?;
+    let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok());
+    let reset_at = headers.get("x-ratelimit-reset").and_then(|v| v.to_str().ok());
+    let rate_limit_reset = rate_limit_reset_from_headers(retry_after, reset_at).map(|r| r.to_json());
     Ok(Json(json!({
         "contract_id": contract_id,
         "source": source,
         "wasm_hash": wasm_hash,
         "fetched_at": fetched_at,
         "spec": spec,
+        "rate_limit_reset": rate_limit_reset,
     })))
 }
 

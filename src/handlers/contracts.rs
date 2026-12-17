@@ -9,6 +9,106 @@ pub(super) fn contracts_cache() -> &'static Mutex<Option<CacheEntry>> {
     CONTRACTS_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Maximum accepted `Retry-After` delay (in seconds) when honoring server
+/// rate-limit reset metadata. Anything larger is treated as untrusted and
+/// ignored so SDK retry consumers fall back to their own backoff schedule.
+pub const MAX_RATE_LIMIT_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// Validated rate-limit reset metadata surfaced to SDK retry consumers.
+///
+/// Both fields are optional: when the server does not advertise reset
+/// metadata (or advertises malformed/out-of-range values) they are omitted so
+/// consumers fall back to their default retry policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct RateLimitResetMetadata {
+    /// Delay in seconds before the next request should be attempted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    /// Absolute UTC timestamp at which the rate-limit window resets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reset_at: Option<DateTime<Utc>>,
+}
+
+impl RateLimitResetMetadata {
+    /// Returns `true` when no usable reset metadata is available.
+    pub fn is_empty(&self) -> bool {
+        self.retry_after_seconds.is_none() && self.rate_limit_reset_at.is_none()
+    }
+}
+
+/// Parse an untrusted `Retry-After` header value into a bounded delay in seconds.
+///
+/// Accepts either a non-negative integer number of seconds or an HTTP-date.
+/// Values that are malformed, negative, or exceed [`MAX_RATE_LIMIT_RETRY_AFTER_SECS`]
+/// are rejected (returning `None`) rather than propagated to SDK consumers.
+pub fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs <= MAX_RATE_LIMIT_RETRY_AFTER_SECS).then_some(secs);
+    }
+    // HTTP-date form (RFC 7231 IMF-fixdate).
+    let reset_at = DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))?;
+    let delta = reset_at.signed_duration_since(Utc::now());
+    if delta <= chrono::Duration::zero() {
+        return Some(0);
+    }
+    let secs = delta.num_seconds();
+    if secs < 0 || secs as u64 > MAX_RATE_LIMIT_RETRY_AFTER_SECS {
+        return None;
+    }
+    Some(secs as u64)
+}
+
+/// Build validated rate-limit reset metadata from optional untrusted header values.
+///
+/// `retry_after` is parsed with [`parse_retry_after_seconds`]; `reset_at` is
+/// parsed as an RFC 3339 timestamp and only retained when it is in the future
+/// and within [`MAX_RATE_LIMIT_RETRY_AFTER_SECS`]. Malformed or out-of-range
+/// inputs are dropped silently (never logged with raw values) so callers fall
+/// back to default retry behavior.
+pub fn build_rate_limit_reset_metadata(
+    retry_after: Option<&str>,
+    reset_at: Option<&str>,
+) -> RateLimitResetMetadata {
+    let retry_after_seconds = retry_after.and_then(parse_retry_after_seconds);
+
+    let rate_limit_reset_at = reset_at.and_then(|raw| {
+        let parsed = DateTime::parse_from_rfc3339(raw.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))?;
+        let delta = parsed.signed_duration_since(Utc::now());
+        if delta <= chrono::Duration::zero() {
+            return None;
+        }
+        if delta.num_seconds() as u64 > MAX_RATE_LIMIT_RETRY_AFTER_SECS {
+            return None;
+        }
+        Some(parsed)
+    });
+
+    RateLimitResetMetadata {
+        retry_after_seconds,
+        rate_limit_reset_at,
+    }
+}
+
+/// Extract rate-limit reset metadata from request headers, if present.
+pub fn rate_limit_reset_metadata_from_headers(headers: &HeaderMap) -> RateLimitResetMetadata {
+    let retry_after = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok());
+    let reset_at = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok());
+    build_rate_limit_reset_metadata(retry_after, reset_at)
+}
+=======
+
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct ContractHistoryParams {
     pub bucket: Option<String>,
@@ -307,6 +407,7 @@ pub async fn bulk_import_contract_metadata(
 pub async fn get_contracts(
     State(state): State<AppState>,
     Query(params): Query<PaginationParams>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     let limit = params.limit();
     let offset = params.offset();
@@ -341,12 +442,19 @@ pub async fn get_contracts(
         .fetch_one(&state.read_pool)
         .await?;
 
-    let result = json!({
+    let mut result = json!({
         "data": rows,
         "total": total,
         "page": params.page.unwrap_or(1),
         "limit": limit,
     });
+
+    // Issue #1740: surface validated rate-limit reset metadata so SDK retry
+    // consumers can compute delays without parsing raw headers themselves.
+    let reset_metadata = rate_limit_reset_metadata_from_headers(&headers);
+    if !reset_metadata.is_empty() {
+        result["rate_limit"] = serde_json::to_value(&reset_metadata)?;
+    }
 
     Ok(Json(result))
 }
