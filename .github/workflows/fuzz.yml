@@ -106,7 +106,7 @@ jobs:
       - name: Run fuzz target for ${{ env.FUZZ_SECS }}s
         id: fuzz_run
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           TARGET="${{ matrix.target }}"
           SECS="${{ env.FUZZ_SECS }}"
@@ -140,9 +140,12 @@ jobs:
             -rss_limit_mb=512 \
             -artifact_prefix="${ARTIFACT_DIR}/" \
             2>&1 | tee -a "/tmp/fuzz-${TARGET}.log"
+          FUZZ_EXIT=${PIPESTATUS[0]}
+          set -e
 
           # cargo-fuzz exits non-zero only on a crash/hang/OOM.
-          echo "fuzz_exit=$?" >> "$GITHUB_OUTPUT"
+          echo "fuzz_exit=${FUZZ_EXIT}" >> "$GITHUB_OUTPUT"
+          exit "${FUZZ_EXIT}"
 
       - name: Upload crash artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
