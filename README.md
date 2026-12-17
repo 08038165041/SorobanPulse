@@ -672,3 +672,6 @@ conditions.
 
 <!-- handsoff-issue-1691 -->
 - #1691: [Fix] Align temporal query bounds across event and aggregation routes
+
+<!-- handsoff-issue-1692 -->
+- #1692: [Fix] Preserve timestamp precision through query cursors and filters
