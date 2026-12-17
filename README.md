@@ -667,11 +667,5 @@ conditions.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-1698 -->
-- #1698: [Fix] Escape XML text and attributes in generated event feeds
-
-<!-- handsoff-issue-1699 -->
-- #1699: [Fix] Negotiate NDJSON export content types without accepting ambiguous formats
-
-<!-- handsoff-issue-1701 -->
-- #1701: [Fix] Separate contract-summary cache entries by network and tenant
+<!-- handsoff-issue-1688 -->
+- #1688: [Fix] Make event cursors reject malformed and cross-version tokens

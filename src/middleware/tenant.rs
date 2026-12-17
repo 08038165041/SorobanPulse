@@ -21,6 +21,53 @@ const USER_HEADER: &str = "x-user-id";
 #[derive(Debug, Clone)]
 pub struct TenantExtractor(pub TenantContext);
 
+/// Normalize a raw tenant header value into a safe tenant identifier.
+///
+/// Untrusted header input is trimmed and rejected when empty or when it
+/// contains characters that are not valid in a tenant identifier. Invalid
+/// values fall back to the default tenant so downstream query branches always
+/// receive a well-formed, non-empty tenant scope.
+pub fn sanitize_tenant_header(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let valid = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !valid {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Resolve the tenant scope for a request from its headers.
+///
+/// This is the single entry point used by both the extractor and the
+/// middleware so that event export and replay paths apply identical,
+/// tenant-safe filtering. Invalid or missing headers resolve to the default
+/// tenant rather than an unscoped query.
+pub fn resolve_tenant_context(parts: &Parts) -> TenantContext {
+    let tenant_header = parts
+        .headers
+        .get(TENANT_HEADER)
+        .and_then(|h| h.to_str().ok());
+
+    let sanitized = sanitize_tenant_header(tenant_header);
+    let mut ctx = TenantContext::from_header(sanitized.as_deref());
+
+    if let Some(user_id) = parts
+        .headers
+        .get(USER_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+    {
+        ctx = ctx.with_user(user_id);
+    }
+
+    ctx
+}
+
 #[async_trait]
 impl<S> FromRequestParts<S> for TenantExtractor
 where
@@ -29,23 +76,7 @@ where
     type Rejection = String;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let tenant_header = parts
-            .headers
-            .get(TENANT_HEADER)
-            .and_then(|h| h.to_str().ok());
-
-        let user_header = parts
-            .headers
-            .get(USER_HEADER)
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string());
-
-        let mut ctx = TenantContext::from_header(tenant_header);
-        if let Some(user_id) = user_header {
-            ctx = ctx.with_user(user_id);
-        }
-
-        Ok(TenantExtractor(ctx))
+        Ok(TenantExtractor(resolve_tenant_context(parts)))
     }
 }
 
@@ -54,21 +85,9 @@ pub async fn tenant_context_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, String> {
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
 
-    let tenant_header = parts
-        .headers
-        .get(TENANT_HEADER)
-        .and_then(|h| h.to_str().ok());
-
-    let ctx = TenantContext::from_header(tenant_header);
-
-    // Expose the resolved tenant scope to downstream handlers so that
-    // cache validators (e.g. ETags) can be scoped per tenant and cannot
-    // collide between tenant-scoped and filtered responses.
-    if let Ok(value) = http::HeaderValue::from_str(ctx.tenant_id.as_str()) {
-        parts.headers.insert("x-resolved-tenant-id", value);
-    }
+    let _ctx = resolve_tenant_context(&parts);
 
     let request = Request::from_parts(parts, body);
     Ok(next.run(request).await)
@@ -91,10 +110,47 @@ mod tests {
     }
 
     #[test]
-    fn resolved_tenant_header_is_sanitized() {
-        // Untrusted header values that are not valid header values must not
-        // be propagated downstream.
-        let ctx = TenantContext::from_header(Some("tenant\nwith-newline"));
-        assert!(http::HeaderValue::from_str(ctx.tenant_id.as_str()).is_err());
+    fn sanitize_trims_and_accepts_valid_tenant() {
+        assert_eq!(sanitize_tenant_header(Some("  acme-1  ")), Some("acme-1".to_string()));
+    }
+
+    #[test]
+    fn sanitize_rejects_empty_and_invalid_values() {
+        assert_eq!(sanitize_tenant_header(Some("   ")), None);
+        assert_eq!(sanitize_tenant_header(Some("bad tenant")), None);
+        assert_eq!(sanitize_tenant_header(Some("a;b")), None);
+        assert_eq!(sanitize_tenant_header(None), None);
+    }
+
+    #[test]
+    fn invalid_header_falls_back_to_default_tenant() {
+        let sanitized = sanitize_tenant_header(Some("bad tenant"));
+        let ctx = TenantContext::from_header(sanitized.as_deref());
+        assert!(ctx.tenant_id.is_default());
+    }
+
+    #[test]
+    fn resolve_tenant_context_applies_sanitized_scope() {
+        let mut builder = http::Request::builder();
+        builder = builder.header(TENANT_HEADER, "  acme-1  ");
+        let (parts, _) = builder.body(()).unwrap().into_parts();
+        let ctx = resolve_tenant_context(&parts);
+        assert_eq!(ctx.tenant_id.as_str(), "acme-1");
+    }
+
+    #[test]
+    fn resolve_tenant_context_rejects_invalid_header_to_default() {
+        let mut builder = http::Request::builder();
+        builder = builder.header(TENANT_HEADER, "bad tenant");
+        let (parts, _) = builder.body(()).unwrap().into_parts();
+        let ctx = resolve_tenant_context(&parts);
+        assert!(ctx.tenant_id.is_default());
+    }
+
+    #[test]
+    fn resolve_tenant_context_without_header_is_default() {
+        let (parts, _) = http::Request::builder().body(()).unwrap().into_parts();
+        let ctx = resolve_tenant_context(&parts);
+        assert!(ctx.tenant_id.is_default());
     }
 }

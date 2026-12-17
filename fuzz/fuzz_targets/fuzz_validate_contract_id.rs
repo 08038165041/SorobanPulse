@@ -15,4 +15,9 @@ fuzz_target!(|data: &[u8]| {
     if s.len() == 56 && s.starts_with('C') && s.chars().all(|c| c.is_ascii_alphanumeric()) {
         assert!(result1.is_ok(), "valid contract_id was rejected: {s}");
     }
+
+    // Malformed inputs must be rejected with an error, never panic.
+    if s.len() != 56 || !s.starts_with('C') || !s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        assert!(result1.is_err(), "malformed contract_id was accepted: {s}");
+    }
 });
