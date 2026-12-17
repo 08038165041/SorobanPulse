@@ -667,5 +667,5 @@ conditions.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-1504 -->
-- #1504: [Testing] Standardise database tests on `#[sqlx::test]` with per-test isolated databases
+<!-- handsoff-issue-1688 -->
+- #1688: [Fix] Make event cursors reject malformed and cross-version tokens
