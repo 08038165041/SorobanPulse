@@ -1,7 +1,7 @@
 /// Issue #880: Event deduplication across replicas
 /// Ensures exactly-once event processing using distributed hash verification and advisory locks
 
-use sqlx::{PgPool, postgres::PgAdvisoryLock};
+use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -67,7 +67,21 @@ impl ReplicaDedupState {
         pool: &PgPool,
         fingerprint: &str,
     ) -> Result<bool, sqlx::Error> {
-        // Check local cache first
+        self.is_duplicate_for_tenant(pool, DEFAULT_TENANT_ID, fingerprint)
+            .await
+    }
+
+    /// Check if an event fingerprint is a duplicate across replicas, scoped to a tenant.
+    ///
+    /// The local cache is only a fast path; the shared persistent dedup store is the
+    /// source of truth so that replicas and restarted processes agree on dedup state.
+    pub async fn is_duplicate_for_tenant(
+        &self,
+        pool: &PgPool,
+        tenant_id: &str,
+        fingerprint: &str,
+    ) -> Result<bool, sqlx::Error> {
+        // Check local cache first (fast path)
         let local_hashes = self.local_hashes.read().await;
         if let Some(created_at) = local_hashes.get(fingerprint) {
             let age = (Utc::now() - *created_at).num_seconds();
@@ -77,63 +91,36 @@ impl ReplicaDedupState {
         }
         drop(local_hashes);
 
-        // Check database with cross-replica verification
-        self.check_cross_replica_duplicate(pool, fingerprint).await
+        // Check the shared persistent dedup store (cross-replica + restart safe)
+        self.check_cross_replica_duplicate(pool, tenant_id, fingerprint)
+            .await
     }
 
-    /// Check if fingerprint exists in any replica using advisory lock
+    /// Check if fingerprint exists in the shared persistent dedup store.
+    ///
+    /// Uses the shared `event_dedup_store` table which is keyed by
+    /// `(tenant_id, fingerprint)` and therefore deduplicates across replicas and
+    /// across restarts without relying on per-session advisory locks.
     async fn check_cross_replica_duplicate(
         &self,
         pool: &PgPool,
+        tenant_id: &str,
         fingerprint: &str,
     ) -> Result<bool, sqlx::Error> {
-        // Use advisory lock to prevent race conditions between replicas
-        // Lock ID is derived from fingerprint hash
-        let lock_id = self.derive_lock_id(fingerprint);
-
-        // Acquire advisory lock (advisory locks are per-session in PostgreSQL)
-        let mut tx = pool.begin().await?;
-
-        // Acquire the advisory lock - this will be held until transaction commits
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_id as i64)
-            .execute(&mut *tx)
-            .await?;
-
-        // Check if fingerprint exists within the dedup window
+        // Check if fingerprint exists within the dedup window in the shared store
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM events
-             WHERE fingerprint = $1
-               AND created_at >= NOW() - ($2 * INTERVAL '1 second')",
+            "SELECT COUNT(*) FROM event_dedup_store
+             WHERE tenant_id = $1
+               AND fingerprint = $2
+               AND created_at >= NOW() - ($3 * INTERVAL '1 second')",
         )
+        .bind(tenant_id)
         .bind(fingerprint)
         .bind(self.config.dedup_window_secs as i64)
-        .fetch_one(&mut *tx)
+        .fetch_one(pool)
         .await?;
 
-        if count > 0 {
-            tx.commit().await?;
-            return Ok(true);
-        }
-
-        // Also check for this fingerprint in the distributed hash verification table
-        let replica_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM event_dedup_replicas
-             WHERE fingerprint = $1
-               AND created_at >= NOW() - ($2 * INTERVAL '1 second')",
-        )
-        .bind(fingerprint)
-        .bind(self.config.dedup_window_secs as i64)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        if replica_count > 0 {
-            tx.commit().await?;
-            return Ok(true);
-        }
-
-        tx.commit().await?;
-        Ok(false)
+        Ok(count > 0)
     }
 
     /// Register a fingerprint for cross-replica deduplication
@@ -142,28 +129,31 @@ impl ReplicaDedupState {
         pool: &PgPool,
         fingerprint: &str,
     ) -> Result<(), sqlx::Error> {
-        let lock_id = self.derive_lock_id(fingerprint);
+        self.register_fingerprint_for_tenant(pool, DEFAULT_TENANT_ID, fingerprint)
+            .await
+    }
 
-        let mut tx = pool.begin().await?;
-
-        // Acquire advisory lock
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_id as i64)
-            .execute(&mut *tx)
-            .await?;
-
-        // Register in event_dedup_replicas table
+    /// Register a fingerprint for cross-replica deduplication, scoped to a tenant.
+    ///
+    /// Uses atomic insert-or-ignore semantics on the shared persistent dedup store so
+    /// concurrent replicas and restarts converge on the same dedup state.
+    pub async fn register_fingerprint_for_tenant(
+        &self,
+        pool: &PgPool,
+        tenant_id: &str,
+        fingerprint: &str,
+    ) -> Result<(), sqlx::Error> {
+        // Atomic insert-or-ignore in the shared persistent dedup store
         sqlx::query(
-            "INSERT INTO event_dedup_replicas (fingerprint, replica_id, created_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (fingerprint, replica_id) DO NOTHING",
+            "INSERT INTO event_dedup_store (tenant_id, fingerprint, replica_id, created_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (tenant_id, fingerprint) DO NOTHING",
         )
+        .bind(tenant_id)
         .bind(fingerprint)
         .bind(&self.replica_id)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-
-        tx.commit().await?;
 
         // Update local cache
         let mut local_hashes = self.local_hashes.write().await;
@@ -209,7 +199,7 @@ impl ReplicaDedupState {
         pool: &PgPool,
     ) -> Result<DedupStatistics, sqlx::Error> {
         let total_in_window: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM event_dedup_replicas
+            "SELECT COUNT(*) FROM event_dedup_store
              WHERE created_at >= NOW() - ($1 * INTERVAL '1 second')",
         )
         .bind(self.config.dedup_window_secs as i64)
@@ -217,7 +207,7 @@ impl ReplicaDedupState {
         .await?;
 
         let by_replica: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT replica_id, COUNT(*) as count FROM event_dedup_replicas
+            "SELECT replica_id, COUNT(*) as count FROM event_dedup_store
              WHERE created_at >= NOW() - ($1 * INTERVAL '1 second')
              GROUP BY replica_id",
         )
@@ -251,7 +241,7 @@ impl ReplicaDedupState {
         pool: &PgPool,
     ) -> Result<u64, sqlx::Error> {
         let result = sqlx::query(
-            "DELETE FROM event_dedup_replicas
+            "DELETE FROM event_dedup_store
              WHERE created_at < NOW() - ($1 * INTERVAL '1 second')",
         )
         .bind(self.config.dedup_window_secs as i64)
@@ -262,6 +252,9 @@ impl ReplicaDedupState {
         Ok(result.rows_affected())
     }
 }
+
+/// Default tenant used when callers do not specify a tenant scope.
+pub const DEFAULT_TENANT_ID: &str = "default";
 
 /// Deduplication statistics
 #[derive(Debug, Clone, serde::Serialize)]
@@ -310,5 +303,73 @@ mod tests {
         assert!(config.bloom_capacity > 0);
         assert!(config.bloom_fp_rate > 0.0 && config.bloom_fp_rate < 1.0);
         assert!(config.enable_cross_replica_sync);
+    }
+
+    #[test]
+    fn default_tenant_id_is_stable() {
+        assert_eq!(DEFAULT_TENANT_ID, "default");
+    }
+
+    #[tokio::test]
+    async fn local_cache_detects_duplicate_within_window() {
+        let state = ReplicaDedupState::new(
+            "replica-1".to_string(),
+            ReplicaDedupConfig::default(),
+        );
+
+        state
+            .local_hashes
+            .write()
+            .await
+            .insert("fp-1".to_string(), Utc::now());
+
+        // Local cache hit should short-circuit before touching the database.
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let duplicate = state.is_duplicate(&pool, "fp-1").await.unwrap();
+        assert!(duplicate, "Local cache should report duplicate within window");
+    }
+
+    #[tokio::test]
+    async fn local_cache_entry_expires_after_window() {
+        let config = ReplicaDedupConfig {
+            dedup_window_secs: 60,
+            ..ReplicaDedupConfig::default()
+        };
+        let state = ReplicaDedupState::new("replica-1".to_string(), config);
+
+        let expired = Utc::now() - chrono::Duration::seconds(120);
+        state
+            .local_hashes
+            .write()
+            .await
+            .insert("fp-expired".to_string(), expired);
+
+        // Expired local entry must not be treated as a duplicate; the check falls
+        // through to the shared persistent store (which is unreachable here).
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let result = state.is_duplicate(&pool, "fp-expired").await;
+        assert!(
+            result.is_err(),
+            "Expired local entry should fall through to the shared store"
+        );
+    }
+
+    #[test]
+    fn lock_id_is_stable_across_restarts() {
+        // Lock IDs are derived purely from the fingerprint, so a restarted replica
+        // computes the same lock ID as before the restart.
+        let before = ReplicaDedupState::new(
+            "replica-1".to_string(),
+            ReplicaDedupConfig::default(),
+        );
+        let after = ReplicaDedupState::new(
+            "replica-1".to_string(),
+            ReplicaDedupConfig::default(),
+        );
+
+        assert_eq!(
+            before.derive_lock_id("event-fingerprint"),
+            after.derive_lock_id("event-fingerprint")
+        );
     }
 }

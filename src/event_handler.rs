@@ -72,6 +72,57 @@ use std::sync::Arc;
 use crate::{error::AppError, models::Event};
 
 // ---------------------------------------------------------------------------
+// Ledger hash validation / normalisation
+// ---------------------------------------------------------------------------
+
+/// Number of hex characters in a canonical ledger hash (32 bytes).
+pub const LEDGER_HASH_HEX_LEN: usize = 64;
+
+/// Validate and normalise a ledger hash before it is compared against stored
+/// chain links.
+///
+/// Accepts a 64-character hexadecimal string (optionally prefixed with `0x`)
+/// in any letter case and returns the canonical lowercase, unprefixed form.
+/// Empty, wrong-length, or non-hex inputs are rejected with
+/// [`AppError::Validation`] so callers never compare unvalidated values.
+pub fn normalize_ledger_hash(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+
+    if hex.is_empty() {
+        return Err(AppError::Validation("ledger hash must not be empty".into()));
+    }
+    if hex.len() != LEDGER_HASH_HEX_LEN {
+        return Err(AppError::Validation(format!(
+            "ledger hash must be {LEDGER_HASH_HEX_LEN} hex characters, got {}",
+            hex.len()
+        )));
+    }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation(
+            "ledger hash must contain only hexadecimal characters".into(),
+        ));
+    }
+
+    Ok(hex.to_ascii_lowercase())
+}
+
+/// Compare two ledger hashes after validating and normalising both.
+///
+/// Returns `Ok(true)` when both hashes are valid and represent the same
+/// canonical value, `Ok(false)` when both are valid but differ, and
+/// `Err(AppError::Validation)` when either input is malformed.
+pub fn ledger_hashes_match(stored: &str, candidate: &str) -> Result<bool, AppError> {
+    let stored = normalize_ledger_hash(stored)?;
+    let candidate = normalize_ledger_hash(candidate)?;
+    Ok(stored == candidate)
+}
+=======
+
+// ---------------------------------------------------------------------------
 // Core result type
 // ---------------------------------------------------------------------------
 
@@ -818,5 +869,87 @@ mod tests {
 
         let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
         assert!(matches!(result, HandlerResult::Processed(_)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Ledger hash validation / normalisation
+    // -----------------------------------------------------------------------
+
+    const CANONICAL_HASH: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn normalize_ledger_hash_accepts_canonical_lowercase() {
+        let normalized = normalize_ledger_hash(CANONICAL_HASH).unwrap();
+        assert_eq!(normalized, CANONICAL_HASH);
+    }
+
+    #[test]
+    fn normalize_ledger_hash_accepts_mixed_case_and_prefix() {
+        let mixed = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef";
+        assert_eq!(normalize_ledger_hash(mixed).unwrap(), CANONICAL_HASH);
+        assert_eq!(
+            normalize_ledger_hash(&format!("0x{mixed}")).unwrap(),
+            CANONICAL_HASH
+        );
+        assert_eq!(
+            normalize_ledger_hash(&format!("0X{CANONICAL_HASH}")).unwrap(),
+            CANONICAL_HASH
+        );
+    }
+
+    #[test]
+    fn normalize_ledger_hash_rejects_empty() {
+        assert!(normalize_ledger_hash("").is_err());
+        assert!(normalize_ledger_hash("   ").is_err());
+        assert!(normalize_ledger_hash("0x").is_err());
+    }
+
+    #[test]
+    fn normalize_ledger_hash_rejects_wrong_length() {
+        assert!(normalize_ledger_hash("abcd").is_err());
+        let too_long = format!("{CANONICAL_HASH}00");
+        assert!(normalize_ledger_hash(&too_long).is_err());
+    }
+
+    #[test]
+    fn normalize_ledger_hash_rejects_non_hex() {
+        let non_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        assert!(normalize_ledger_hash(non_hex).is_err());
+    }
+
+    #[test]
+    fn ledger_hashes_match_compares_canonical_forms() {
+        let upper = CANONICAL_HASH.to_uppercase();
+        assert!(ledger_hashes_match(CANONICAL_HASH, &upper).unwrap());
+        assert!(ledger_hashes_match(CANONICAL_HASH, &format!("0x{upper}")).unwrap());
+
+        let other = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(!ledger_hashes_match(CANONICAL_HASH, other).unwrap());
+    }
+
+    #[test]
+    fn ledger_hashes_match_rejects_malformed_inputs() {
+        assert!(ledger_hashes_match("", CANONICAL_HASH).is_err());
+        assert!(ledger_hashes_match(CANONICAL_HASH, "not-a-hash").is_err());
+        assert!(ledger_hashes_match("abcd", CANONICAL_HASH).is_err());
+    }
+
+    #[tokio::test]
+    async fn validation_decorator_rejects_malformed_ledger_hash() {
+        let handler = ValidationDecorator::new(PassthroughHandler, |e: &Event| {
+            normalize_ledger_hash(&e.tx_hash).map(|_| ())
+        });
+
+        let mut event = make_event(1, "contract");
+        event.tx_hash = CANONICAL_HASH.to_string();
+        assert!(matches!(
+            handler.handle(event).await.unwrap(),
+            HandlerResult::Processed(_)
+        ));
+
+        let mut bad = make_event(1, "contract");
+        bad.tx_hash = "zz".to_string();
+        assert!(handler.handle(bad).await.is_err());
     }
 }

@@ -44,10 +44,46 @@ pub async fn set_query_timeout(
         .map(|_| ())
 }
 
+/// Redact potentially sensitive details (credentials, connection strings) from
+/// error messages before they are written to logs.
+fn sanitize_error(message: &str) -> String {
+    let mut out = message.to_string();
+    // Strip anything that looks like a URL with embedded credentials.
+    if let Some(start) = out.find("://") {
+        let prefix_start = out[..start]
+            .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let end = out[start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|i| start + i)
+            .unwrap_or(out.len());
+        out.replace_range(prefix_start..end, "<redacted>");
+    }
+    // Redact common password key/value patterns.
+    for key in ["password=", "password:", "pwd="] {
+        let mut search_from = 0;
+        while let Some(idx) = out[search_from..].to_lowercase().find(key) {
+            let abs = search_from + idx;
+            let value_start = abs + key.len();
+            let value_end = out[value_start..]
+                .find(|c: char| c.is_whitespace() || c == ';' || c == ',' || c == '"' || c == '\'')
+                .map(|i| value_start + i)
+                .unwrap_or(out.len());
+            out.replace_range(value_start..value_end, "<redacted>");
+            search_from = value_start + "<redacted>".len();
+        }
+    }
+    out
+}
+
 /// Runs migrations under a Postgres session-level advisory lock so that
 /// concurrent replicas starting simultaneously do not race each other.
 /// The lock is always released — even if migration fails.
 /// Returns the number of migrations applied.
+///
+/// Any migration failure is propagated as an error so callers (e.g. startup)
+/// abort rather than continue with a partial schema (issue #1724).
 pub async fn run_migrations(pool: &PgPool) -> Result<usize, sqlx::migrate::MigrateError> {
     const MIGRATION_LOCK_ID: i64 = 0xD0C0_1234_i64; // arbitrary stable key
 
@@ -68,13 +104,19 @@ pub async fn run_migrations(pool: &PgPool) -> Result<usize, sqlx::migrate::Migra
         // Validate connection before acquiring lock
         lock.validate_connection(&mut conn)
             .await
-            .map_err(|e| sqlx::Error::Configuration(format!("Connection validation failed: {}", e).into()))?;
+            .map_err(|e| {
+                tracing::error!(error = %sanitize_error(&e.to_string()), "Migration connection validation failed");
+                sqlx::Error::Configuration(format!("Connection validation failed: {}", e).into())
+            })?;
 
         // Acquire the advisory lock with retry logic
         let lock_guard = lock
             .acquire(&mut conn)
             .await
-            .map_err(|e| sqlx::Error::Configuration(format!("Advisory lock acquisition failed: {}", e).into()))?;
+            .map_err(|e| {
+                tracing::error!(error = %sanitize_error(&e.to_string()), "Migration advisory lock acquisition failed");
+                sqlx::Error::Configuration(format!("Advisory lock acquisition failed: {}", e).into())
+            })?;
 
         // Record which migrations are already applied before running, so we can
         // identify exactly which ones this run applies.
@@ -102,7 +144,16 @@ pub async fn run_migrations(pool: &PgPool) -> Result<usize, sqlx::migrate::Migra
         // Always release — ignore unlock errors so the migration result is returned.
         let _ = lock.release(&mut conn, lock_guard).await;
 
-        result?;
+        if let Err(err) = result {
+            // Surface the failure with a sanitized message (no connection
+            // strings or credentials) so startup aborts instead of continuing
+            // with a partially migrated schema (issue #1724).
+            tracing::error!(
+                error = %sanitize_error(&err.to_string()),
+                "Database migration failed; aborting startup"
+            );
+            return Err(err);
+        }
 
         let newly_applied: Vec<&(i64, String, i64)> = after
             .iter()
@@ -186,5 +237,56 @@ mod tests {
                 .await
                 .expect("ledger query must succeed");
         assert!(max_version > 0, "a positive max migration version is expected");
+    }
+
+    #[test]
+    fn sanitize_error_redacts_credentials_and_connection_strings() {
+        let msg = "error connecting to postgres://user:supersecret@db.internal:5432/app failed";
+        let sanitized = sanitize_error(msg);
+        assert!(!sanitized.contains("supersecret"), "password must be redacted");
+        assert!(sanitized.contains("<redacted>"));
+        assert!(sanitized.contains("failed"));
+
+        let kv = "connection failed password=hunter2 host=db";
+        let sanitized_kv = sanitize_error(kv);
+        assert!(!sanitized_kv.contains("hunter2"));
+        assert!(sanitized_kv.contains("host=db"));
+
+        // Plain messages without secrets are preserved.
+        assert_eq!(sanitize_error("syntax error at or near \"foo\""), "syntax error at or near \"foo\"");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn run_migrations_surfaces_failure_instead_of_partial_schema(pool: PgPool) {
+        // Simulate a previously failed migration recorded in the ledger: sqlx
+        // refuses to continue and reports a VersionMismatch/Dirty error, which
+        // must be propagated rather than swallowed.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations ( \
+                version BIGINT PRIMARY KEY, \
+                description TEXT NOT NULL, \
+                installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), \
+                success BOOLEAN NOT NULL, \
+                checksum BYTEA NOT NULL, \
+                execution_time BIGINT NOT NULL \
+            )",
+        )
+        .execute(&pool)
+        .await
+        .expect("ledger table creation must succeed");
+
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (1, 'failed_migration', false, '\\x00'::bytea, 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("inserting failed ledger row must succeed");
+
+        let result = run_migrations(&pool).await;
+        assert!(
+            result.is_err(),
+            "a failed migration must surface as an error, not a partial schema"
+        );
     }
 }
