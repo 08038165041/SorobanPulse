@@ -1,47 +1,38 @@
 use std::process::Command;
 
-fn main() {
-    if cfg!(all(feature = "otel", feature = "zipkin")) {
-        panic!("Features 'otel' and 'zipkin' cannot be enabled together");
-    }
-
-    emit_build_metadata();
+fn command_output(cmd: &str, args: &[&str]) -> String {
+    Command::new(cmd)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
-/// Issue #1259: expose compiled Cargo features and the build SHA to the crate
-/// so `GET /v1/meta` can report them without reading deployment config.
-fn emit_build_metadata() {
-    // Cargo sets CARGO_FEATURE_<NAME> for every enabled feature, with the
-    // name upper-cased and `-` replaced by `_`.
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GIT_SHA");
+
+    let git_sha = std::env::var("GIT_SHA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| command_output("git", &["rev-parse", "HEAD"]));
+    println!("cargo:rustc-env=GIT_SHA={git_sha}");
+
+    let build_timestamp = command_output("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]);
+    println!("cargo:rustc-env=BUILD_TIMESTAMP={build_timestamp}");
+
+    let rustc_version = command_output("rustc", &["--version"]);
+    println!("cargo:rustc-env=RUSTC_VERSION={rustc_version}");
+
     let mut features: Vec<String> = std::env::vars()
-        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_owned))
-        .map(|f| f.to_lowercase().replace('_', "-"))
+        .filter_map(|(k, v)| {
+            k.strip_prefix("CARGO_FEATURE_")
+                .map(|name| name.to_ascii_lowercase().replace('_', "-"))
+                .filter(|_| v == "1")
+        })
         .collect();
     features.sort();
-    println!("cargo:rustc-env=SOROBAN_PULSE_FEATURES={}", features.join(","));
-
-    // Prefer an explicit BUILD_SHA (set by CI / Docker builds without .git),
-    // then fall back to the local git checkout.
-    println!("cargo:rerun-if-env-changed=BUILD_SHA");
-    let sha = std::env::var("BUILD_SHA")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            Command::new("git")
-                .args(["rev-parse", "--short=12", "HEAD"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=SOROBAN_PULSE_BUILD_SHA={sha}");
-
-    if std::path::Path::new(".git/HEAD").exists() {
-        println!("cargo:rerun-if-changed=.git/HEAD");
-        println!("cargo:rerun-if-changed=.git/refs/heads");
-    }
-    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=ENABLED_FEATURES={}", features.join(","));
 }
