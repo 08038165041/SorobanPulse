@@ -911,6 +911,99 @@ pub async fn get_contract_abi_cached(
     }
 }
 
+// ── Issues #1714/#1715/#1716: schema-version-aware topic decoding ────────────
+
+/// Optional query parameters for version-aware ABI/topic decoding.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractAbiVersionParams {
+    /// Declared contract schema version to decode indexed event topics with.
+    /// When omitted, the contract's declared version is used if one exists.
+    pub schema_version: Option<String>,
+}
+
+/// Decode indexed event topics for a contract using the declared contract
+/// schema version (Issues #1714, #1715, #1716).
+///
+/// `GET /v1/contracts/{contract_id}/abi/decode?schema_version=...`
+///
+/// * Topics are decoded with the schema version declared for the contract
+///   (or the explicitly requested `schema_version`), never an implicit
+///   "current" version.
+/// * Unknown/mismatched declared versions are rejected with `400`.
+/// * Contracts without a declared version fall back to the existing
+///   unversioned ABI decoding behavior.
+/// * Stellar Asset Contracts (SAC) resolve to `"no_wasm_spec"` and never
+///   schedule WASM spec fetches.
+/// * The resolved upgrade boundary is surfaced in the response.
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/abi/decode",
+    tag = "events",
+    params(
+        ("contract_id" = String, Path, description = "Contract ID"),
+        ("schema_version" = Option<String>, Query, description = "Declared contract schema version to decode with"),
+    ),
+    responses(
+        (status = 200, description = "Decoded indexed event topics using the declared schema version"),
+        (status = 400, description = "Invalid contract ID or unknown schema version", body = ErrorResponse),
+        (status = 404, description = "ABI not found", body = ErrorResponse),
+    )
+)]
+pub async fn decode_contract_event_topics(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(params): Query<ContractAbiVersionParams>,
+) -> Result<Json<Value>, AppError> {
+    validate_contract_id(&contract_id)?;
+
+    // Validate untrusted version input before any lookup.
+    let requested_version = match params.schema_version.as_deref() {
+        Some(raw) => Some(
+            crate::contract_specs::validate_schema_version(raw)
+                .map_err(|e| AppError::Validation(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    // Stellar Asset Contracts have no WASM spec; never schedule a fetch.
+    if crate::contract_specs::is_stellar_asset_contract(&contract_id) {
+        return Ok(Json(json!({
+            "contract_id": contract_id,
+            "schema_version": Value::Null,
+            "spec_status": "no_wasm_spec",
+            "upgrade_boundary": Value::Null,
+            "topics": [],
+        })));
+    }
+
+    let resolved = crate::contract_specs::resolve_contract_spec_version(
+        &state.read_pool,
+        &contract_id,
+        requested_version.as_deref(),
+    )
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?;
+
+    let abi = match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
+        Some(abi) => abi,
+        None => return Err(AppError::NotFound),
+    };
+
+    let decoded = crate::contract_specs::decode_indexed_topics_with_version(
+        &abi,
+        &resolved.schema_version,
+    )
+    .map_err(|e| AppError::Validation(e.to_string()))?;
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "schema_version": resolved.schema_version,
+        "spec_status": resolved.spec_status,
+        "upgrade_boundary": resolved.upgrade_boundary,
+        "topics": decoded,
+    })))
+}
+
 // ============================================================================
 // Issue #627: Bloom filter based contract existence check
 // ============================================================================

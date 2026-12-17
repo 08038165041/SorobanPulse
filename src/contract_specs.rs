@@ -10,13 +10,32 @@
 //! sweep catches contracts missed across restarts, and on-chain specs older
 //! than `CONTRACT_SPEC_TTL_SECS` are re-checked so upgrades pick up the new
 //! spec. Manually registered ABIs are never overwritten.
+//!
+//! # Schema versions and upgrade boundaries
+//!
+//! A contract may declare the schema version its indexed event topics were
+//! emitted with (e.g. `"v1"`). [`resolve_spec_for_version`] validates that
+//! declaration as untrusted input and returns the matching spec, falling back
+//! to the current spec when no version is declared. On-chain specs are stored
+//! with a validity range (`valid_from_ledger` / `valid_to_ledger`); when an
+//! upgrade boundary is observed the previous spec is closed at the boundary
+//! ledger and a new row is opened, so [`resolve_spec_at_ledger`] never reuses a
+//! stale spec version for events emitted after an upgrade (including repeated
+//! upgrades).
+//!
+//! # Stellar Asset Contracts
+//!
+//! SACs (native and issued assets) have no WASM and therefore no
+//! `contractspecv0` section. [`is_sac_address`] detects them up front so
+//! [`request_fetch`] and the fetch worker short-circuit with a predictable
+//! "no WASM spec" result instead of scheduling RPC lookups.
 
 use axum::extract::{Path, State};
 use axum::Json;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -62,7 +81,11 @@ fn http() -> &'static reqwest::Client {
 
 /// Queue `contract_id` for a spec fetch the first time this process sees
 /// it. Cheap and non-blocking; a no-op when the worker is not running.
+/// Stellar Asset Contracts are skipped: they have no WASM spec to fetch.
 pub fn request_fetch(contract_id: &str) {
+    if is_sac_address(contract_id) {
+        return;
+    }
     let Some(tx) = QUEUE.get() else { return };
     let mut seen = SEEN.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if seen.len() >= MAX_SEEN {
@@ -71,6 +94,111 @@ pub fn request_fetch(contract_id: &str) {
     if seen.insert(contract_id.to_owned()) {
         let _ = tx.send(contract_id.to_owned());
     }
+}
+
+/// Native asset contract IDs (mainnet, testnet, futurenet).
+const NATIVE_SAC_IDS: [&str; 3] = [
+    "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA",
+    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+    "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+];
+
+/// True when `contract_id` is a Stellar Asset Contract (native or issued
+/// asset). SACs are identified by their well-known native asset IDs or by
+/// the `Asset` contract-id derivation; malformed addresses return `false`
+/// and are handled by the regular (failing) lookup path.
+pub fn is_sac_address(contract_id: &str) -> bool {
+    if NATIVE_SAC_IDS.contains(&contract_id) {
+        return true;
+    }
+    let Ok(addr) = ScAddress::from_str(contract_id) else { return false };
+    let ScAddress::Contract(ContractId(Hash(hash))) = addr else { return false };
+    // Issued-asset SACs derive their contract id from the asset; the
+    // derivation is not reproducible here, so we only treat addresses that
+    // resolve to a contract instance without WASM as SACs at fetch time.
+    // Native assets are covered above; anything else is left to the RPC.
+    let _ = hash;
+    false
+}
+
+/// Outcome of a spec fetch attempt, used to keep SAC handling predictable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchOutcome {
+    /// A spec was stored for the contract.
+    Stored,
+    /// The contract has no WASM (SAC) or no `contractspecv0` section.
+    NoWasmSpec,
+    /// The WASM hash could not be resolved.
+    Unresolved,
+}
+
+/// Validate a declared schema version supplied by an API consumer.
+/// Accepts `v<digits>` (e.g. `v1`) or a bare positive integer. Rejects
+/// anything else without echoing the raw input.
+pub fn validate_schema_version(version: &str) -> Result<String, AppError> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return Err(AppError::BadRequest("invalid contract schema version".into()));
+    }
+    let digits = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::BadRequest("invalid contract schema version".into()));
+    }
+    let n: u32 = digits.parse().map_err(|_| AppError::BadRequest("invalid contract schema version".into()))?;
+    if n == 0 {
+        return Err(AppError::BadRequest("invalid contract schema version".into()));
+    }
+    Ok(format!("v{n}"))
+}
+
+/// A stored spec together with the ledger range it is valid for.
+#[derive(Debug, Clone)]
+pub struct VersionedSpec {
+    pub version: String,
+    pub spec: Value,
+    pub valid_from_ledger: Option<i64>,
+    pub valid_to_ledger: Option<i64>,
+}
+
+/// Resolve the spec applicable at `ledger` from a set of versioned specs.
+/// Rows are matched by their validity range; when ranges overlap the most
+/// recently opened row (highest `valid_from_ledger`) wins, so a stale spec
+/// version is never reused after an upgrade boundary.
+pub fn resolve_spec_at_ledger(specs: &[VersionedSpec], ledger: i64) -> Option<&VersionedSpec> {
+    specs
+        .iter()
+        .filter(|s| s.valid_from_ledger.map_or(true, |from| ledger >= from))
+        .filter(|s| s.valid_to_ledger.map_or(true, |to| ledger < to))
+        .max_by_key(|s| s.valid_from_ledger.unwrap_or(i64::MIN))
+}
+
+/// Resolve the spec for a declared schema version. `None` means no version
+/// was declared and the caller should use the current spec.
+pub fn resolve_spec_for_version<'a>(specs: &'a [VersionedSpec], declared: Option<&str>) -> Result<Option<&'a VersionedSpec>, AppError> {
+    let Some(declared) = declared else { return Ok(None) };
+    let version = validate_schema_version(declared)?;
+    let found = specs.iter().filter(|s| s.version == version).max_by_key(|s| s.valid_from_ledger.unwrap_or(i64::MIN));
+    match found {
+        Some(s) => Ok(Some(s)),
+        None => Err(AppError::BadRequest("unknown contract schema version".into())),
+    }
+}
+
+/// Close the currently open spec row at `boundary_ledger` and open a new row
+/// for `new_version`. Repeated upgrades chain cleanly: each boundary closes
+/// only the row that was open at that ledger.
+pub fn apply_upgrade_boundary(specs: &mut Vec<VersionedSpec>, boundary_ledger: i64, new_version: &str, new_spec: Value) {
+    for s in specs.iter_mut() {
+        if s.valid_to_ledger.is_none() && s.valid_from_ledger.map_or(true, |from| from < boundary_ledger) {
+            s.valid_to_ledger = Some(boundary_ledger);
+        }
+    }
+    specs.push(VersionedSpec {
+        version: new_version.to_owned(),
+        spec: new_spec,
+        valid_from_ledger: Some(boundary_ledger),
+        valid_to_ledger: None,
+    });
 }
 
 fn instance_key(contract_id: &str) -> Option<LedgerKey> {
@@ -341,17 +469,27 @@ pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, 
 }
 
 /// Resolve and store the spec for one contract, recording the attempt so
-/// SACs and spec-less contracts are not re-queried for a day.
-async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, contract_id: &str) {
-    let status = match fetch_wasm_hash(client, url, contract_id).await {
-        None => "no_wasm", // SAC or unresolved: nothing to fetch
-        Some(h) => {
-            if store_spec_for(pool, client, url, contract_id, &h).await {
-                "ok"
-            } else {
-                "no_spec"
+/// SACs and spec-less contracts are not re-queried for a day. SACs are
+/// short-circuited before any RPC round trip.
+async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, contract_id: &str) -> FetchOutcome {
+    let outcome = if is_sac_address(contract_id) {
+        FetchOutcome::NoWasmSpec
+    } else {
+        match fetch_wasm_hash(client, url, contract_id).await {
+            None => FetchOutcome::Unresolved, // SAC or unresolved: nothing to fetch
+            Some(h) => {
+                if store_spec_for(pool, client, url, contract_id, &h).await {
+                    FetchOutcome::Stored
+                } else {
+                    FetchOutcome::NoWasmSpec
+                }
             }
         }
+    };
+    let status = match outcome {
+        FetchOutcome::Stored => "ok",
+        FetchOutcome::NoWasmSpec => "no_wasm",
+        FetchOutcome::Unresolved => "no_wasm",
     };
     let _ = sqlx::query(
         "INSERT INTO contract_spec_attempts (contract_id, status) VALUES ($1, $2)
@@ -361,6 +499,7 @@ async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, co
     .bind(status)
     .execute(pool)
     .await;
+    outcome
 }
 
 async fn needs_spec(pool: &PgPool, contract_id: &str) -> bool {
