@@ -664,3 +664,8 @@ Soroban Pulse is licensed under the [MIT License](LICENSE). Unless you
 explicitly state otherwise, any contribution you intentionally submit for
 inclusion in this project is licensed as above, without any additional terms or
 conditions.
+
+## Handsoff notes
+
+<!-- handsoff-issue-1643 -->
+- #1643: [Fuzz] Crash found in fuzz_validate_tx_hash — 2026-11-24
