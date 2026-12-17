@@ -144,6 +144,9 @@ pub async fn register_contract_abi(
     // Issue #607: invalidate the in-process cache so the next read fetches fresh data.
     crate::abi::invalidate_abi_cache(&state.abi_cache, &contract_id).await;
 
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
+
     let pool = state.pool.clone();
     let backfill_contract_id = contract_id.clone();
     let backfill_abi = abi.clone();
@@ -211,6 +214,8 @@ pub async fn upsert_contract_metadata(
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
             .await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(metadata))
 }
 
@@ -225,6 +230,8 @@ pub async fn delete_contract_metadata(
     if !deleted {
         return Err(AppError::NotFound);
     }
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(json!({ "contract_id": contract_id, "status": "deleted" })))
 }
 
@@ -274,6 +281,10 @@ pub async fn bulk_import_contract_metadata(
         parsed.push((contract_id, input));
     }
     let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    for (contract_id, _) in &parsed {
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+    }
     Ok(Json(json!({ "imported": count })))
 }
 
@@ -386,11 +397,13 @@ pub async fn get_contract_summary(
 
     let ttl = summary_cache_ttl();
 
-    // Check in-process cache
+    // Check in-process cache (Issue #1742: skip entries invalidated by dashboard mutations)
     {
         let cache = contract_summary_cache().lock().await;
         if let Some((summary, inserted_at)) = cache.get(&contract_id) {
-            if inserted_at.elapsed() < ttl {
+            if inserted_at.elapsed() < ttl
+                && !crate::contract_specs::is_contract_specs_stale(&contract_id)
+            {
                 return Ok(Json(serde_json::to_value(summary)?));
             }
         }
@@ -478,8 +491,10 @@ pub async fn get_contract_summary(
     // Store in cache
     {
         let mut cache = contract_summary_cache().lock().await;
-        cache.insert(contract_id, (summary.clone(), std::time::Instant::now()));
+        cache.insert(contract_id.clone(), (summary.clone(), std::time::Instant::now()));
     }
+    // Issue #1742: the freshly computed summary supersedes any pending invalidation.
+    crate::contract_specs::mark_contract_specs_fresh(&contract_id).await;
 
     Ok(Json(serde_json::to_value(&summary)?))
 }
@@ -606,6 +621,9 @@ pub async fn register_contract_schema(
         .await
         .map_err(|e| AppError::Validation(format!("Invalid schema: {}", e)))?;
 
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
+
     // Return the current version after registration
     let info = validator.get_schema_info(&contract_id).await;
     Ok((
@@ -721,6 +739,8 @@ pub async fn delete_contract_schema(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     if deleted {
+        // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+        crate::contract_specs::invalidate_contract_specs(&contract_id).await;
         Ok((
             StatusCode::OK,
             Json(json!({
@@ -821,4 +841,40 @@ pub async fn check_contract_exists(
 #[derive(serde::Deserialize)]
 pub struct ContractExistsParams {
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_marks_summary_stale() {
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+    }
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_is_scoped_per_contract() {
+        let mutated = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let untouched = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+        crate::contract_specs::mark_contract_specs_fresh(mutated).await;
+        crate::contract_specs::mark_contract_specs_fresh(untouched).await;
+
+        crate::contract_specs::invalidate_contract_specs(mutated).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(mutated));
+        assert!(!crate::contract_specs::is_contract_specs_stale(untouched));
+    }
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_ignores_blank_ids() {
+        crate::contract_specs::invalidate_contract_specs("   ").await;
+        assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
 }
