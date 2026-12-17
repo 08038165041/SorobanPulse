@@ -667,14 +667,5 @@ conditions.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-1690 -->
-- #1690: [Fix] Enforce page limits consistently across event query endpoints
-
-<!-- handsoff-issue-1691 -->
-- #1691: [Fix] Align temporal query bounds across event and aggregation routes
-
-<!-- handsoff-issue-1692 -->
-- #1692: [Fix] Preserve timestamp precision through query cursors and filters
-
-<!-- handsoff-issue-1693 -->
-- #1693: [Fix] Escape user search terms before building contract and event filters
+<!-- handsoff-issue-1688 -->
+- #1688: [Fix] Make event cursors reject malformed and cross-version tokens
