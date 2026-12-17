@@ -1141,6 +1141,18 @@ impl AppBuilder {
         let router = if config.role.runs_full_api() {
             info!(origins = ?config.allowed_origins, "Allowed CORS origins");
             info!(rate_limit = config.rate_limit_per_minute, "Rate limit per IP");
+            // Issue #1748 / #1749: expose the configured query timeout and
+            // per-tenant query budget so handlers and operators observe the
+            // same admission limits. Defaults are unchanged when unset.
+            let query_timeout = config.query_timeout();
+            let query_budget = config.query_budget();
+            info!(
+                query_timeout_ms = query_timeout.as_millis() as u64,
+                tenant_query_budget_per_minute = query_budget.per_minute,
+                tenant_query_budget_concurrency = query_budget.max_concurrent,
+                "Query timeout and per-tenant query budget configured"
+            );
+            warehouse::configure_query_limits(query_timeout, query_budget);
             routes::create_router_with_tx_and_tenant_map(
                 pool,
                 read_pool,
@@ -1167,6 +1179,7 @@ impl AppBuilder {
         } else {
             // Indexer-only role: minimal router with health + metrics routes.
             info!("ROLE=indexer: binding minimal HTTP server (health + metrics only)");
+            warehouse::configure_query_limits(config.query_timeout(), config.query_budget());
             routes::create_minimal_router(
                 pool,
                 health_state,
@@ -1268,5 +1281,18 @@ mod tests {
         assert_eq!(ok_resp.text().await.expect("body"), "ok");
 
         server.abort();
+    }
+
+    /// Issue #1748 / #1749: bootstrap must install the configured query
+    /// timeout and per-tenant budget without altering defaults when unset.
+    #[test]
+    fn query_limits_defaults_are_stable() {
+        let timeout = Duration::from_secs(30);
+        let budget = warehouse::QueryBudget::default();
+        warehouse::configure_query_limits(timeout, budget);
+        let (installed_timeout, installed_budget) = warehouse::current_query_limits();
+        assert_eq!(installed_timeout, timeout);
+        assert_eq!(installed_budget.per_minute, budget.per_minute);
+        assert_eq!(installed_budget.max_concurrent, budget.max_concurrent);
     }
 }

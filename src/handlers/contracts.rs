@@ -68,28 +68,31 @@ pub async fn get_contract_stats_history(
     }
 
     let start = std::time::Instant::now();
-    let rows = sqlx::query(
-        r#"
-        SELECT d::date AS date,
-               COALESCE(s.event_count, 0)::bigint AS event_count,
-               COALESCE(s.unique_tx_count, 0)::bigint AS unique_tx_count
-        FROM generate_series($2::date, $3::date, interval '1 day') AS d
-        LEFT JOIN (
-            SELECT timestamp::date AS event_date,
-                   COUNT(*) AS event_count,
-                   COUNT(DISTINCT tx_hash) AS unique_tx_count
-            FROM events
-            WHERE contract_id = $1
-              AND timestamp::date BETWEEN $2::date AND $3::date
-            GROUP BY timestamp::date
-        ) s ON s.event_date = d::date
-        ORDER BY d::date ASC
-        "#,
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_stats_history",
+        sqlx::query(
+            r#"
+            SELECT d::date AS date,
+                   COALESCE(s.event_count, 0)::bigint AS event_count,
+                   COALESCE(s.unique_tx_count, 0)::bigint AS unique_tx_count
+            FROM generate_series($2::date, $3::date, interval '1 day') AS d
+            LEFT JOIN (
+                SELECT timestamp::date AS event_date,
+                       COUNT(*) AS event_count,
+                       COUNT(DISTINCT tx_hash) AS unique_tx_count
+                FROM events
+                WHERE contract_id = $1
+                  AND timestamp::date BETWEEN $2::date AND $3::date
+                GROUP BY timestamp::date
+            ) s ON s.event_date = d::date
+            ORDER BY d::date ASC
+            "#,
+        )
+        .bind(&contract_id)
+        .bind(start_date)
+        .bind(end_date),
     )
-    .bind(&contract_id)
-    .bind(start_date)
-    .bind(end_date)
-    .fetch_all(&state.read_pool)
     .await?;
     crate::metrics::record_contract_history_query_duration(start.elapsed());
 
@@ -307,8 +310,10 @@ pub async fn get_contracts(
     };
 
     // Issue #1255: join the deployment registry and the labels registry.
-    let rows = sqlx::query_as::<_, ContractSummary>(
-        &format!(
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contracts_list",
+        sqlx::query_as::<_, ContractSummary>(&format!(
             "SELECT s.*, c.deployer, c.wasm_hash, c.deployed_at, m.name AS label FROM ( \
                  SELECT contract_id, COUNT(*) AS event_count, MIN(ledger) AS first_seen_ledger, \
                  MAX(ledger) AS last_seen_ledger, MAX(timestamp) AS last_event_at \
@@ -319,16 +324,18 @@ pub async fn get_contracts(
              LEFT JOIN contract_metadata m ON m.contract_id = s.contract_id \
              {}",
             sort_clause, sort_clause
-        ),
+        ))
+        .bind(limit)
+        .bind(offset),
     )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.read_pool)
     .await?;
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT contract_id) FROM events")
-        .fetch_one(&state.read_pool)
-        .await?;
+    let total: i64 = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contracts_list_count",
+        sqlx::query_scalar("SELECT COUNT(DISTINCT contract_id) FROM events"),
+    )
+    .await?;
 
     let result = json!({
         "data": rows,
@@ -397,13 +404,16 @@ pub async fn get_contract_summary(
     }
 
     // Try the canonical materialized view first
-    let mv_row = sqlx::query(
-        "SELECT event_count, first_event_timestamp, latest_event_timestamp, min_ledger, \
-         max_ledger, unique_tx_count, contract_events, diagnostic_events, system_events \
-         FROM mv_contract_summary WHERE contract_id = $1",
+    let mv_row = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_summary_mv",
+        sqlx::query(
+            "SELECT event_count, first_event_timestamp, latest_event_timestamp, min_ledger, \
+             max_ledger, unique_tx_count, contract_events, diagnostic_events, system_events \
+             FROM mv_contract_summary WHERE contract_id = $1",
+        )
+        .bind(&contract_id),
     )
-    .bind(&contract_id)
-    .fetch_optional(&state.read_pool)
     .await;
 
     let summary = match mv_row {
@@ -428,21 +438,24 @@ pub async fn get_contract_summary(
         }
         // Materialized view missing or stale — fall back to direct query
         _ => {
-            let row = sqlx::query(
-                "SELECT \
-                    COUNT(*)                                                        AS total_events, \
-                    MIN(timestamp)                                                  AS first_event_at, \
-                    MAX(timestamp)                                                  AS last_event_at, \
-                    MIN(ledger)                                                     AS min_ledger, \
-                    MAX(ledger)                                                     AS max_ledger, \
-                    COUNT(DISTINCT tx_hash)                                         AS unique_tx_count, \
-                    COUNT(*) FILTER (WHERE event_type = 'contract')                 AS contract_events, \
-                    COUNT(*) FILTER (WHERE event_type = 'diagnostic')               AS diagnostic_events, \
-                    COUNT(*) FILTER (WHERE event_type = 'system')                   AS system_events \
-                 FROM events WHERE contract_id = $1",
+            let row = crate::warehouse::execute_with_timeout(
+                &state.read_pool,
+                "contract_summary_direct",
+                sqlx::query(
+                    "SELECT \
+                        COUNT(*)                                                        AS total_events, \
+                        MIN(timestamp)                                                  AS first_event_at, \
+                        MAX(timestamp)                                                  AS last_event_at, \
+                        MIN(ledger)                                                     AS min_ledger, \
+                        MAX(ledger)                                                     AS max_ledger, \
+                        COUNT(DISTINCT tx_hash)                                         AS unique_tx_count, \
+                        COUNT(*) FILTER (WHERE event_type = 'contract')                 AS contract_events, \
+                        COUNT(*) FILTER (WHERE event_type = 'diagnostic')               AS diagnostic_events, \
+                        COUNT(*) FILTER (WHERE event_type = 'system')                   AS system_events \
+                     FROM events WHERE contract_id = $1",
+                )
+                .bind(&contract_id),
             )
-            .bind(&contract_id)
-            .fetch_one(&state.read_pool)
             .await?;
 
             let total_events: i64 = row.try_get("total_events")?;
@@ -524,14 +537,17 @@ pub async fn get_contracts_search(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let like_pattern = format!("{}%", prefix);
 
-    let rows = sqlx::query_as::<_, ContractSearchResult>(
-        "SELECT contract_id, COUNT(*) AS event_count, MAX(timestamp) AS last_event_at \
-         FROM events WHERE contract_id LIKE $1 \
-         GROUP BY contract_id ORDER BY event_count DESC LIMIT $2",
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contracts_search",
+        sqlx::query_as::<_, ContractSearchResult>(
+            "SELECT contract_id, COUNT(*) AS event_count, MAX(timestamp) AS last_event_at \
+             FROM events WHERE contract_id LIKE $1 \
+             GROUP BY contract_id ORDER BY event_count DESC LIMIT $2",
+        )
+        .bind(&like_pattern)
+        .bind(limit),
     )
-    .bind(&like_pattern)
-    .bind(limit)
-    .fetch_all(&state.read_pool)
     .await?;
 
     Ok(Json(json!({
@@ -798,11 +814,12 @@ pub async fn check_contract_exists(
         filter.contains_contract(contract_id)
     } else {
         // If bloom filter is not available, do a DB lookup
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM events WHERE contract_id = $1 LIMIT 1"
+        let count: i64 = crate::warehouse::execute_with_timeout(
+            &state.pool,
+            "contract_exists",
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE contract_id = $1 LIMIT 1")
+                .bind(contract_id),
         )
-        .bind(contract_id)
-        .fetch_one(&state.pool)
         .await?;
         count > 0
     };

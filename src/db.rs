@@ -1,8 +1,13 @@
 //! Schema migrations and per-query timeout helpers. Pool construction lives
 //! in [`crate::db_pool`] (issue #1244).
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use sqlx::PgPool;
-use tracing::{info, info_span, Instrument};
+use tracing::{info, info_span, warn, Instrument};
 use crate::advisory_lock::{AdvisoryLock, AdvisoryLockConfig};
 
 /// Per-endpoint query timeout configuration (in milliseconds)
@@ -42,6 +47,267 @@ pub async fn set_query_timeout(
         .execute(&mut *conn)
         .await
         .map(|_| ())
+}
+
+/// Outcome of a cancellation-aware, timeout-bounded query execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryTimeoutOutcome {
+    /// The query completed before the deadline.
+    Completed,
+    /// The query was cancelled because the caller's cancellation token fired.
+    Cancelled,
+    /// The query exceeded its statement timeout and was aborted by Postgres.
+    TimedOut,
+}
+
+/// Error returned by [`run_with_timeout`].
+#[derive(Debug)]
+pub enum QueryTimeoutError {
+    /// The query failed for a reason other than cancellation or timeout.
+    Database(sqlx::Error),
+    /// The caller's cancellation token fired before the query completed.
+    Cancelled,
+    /// The query exceeded the configured timeout.
+    TimedOut,
+}
+
+impl std::fmt::Display for QueryTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryTimeoutError::Database(e) => write!(f, "database error: {e}"),
+            QueryTimeoutError::Cancelled => write!(f, "query cancelled by caller"),
+            QueryTimeoutError::TimedOut => write!(f, "query timed out"),
+        }
+    }
+}
+
+impl std::error::Error for QueryTimeoutError {}
+
+impl From<sqlx::Error> for QueryTimeoutError {
+    fn from(e: sqlx::Error) -> Self {
+        QueryTimeoutError::Database(e)
+    }
+}
+
+/// Returns true if the given sqlx error represents a Postgres statement timeout
+/// (SQLSTATE `57014`, query_canceled).
+pub fn is_statement_timeout(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => db_err.code().as_deref() == Some("57014"),
+        _ => false,
+    }
+}
+
+/// Runs `fut` inside a transaction with a transaction-local `statement_timeout`
+/// of `timeout_ms`, racing it against `cancel` (a future that resolves when the
+/// caller wants to abort). The timeout is always scoped with `SET LOCAL` so it
+/// cannot leak onto pooled connections.
+///
+/// On cancellation the transaction is rolled back and
+/// [`QueryTimeoutError::Cancelled`] is returned. On statement timeout
+/// [`QueryTimeoutError::TimedOut`] is returned.
+pub async fn run_with_timeout<T, F, Fut, C>(
+    pool: &PgPool,
+    timeout_ms: u64,
+    cancel: C,
+    f: F,
+) -> Result<T, QueryTimeoutError>
+where
+    F: FnOnce(&mut sqlx::PgConnection) -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+    C: std::future::Future<Output = ()>,
+{
+    let mut tx = pool.acquire().await.map_err(QueryTimeoutError::Database)?;
+    // Acquire a connection and start an explicit transaction so SET LOCAL is scoped.
+    let mut tx = sqlx::Acquire::begin(&mut *tx)
+        .await
+        .map_err(QueryTimeoutError::Database)?;
+
+    set_query_timeout(&mut tx, timeout_ms)
+        .await
+        .map_err(QueryTimeoutError::Database)?;
+
+    let result = {
+        let query_fut = f(&mut tx);
+        tokio::pin!(query_fut);
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                let _ = tx.rollback().await;
+                return Err(QueryTimeoutError::Cancelled);
+            }
+            res = &mut query_fut => res,
+        }
+    };
+
+    match result {
+        Ok(value) => {
+            tx.commit().await.map_err(QueryTimeoutError::Database)?;
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            if is_statement_timeout(&e) {
+                Err(QueryTimeoutError::TimedOut)
+            } else {
+                Err(QueryTimeoutError::Database(e))
+            }
+        }
+    }
+}
+
+/// Per-tenant query budget configuration.
+#[derive(Debug, Clone)]
+pub struct TenantBudgetConfig {
+    /// Maximum number of queries a tenant may run within `window`.
+    pub max_queries: u64,
+    /// Sliding window duration for budget accounting.
+    pub window: Duration,
+}
+
+impl Default for TenantBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_queries: 100,
+            window: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Observable admission decision for a per-tenant query budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    /// The query was admitted; `remaining` is the budget left in the window.
+    Admitted { remaining: u64 },
+    /// The query was rejected because the tenant exhausted its budget.
+    Rejected { retry_after: Duration },
+}
+
+#[derive(Debug, Default)]
+struct TenantWindow {
+    count: u64,
+    window_start: Option<Instant>,
+}
+
+/// Tracks per-tenant query budgets and exposes observable admission decisions.
+///
+/// Accounting is in-memory and process-local; it is intended to bound
+/// concurrent/rapid query load per tenant and to surface decisions to operators
+/// via metrics and logs.
+#[derive(Debug)]
+pub struct TenantQueryBudget {
+    config: TenantBudgetConfig,
+    tenants: Mutex<HashMap<String, TenantWindow>>,
+    admitted_total: AtomicU64,
+    rejected_total: AtomicU64,
+}
+
+impl TenantQueryBudget {
+    pub fn new(config: TenantBudgetConfig) -> Self {
+        Self {
+            config,
+            tenants: Mutex::new(HashMap::new()),
+            admitted_total: AtomicU64::new(0),
+            rejected_total: AtomicU64::new(0),
+        }
+    }
+
+    /// Attempts to admit a query for `tenant_id`, returning the observable
+    /// decision. Rejections are logged (without tenant secrets) and counted.
+    pub fn try_admit(&self, tenant_id: &str) -> AdmissionDecision {
+        let now = Instant::now();
+        let decision = {
+            let mut guard = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(tenant_id.to_string()).or_default();
+            let expired = match entry.window_start {
+                Some(start) => now.duration_since(start) >= self.config.window,
+                None => true,
+            };
+            if expired {
+                entry.window_start = Some(now);
+                entry.count = 0;
+            }
+            if entry.count < self.config.max_queries {
+                entry.count += 1;
+                let remaining = self.config.max_queries.saturating_sub(entry.count);
+                AdmissionDecision::Admitted { remaining }
+            } else {
+                let start = entry.window_start.unwrap_or(now);
+                let elapsed = now.duration_since(start);
+                let retry_after = self.config.window.saturating_sub(elapsed);
+                AdmissionDecision::Rejected { retry_after }
+            }
+        };
+
+        match decision {
+            AdmissionDecision::Admitted { .. } => {
+                self.admitted_total.fetch_add(1, Ordering::Relaxed);
+            }
+            AdmissionDecision::Rejected { retry_after } => {
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    tenant_id = tenant_id,
+                    retry_after_ms = retry_after.as_millis() as u64,
+                    "tenant query budget exhausted; admission rejected"
+                );
+            }
+        }
+        decision
+    }
+
+    /// Total number of admitted queries since construction.
+    pub fn admitted_total(&self) -> u64 {
+        self.admitted_total.load(Ordering::Relaxed)
+    }
+
+    /// Total number of rejected queries since construction.
+    pub fn rejected_total(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// Returns the remaining budget for a tenant without consuming any.
+    pub fn remaining(&self, tenant_id: &str) -> u64 {
+        let now = Instant::now();
+        let guard = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(tenant_id) {
+            Some(entry) => {
+                let expired = match entry.window_start {
+                    Some(start) => now.duration_since(start) >= self.config.window,
+                    None => true,
+                };
+                if expired {
+                    self.config.max_queries
+                } else {
+                    self.config.max_queries.saturating_sub(entry.count)
+                }
+            }
+            None => self.config.max_queries,
+        }
+    }
+}
+
+/// Convenience wrapper: admits a query for `tenant_id` under `budget` and, if
+/// admitted, runs it with cancellation-aware timeout enforcement.
+pub async fn run_with_budget_and_timeout<T, F, Fut, C>(
+    pool: &PgPool,
+    budget: &Arc<TenantQueryBudget>,
+    tenant_id: &str,
+    timeout_ms: u64,
+    cancel: C,
+    f: F,
+) -> Result<T, QueryTimeoutError>
+where
+    F: FnOnce(&mut sqlx::PgConnection) -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+    C: std::future::Future<Output = ()>,
+{
+    match budget.try_admit(tenant_id) {
+        AdmissionDecision::Admitted { .. } => {
+            run_with_timeout(pool, timeout_ms, cancel, f).await
+        }
+        AdmissionDecision::Rejected { .. } => Err(QueryTimeoutError::Cancelled),
+    }
 }
 
 /// Runs migrations under a Postgres session-level advisory lock so that
@@ -186,5 +452,105 @@ mod tests {
                 .await
                 .expect("ledger query must succeed");
         assert!(max_version > 0, "a positive max migration version is expected");
+    }
+
+    #[test]
+    fn tenant_budget_admits_then_rejects_and_recovers() {
+        let budget = TenantQueryBudget::new(TenantBudgetConfig {
+            max_queries: 2,
+            window: Duration::from_millis(50),
+        });
+
+        assert_eq!(
+            budget.try_admit("tenant-a"),
+            AdmissionDecision::Admitted { remaining: 1 }
+        );
+        assert_eq!(
+            budget.try_admit("tenant-a"),
+            AdmissionDecision::Admitted { remaining: 0 }
+        );
+        match budget.try_admit("tenant-a") {
+            AdmissionDecision::Rejected { retry_after } => {
+                assert!(retry_after <= Duration::from_millis(50));
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert_eq!(budget.admitted_total(), 2);
+        assert_eq!(budget.rejected_total(), 1);
+
+        // Tenant isolation: another tenant has its own budget.
+        assert_eq!(
+            budget.try_admit("tenant-b"),
+            AdmissionDecision::Admitted { remaining: 1 }
+        );
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            budget.try_admit("tenant-a"),
+            AdmissionDecision::Admitted { remaining: 1 }
+        );
+    }
+
+    #[sqlx::test]
+    async fn run_with_timeout_times_out_slow_query(pool: PgPool) {
+        let result: Result<i32, QueryTimeoutError> = run_with_timeout(
+            &pool,
+            50,
+            std::future::pending::<()>(),
+            |conn| {
+                Box::pin(async move {
+                    sqlx::query_scalar("SELECT pg_sleep(2)::text::int")
+                        .fetch_one(&mut *conn)
+                        .await
+                })
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(QueryTimeoutError::TimedOut)),
+            "expected timeout, got {result:?}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn run_with_timeout_cancels_on_token(pool: PgPool) {
+        let result: Result<i32, QueryTimeoutError> = run_with_timeout(
+            &pool,
+            5000,
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            },
+            |conn| {
+                Box::pin(async move {
+                    sqlx::query_scalar("SELECT pg_sleep(2)::text::int")
+                        .fetch_one(&mut *conn)
+                        .await
+                })
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(QueryTimeoutError::Cancelled)),
+            "expected cancellation, got {result:?}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn run_with_timeout_completes_fast_query(pool: PgPool) {
+        let value: i32 = run_with_timeout(
+            &pool,
+            1000,
+            std::future::pending::<()>(),
+            |conn| {
+                Box::pin(async move {
+                    sqlx::query_scalar("SELECT 42")
+                        .fetch_one(&mut *conn)
+                        .await
+                })
+            },
+        )
+        .await
+        .expect("fast query must succeed");
+        assert_eq!(value, 42);
     }
 }
