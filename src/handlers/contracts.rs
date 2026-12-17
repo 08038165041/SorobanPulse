@@ -9,6 +9,15 @@ pub(super) fn contracts_cache() -> &'static Mutex<Option<CacheEntry>> {
     CONTRACTS_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Canonicalize a contract identifier before any registry lookup or write.
+///
+/// Delegates to the shared helper in `crate::contract_specs` so that every
+/// handler resolves case/whitespace/format variants to the same registry entry.
+/// Malformed identifiers surface as a predictable `AppError::Validation`.
+pub(super) fn canonical_contract_id(raw: &str) -> Result<String, AppError> {
+    crate::contract_specs::canonicalize_contract_id(raw).map_err(AppError::Validation)
+}
+
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct ContractHistoryParams {
     pub bucket: Option<String>,
@@ -22,7 +31,7 @@ pub struct ContractHistoryParams {
     path = "/v1/contracts/{contract_id}/stats/history",
     tag = "events",
     params(
-        ("contract_id" = String, Path, description = "Stellar contract ID"),
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
         ("bucket" = Option<String>, Query, description = "Aggregation bucket. Currently only 1d is supported"),
         ("days" = Option<i64>, Query, description = "Number of daily buckets to return"),
         ("from" = Option<String>, Query, description = "Start date, YYYY-MM-DD"),
@@ -38,7 +47,7 @@ pub async fn get_contract_stats_history(
     Path(contract_id): Path<String>,
     Query(params): Query<ContractHistoryParams>,
 ) -> Result<Json<Value>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let bucket = params.bucket.as_deref().unwrap_or("1d");
     if bucket != "1d" {
         return Err(AppError::Validation("unsupported bucket: only bucket=1d is supported".to_string()));
@@ -111,7 +120,7 @@ pub async fn get_contract_stats_history(
     path = "/v1/admin/contracts/{contract_id}/abi",
     tag = "admin",
     params(
-        ("contract_id" = String, Path, description = "Stellar contract ID"),
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
     ),
     request_body(content = Value, description = "ABI JSON array", content_type = "application/json"),
     responses(
@@ -125,7 +134,7 @@ pub async fn register_contract_abi(
     Path(contract_id): Path<String>,
     Json(abi): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     // Issue #607: validate ABI structure before persisting.
     if let Err(e) = crate::abi::validate_abi(&abi) {
         crate::metrics::record_abi_validation_failure(&contract_id);
@@ -161,7 +170,7 @@ pub async fn register_contract_abi(
     path = "/v1/admin/contracts/{contract_id}/abi",
     tag = "admin",
     params(
-        ("contract_id" = String, Path, description = "Stellar contract ID"),
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
     ),
     responses(
         (status = 200, description = "Registered ABI", body = serde_json::Value),
@@ -174,7 +183,7 @@ pub async fn get_contract_abi(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let row = sqlx::query("SELECT abi, created_at, updated_at FROM contract_abis WHERE contract_id = $1")
         .bind(&contract_id)
         .fetch_optional(&state.read_pool)
@@ -193,7 +202,7 @@ pub async fn get_contract_abi(
     path = "/v1/admin/contracts/{contract_id}/metadata",
     tag = "admin",
     params(
-        ("contract_id" = String, Path, description = "Stellar contract ID"),
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
     ),
     request_body = crate::contract_metadata::UpsertContractMetadata,
     responses(
@@ -207,7 +216,7 @@ pub async fn upsert_contract_metadata(
     Path(contract_id): Path<String>,
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
             .await?;
@@ -219,7 +228,7 @@ pub async fn delete_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let deleted =
         crate::contract_metadata::delete_contract_metadata(&state.pool, &contract_id).await?;
     if !deleted {
@@ -234,7 +243,7 @@ pub async fn delete_contract_metadata(
     path = "/v1/contracts/{contract_id}/metadata",
     tag = "contracts",
     params(
-        ("contract_id" = String, Path, description = "Stellar contract ID"),
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
     ),
     responses(
         (status = 200, description = "Contract metadata", body = crate::contract_metadata::ContractMetadata),
@@ -246,7 +255,7 @@ pub async fn get_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let metadata =
         crate::contract_metadata::get_contract_metadata(&state.read_pool, &contract_id)
             .await?
@@ -256,18 +265,20 @@ pub async fn get_contract_metadata(
 
 /// Admin: bulk import contract labels from a JSON array of
 /// `{contract_id, name, description, project_url, source_repo, tags, verified}` (#1066).
+///
+/// Each `contract_id` is canonicalized before validation and import so that
+/// case/whitespace variants map to the same registry entry.
 pub async fn bulk_import_contract_metadata(
     State(state): State<AppState>,
     Json(entries): Json<Vec<Value>>,
 ) -> Result<Json<Value>, AppError> {
     let mut parsed = Vec::with_capacity(entries.len());
     for entry in entries {
-        let contract_id = entry
+        let raw_contract_id = entry
             .get("contract_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| AppError::Validation("missing contract_id".into()))?
-            .to_string();
-        validate_contract_id(&contract_id)?;
+            .ok_or_else(|| AppError::Validation("missing contract_id".into()))?;
+        let contract_id = canonical_contract_id(raw_contract_id)?;
         let input: crate::contract_metadata::UpsertContractMetadata =
             serde_json::from_value(entry)
                 .map_err(|e| AppError::Validation(format!("invalid metadata entry: {e}")))?;
@@ -361,6 +372,10 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
 /// Returns a per-contract summary: total events, first/last event timestamp,
 /// event type breakdown, unique tx count, and ledger range.
 ///
+/// The `contract_id` path segment is canonicalized (trimmed, upper-cased) before
+/// any cache or registry lookup, so case/whitespace variants resolve to the same
+/// entry and malformed identifiers return a `400` validation error.
+///
 /// Uses the `mv_contract_summary` materialized view as the primary data source.
 /// Falls back to a direct query if the view is stale or unavailable.
 /// Results are cached in-process with a configurable TTL.
@@ -369,7 +384,7 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
     path = "/v1/contracts/{contract_id}/summary",
     tag = "events",
     params(
-        ("contract_id" = String, Path, description = "Stellar contract ID (56-char, starts with C)"),
+        ("contract_id" = String, Path, description = "Stellar contract ID (56-char, starts with C; normalized: trimmed and upper-cased before lookup)"),
     ),
     responses(
         (status = 200, description = "Contract summary", body = crate::models::ContractDetailSummary),
@@ -382,7 +397,7 @@ pub async fn get_contract_summary(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
 
     let ttl = summary_cache_ttl();
 
@@ -487,13 +502,15 @@ pub async fn get_contract_summary(
 /// GET /v1/contracts/search?q=prefix
 ///
 /// Returns contract IDs matching the given prefix (minimum 4 characters).
+/// The prefix is canonicalized (trimmed, upper-cased) before the lookup so that
+/// case variants match the same registry entries.
 /// Uses a `LIKE 'prefix%'` query against the existing `contract_id` index.
 #[utoipa::path(
     get,
     path = "/v1/contracts/search",
     tag = "events",
     params(
-        ("q" = String, Query, description = "Contract ID prefix to search for (minimum 4 characters)"),
+        ("q" = String, Query, description = "Contract ID prefix to search for (minimum 4 characters; normalized: trimmed and upper-cased)"),
         ("limit" = Option<i64>, Query, description = "Maximum results to return (1–100, default 20)"),
     ),
     responses(
@@ -506,7 +523,7 @@ pub async fn get_contracts_search(
     State(state): State<AppState>,
     Query(params): Query<ContractSearchParams>,
 ) -> Result<Json<Value>, AppError> {
-    let prefix = params.q.as_deref().unwrap_or("").trim().to_string();
+    let prefix = params.q.as_deref().unwrap_or("").trim().to_ascii_uppercase();
 
     if prefix.len() < 4 {
         return Err(AppError::Validation(
@@ -566,13 +583,16 @@ pub struct RegisterSchemaRequest {
     pub description: Option<String>,
 }
 
-/// Register or update a JSON Schema for a contract
+/// Register or update a JSON Schema for a contract.
+///
+/// The `contract_id` is canonicalized before validation and registration so that
+/// case/whitespace variants resolve to the same schema registry entry.
 #[utoipa::path(
     post,
     path = "/v1/admin/contracts/{contract_id}/schema",
     tag = "admin",
     params(
-        ("contract_id" = String, Path, description = "Contract ID")
+        ("contract_id" = String, Path, description = "Contract ID (normalized: trimmed and upper-cased before lookup)")
     ),
     request_body = RegisterSchemaRequest,
     responses(
@@ -590,7 +610,7 @@ pub async fn register_contract_schema(
     Path(contract_id): Path<String>,
     Json(payload): Json<RegisterSchemaRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
 
     let validator = state
         .schema_validator
@@ -649,13 +669,15 @@ pub async fn list_contract_schemas(
     Ok((StatusCode::OK, Json(json!({ "schemas": schemas }))))
 }
 
-/// Get the JSON Schema for a contract
+/// Get the JSON Schema for a contract.
+///
+/// The `contract_id` is canonicalized before the registry lookup.
 #[utoipa::path(
     get,
     path = "/v1/admin/contracts/{contract_id}/schema",
     tag = "admin",
     params(
-        ("contract_id" = String, Path, description = "Contract ID")
+        ("contract_id" = String, Path, description = "Contract ID (normalized: trimmed and upper-cased before lookup)")
     ),
     responses(
         (status = 200, description = "Schema retrieved successfully"),
@@ -671,7 +693,7 @@ pub async fn get_contract_schema(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
 
     let validator = state
         .schema_validator
@@ -686,13 +708,15 @@ pub async fn get_contract_schema(
     Ok((StatusCode::OK, Json(json!({ "schema": schema }))))
 }
 
-/// Delete the JSON Schema for a contract
+/// Delete the JSON Schema for a contract.
+///
+/// The `contract_id` is canonicalized before the registry lookup.
 #[utoipa::path(
     delete,
     path = "/v1/admin/contracts/{contract_id}/schema",
     tag = "admin",
     params(
-        ("contract_id" = String, Path, description = "Contract ID")
+        ("contract_id" = String, Path, description = "Contract ID (normalized: trimmed and upper-cased before lookup)")
     ),
     responses(
         (status = 200, description = "Schema deleted successfully"),
@@ -708,7 +732,7 @@ pub async fn delete_contract_schema(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
 
     let validator = state
         .schema_validator
@@ -737,16 +761,20 @@ pub async fn delete_contract_schema(
 
 /// Return the cached ABI for a contract (cache-backed, with hit/miss metrics).
 ///
+/// The `contract_id` is canonicalized before the cache/registry lookup so that
+/// case/whitespace variants resolve to the same cached entry.
+///
 /// `GET /v1/contracts/{contract_id}/abi/cached`
 #[utoipa::path(
     get,
     path = "/v1/contracts/{contract_id}/abi/cached",
     tag = "events",
     params(
-        ("contract_id" = String, Path, description = "Contract ID"),
+        ("contract_id" = String, Path, description = "Contract ID (normalized: trimmed and upper-cased before lookup)"),
     ),
     responses(
         (status = 200, description = "Contract ABI"),
+        (status = 400, description = "Invalid contract_id"),
         (status = 404, description = "ABI not found"),
     )
 )]
@@ -754,6 +782,7 @@ pub async fn get_contract_abi_cached(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
     match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => Ok(Json(json!({ "contract_id": contract_id, "abi": abi }))),
         None => Err(AppError::NotFound),
@@ -768,6 +797,10 @@ pub async fn get_contract_abi_cached(
 ///
 /// `GET /v1/contracts/exists?id=CABC...`
 ///
+/// The `id` query parameter is canonicalized (trimmed, upper-cased) before the
+/// bloom-filter or database lookup, so case/whitespace variants resolve to the
+/// same registry entry and malformed identifiers return a `400` validation error.
+///
 /// Returns whether the contract is likely to exist based on the bloom filter.
 /// This is a fast check without a database query.
 #[utoipa::path(
@@ -775,7 +808,7 @@ pub async fn get_contract_abi_cached(
     path = "/v1/contracts/exists",
     tag = "contracts",
     params(
-        ("id", description = "Contract ID to check"),
+        ("id", description = "Contract ID to check (normalized: trimmed and upper-cased before lookup)"),
     ),
     responses(
         (status = 200, description = "Contract existence check result", body = ContractExistsResponse),
@@ -787,38 +820,19 @@ pub async fn check_contract_exists(
     Query(params): Query<ContractExistsParams>,
 ) -> Result<impl IntoResponse, AppError> {
     use models::ContractId;
-    
-    let contract_id = params.id.trim();
-    
+
+    let contract_id = canonical_contract_id(&params.id)?;
+
     // Validate contract ID format
-    ContractId::validate(contract_id)?;
-    
+    ContractId::validate(&contract_id)?;
+
     // Check if contract exists in bloom filter
     let exists_in_filter = if let Some(ref filter) = state.indexer_state.bloom_filter {
-        filter.contains_contract(contract_id)
+        filter.contains_contract(&contract_id)
     } else {
         // If bloom filter is not available, do a DB lookup
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM events WHERE contract_id = $1 LIMIT 1"
         )
-        .bind(contract_id)
+        .bind(&contract_id)
         .fetch_one(&state.pool)
-        .await?;
-        count > 0
-    };
-    
-    Ok(Json(models::ContractExistsResponse {
-        contract_id: contract_id.to_string(),
-        exists: exists_in_filter,
-        method: if state.indexer_state.bloom_filter.is_some() {
-            "bloom_filter".to_string()
-        } else {
-            "database_query".to_string()
-        },
-    }))
-}
-
-#[derive(serde::Deserialize)]
-pub struct ContractExistsParams {
-    pub id: String,
-}

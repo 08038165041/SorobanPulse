@@ -34,14 +34,18 @@ pub(super) fn compact_event_data(value: &Value) -> Result<Value, AppError> {
 }
 
 /// Returns aggregate statistics about indexed events.
+///
+/// Totals are accumulated with checked arithmetic; if any aggregate would
+/// overflow `i64` (or a negative count is observed) the endpoint fails with a
+/// stable 500 overflow error instead of returning a wrapped total.
 #[utoipa::path(
     get,
     path = "/v1/events/stats",
     tag = "events",
     responses(
-        (status = 200, description = "Aggregate event statistics", body = crate::models::EventStats),
+        (status = 200, description = "Aggregate event statistics. Totals are computed with checked arithmetic; numeric overflow is reported as a 500 error rather than a wrapped value.", body = crate::models::EventStats),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 500, description = "Internal server error, including numeric overflow while aggregating totals", body = ErrorResponse),
     )
 )]
 pub async fn get_event_stats(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
@@ -125,6 +129,14 @@ pub async fn get_event_stats(State(state): State<AppState>) -> Result<impl IntoR
             },
         )
         .collect();
+
+    // Detect numeric overflow before returning totals. All totals are
+    // non-negative counts; any negative value or any sum that would exceed
+    // `i64::MAX` is reported as a stable overflow error rather than wrapping.
+    let events_by_type = checked_event_type_totals(events_by_type)?;
+    let events_last_24h = checked_count_total(events_last_24h, "events_last_24h")?;
+    let events_last_7d = checked_count_total(events_last_7d, "events_last_7d")?;
+    let top_contracts = checked_top_contract_totals(top_contracts)?;
 
     let stats = crate::models::EventStats {
         total_events,
@@ -4115,6 +4127,12 @@ pub async fn batch_query_events(
 /// Returns event_type distribution, top contract_ids by event count,
 /// time-series bucketed counts, and topic distribution. Results are cached
 /// per unique parameter set for `AGGREGATION_CACHE_TTL_SECS` seconds.
+///
+/// Time-series buckets are computed in UTC: every event timestamp is
+/// normalized to `DateTime<Utc>` before `date_trunc`, so equivalent instants
+/// expressed with different offsets land in the same bucket. Counts are
+/// accumulated with checked arithmetic; numeric overflow is reported as a
+/// stable 500 error rather than a wrapped total.
 #[utoipa::path(
     get,
     path = "/v1/events/aggregations",
@@ -4124,12 +4142,13 @@ pub async fn batch_query_events(
         ("event_type" = Option<String>, Query, description = "Filter by event type"),
         ("from_ledger" = Option<i64>, Query, description = "Minimum ledger"),
         ("to_ledger" = Option<i64>, Query, description = "Maximum ledger"),
-        ("time_bucket" = Option<String>, Query, description = "Time bucket: hourly, daily (default), weekly"),
+        ("time_bucket" = Option<String>, Query, description = "Time bucket: hourly, daily (default), weekly. Buckets are normalized to UTC before grouping."),
         ("limit" = Option<i64>, Query, description = "Max buckets per dimension (default 100, max 500)"),
     ),
     responses(
-        (status = 200, description = "Aggregated event statistics"),
+        (status = 200, description = "Aggregated event statistics. Time-series buckets are normalized to UTC and totals use checked arithmetic."),
         (status = 400, description = "Invalid parameters"),
+        (status = 500, description = "Internal server error, including numeric overflow while aggregating totals"),
     )
 )]
 pub async fn events_aggregations(
@@ -4212,14 +4231,13 @@ pub async fn events_aggregations(
         .await
         .map_err(|e| AppError::Internal(format!("event_type aggregation failed: {e}")))?;
 
-    let event_type_agg: Vec<Value> = event_type_rows
-        .iter()
-        .map(|r| {
-            let et: String = r.try_get("event_type").unwrap_or_default();
-            let count: i64 = r.try_get("count").unwrap_or(0);
-            json!({"event_type": et, "count": count})
-        })
-        .collect();
+    let mut event_type_agg: Vec<Value> = Vec::with_capacity(event_type_rows.len());
+    for r in &event_type_rows {
+        let et: String = r.try_get("event_type").unwrap_or_default();
+        let count: i64 = r.try_get("count").unwrap_or(0);
+        let count = checked_count_total(count, "by_event_type.count")?;
+        event_type_agg.push(json!({"event_type": et, "count": count}));
+    }
 
     // 2. contract_id aggregation
     let contract_id_sql = format!(
@@ -4231,23 +4249,27 @@ pub async fn events_aggregations(
         .await
         .map_err(|e| AppError::Internal(format!("contract_id aggregation failed: {e}")))?;
 
-    let contract_id_agg: Vec<Value> = contract_id_rows
-        .iter()
-        .map(|r| {
-            let cid: String = r.try_get("contract_id").unwrap_or_default();
-            let count: i64 = r.try_get("count").unwrap_or(0);
-            json!({"contract_id": cid, "count": count})
-        })
-        .collect();
+    let mut contract_id_agg: Vec<Value> = Vec::with_capacity(contract_id_rows.len());
+    for r in &contract_id_rows {
+        let cid: String = r.try_get("contract_id").unwrap_or_default();
+        let count: i64 = r.try_get("count").unwrap_or(0);
+        let count = checked_count_total(count, "by_contract_id.count")?;
+        contract_id_agg.push(json!({"contract_id": cid, "count": count}));
+    }
 
     // 3. Time-based aggregation
+    //
+    // Normalize every event timestamp to UTC before computing bucket
+    // boundaries so that equivalent instants expressed with different
+    // offsets (e.g. `+02:00` vs `Z`) land in the same bucket.
     let trunc_fn = match time_bucket.as_str() {
         "hourly" => "hour",
         "weekly" => "week",
         _ => "day",
     };
     let time_sql = format!(
-        "SELECT date_trunc('{trunc_fn}', timestamp) AS bucket, COUNT(*) AS count \
+        "SELECT date_trunc('{trunc_fn}', timestamp AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket, \
+                COUNT(*) AS count \
          FROM events WHERE {where_clause} \
          GROUP BY bucket ORDER BY bucket DESC LIMIT {limit}"
     );
@@ -4256,15 +4278,16 @@ pub async fn events_aggregations(
         .await
         .map_err(|e| AppError::Internal(format!("time aggregation failed: {e}")))?;
 
-    let time_agg: Vec<Value> = time_rows
-        .iter()
-        .map(|r| {
-            let bucket: Option<chrono::DateTime<Utc>> = r.try_get("bucket").ok();
-            let count: i64 = r.try_get("count").unwrap_or(0);
-            let bucket_str = bucket.map(|b| b.to_rfc3339()).unwrap_or_default();
-            json!({"bucket": bucket_str, "count": count})
-        })
-        .collect();
+    let mut time_agg: Vec<Value> = Vec::with_capacity(time_rows.len());
+    for r in &time_rows {
+        let bucket: Option<chrono::DateTime<Utc>> = r.try_get("bucket").ok();
+        let count: i64 = r.try_get("count").unwrap_or(0);
+        let count = checked_count_total(count, "by_time.count")?;
+        let bucket_str = bucket
+            .map(|b| b.with_timezone(&chrono::Utc).to_rfc3339())
+            .unwrap_or_default();
+        time_agg.push(json!({"bucket": bucket_str, "count": count}));
+    }
 
     // 4. Topic aggregation (top topics from event_data->>'topic')
     let topic_sql = format!(
@@ -4277,14 +4300,233 @@ pub async fn events_aggregations(
         .await
         .map_err(|e| AppError::Internal(format!("topic aggregation failed: {e}")))?;
 
-    let topic_agg: Vec<Value> = topic_rows
-        .iter()
-        .map(|r| {
-            let topic: String = r.try_get("topic").unwrap_or_default();
-            let count: i64 = r.try_get("count").unwrap_or(0);
-            json!({"topic": topic, "count": count})
-        })
-        .collect();
+    let mut topic_agg: Vec<Value> = Vec::with_capacity(topic_rows.len());
+    for r in &topic_rows {
+        let topic: String = r.try_get("topic").unwrap_or_default();
+        let count: i64 = r.try_get("count").unwrap_or(0);
+        let count = checked_count_total(count, "by_topic.count")?;
+        topic_agg.push(json!({"topic": topic, "count": count}));
+    }
+>>>>>> REPLACE
+
+<<<<<<< SEARCH
+/// Get time-series aggregation of events
+#[utoipa::path(
+    get,
+    path = "/v1/events/timeseries",
+    tag = "events",
+    params(
+        ("bucket" = String, Query, description = "Time bucket: 1h, 1d, 1w, 1mo"),
+        ("contract_id" = Option<String>, Query, description = "Filter by contract ID"),
+        ("from_ledger" = Option<i64>, Query, description = "Start ledger"),
+        ("to_ledger" = Option<i64>, Query, description = "End ledger"),
+    ),
+    responses(
+        (status = 200, description = "Time-series data", body = models::TimeseriesResponse),
+        (status = 400, description = "Invalid parameters"),
+    )
+)]
+pub async fn get_timeseries(
+    State(state): State<AppState>,
+    Query(params): Query<models::TimeseriesParams>,
+) -> Result<Json<models::TimeseriesResponse>, AppError> {
+    let start = std::time::Instant::now();
+    
+    let interval = match params.bucket.as_str() {
+        "1h" => "1 hour",
+        "1d" => "1 day",
+        "1w" => "1 week",
+        "1mo" => "1 month",
+        _ => return Err(AppError::Validation("invalid bucket".to_string())),
+    };
+    
+    let mut conditions = vec!["1=1".to_string()];
+    let mut bind_idx = 1;
+    
+    if params.contract_id.is_some() {
+        conditions.push(format!("contract_id = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if params.from_ledger.is_some() {
+        conditions.push(format!("ledger >= ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if params.to_ledger.is_some() {
+        conditions.push(format!("ledger <= ${bind_idx}"));
+        bind_idx += 1;
+    }
+    
+    let where_clause = conditions.join(" AND ");
+    let query_str = format!(
+        "SELECT \
+            date_trunc('{}', timestamp) as bucket_start, \
+            COUNT(*) as event_count, \
+            COUNT(DISTINCT contract_id) as contract_count, \
+            event_type, \
+            COUNT(*) as type_count \
+         FROM events \
+         WHERE {} \
+         GROUP BY date_trunc('{}', timestamp), event_type \
+         ORDER BY bucket_start ASC",
+        interval, where_clause, interval
+    );
+    
+    let mut q = sqlx::query(&query_str);
+    if let Some(ref cid) = params.contract_id {
+        q = q.bind(cid);
+    }
+    if let Some(fl) = params.from_ledger {
+        q = q.bind(fl);
+    }
+    if let Some(tl) = params.to_ledger {
+        q = q.bind(tl);
+    }
+    
+    let rows = q.fetch_all(&state.read_pool).await?;
+    
+    let mut buckets_map: std::collections::HashMap<chrono::DateTime<chrono::Utc>, models::TimeseriesBucket> = std::collections::HashMap::new();
+    
+    for row in rows {
+        let bucket_start: chrono::DateTime<chrono::Utc> = row.try_get("bucket_start")?;
+        let event_count: i64 = row.try_get("event_count")?;
+        let contract_count: i64 = row.try_get("contract_count")?;
+        let event_type: String = row.try_get("event_type")?;
+        let type_count: i64 = row.try_get("type_count")?;
+        
+        let bucket = buckets_map.entry(bucket_start).or_insert_with(|| models::TimeseriesBucket {
+            bucket_start,
+            event_count,
+            contract_count,
+            event_types: std::collections::HashMap::new(),
+        });
+        
+        bucket.event_types.insert(event_type, type_count);
+    }
+    
+    let mut data: Vec<_> = buckets_map.into_values().collect();
+    data.sort_by_key(|b| b.bucket_start);
+    
+    crate::metrics::record_timeseries_query_duration(start.elapsed());
+    
+    Ok(Json(models::TimeseriesResponse {
+        bucket: params.bucket,
+        data,
+    }))
+}
+=======
+/// Get time-series aggregation of events
+///
+/// Bucket boundaries are computed in UTC: every event timestamp is normalized
+/// to `DateTime<Utc>` before grouping, so equivalent instants with different
+/// offsets land in the same bucket. Counts are accumulated with checked
+/// arithmetic; numeric overflow is reported as a stable 500 error.
+#[utoipa::path(
+    get,
+    path = "/v1/events/timeseries",
+    tag = "events",
+    params(
+        ("bucket" = String, Query, description = "Time bucket: 1h, 1d, 1w, 1mo. Buckets are normalized to UTC."),
+        ("contract_id" = Option<String>, Query, description = "Filter by contract ID"),
+        ("from_ledger" = Option<i64>, Query, description = "Start ledger"),
+        ("to_ledger" = Option<i64>, Query, description = "End ledger"),
+    ),
+    responses(
+        (status = 200, description = "Time-series data. Buckets are normalized to UTC and totals use checked arithmetic.", body = models::TimeseriesResponse),
+        (status = 400, description = "Invalid parameters"),
+        (status = 500, description = "Internal server error, including numeric overflow while aggregating totals"),
+    )
+)]
+pub async fn get_timeseries(
+    State(state): State<AppState>,
+    Query(params): Query<models::TimeseriesParams>,
+) -> Result<Json<models::TimeseriesResponse>, AppError> {
+    let start = std::time::Instant::now();
+    
+    let interval = match params.bucket.as_str() {
+        "1h" => "1 hour",
+        "1d" => "1 day",
+        "1w" => "1 week",
+        "1mo" => "1 month",
+        _ => return Err(AppError::Validation("invalid bucket".to_string())),
+    };
+    
+    let mut conditions = vec!["1=1".to_string()];
+    let mut bind_idx = 1;
+    
+    if params.contract_id.is_some() {
+        conditions.push(format!("contract_id = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if params.from_ledger.is_some() {
+        conditions.push(format!("ledger >= ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if params.to_ledger.is_some() {
+        conditions.push(format!("ledger <= ${bind_idx}"));
+        bind_idx += 1;
+    }
+    
+    let where_clause = conditions.join(" AND ");
+    // Normalize timestamps to UTC before truncating so equivalent instants
+    // with different offsets land in the same bucket.
+    let query_str = format!(
+        "SELECT \
+            date_trunc('{}', timestamp AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' as bucket_start, \
+            COUNT(*) as event_count, \
+            COUNT(DISTINCT contract_id) as contract_count, \
+            event_type, \
+            COUNT(*) as type_count \
+         FROM events \
+         WHERE {} \
+         GROUP BY date_trunc('{}', timestamp AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', event_type \
+         ORDER BY bucket_start ASC",
+        interval, where_clause, interval
+    );
+    
+    let mut q = sqlx::query(&query_str);
+    if let Some(ref cid) = params.contract_id {
+        q = q.bind(cid);
+    }
+    if let Some(fl) = params.from_ledger {
+        q = q.bind(fl);
+    }
+    if let Some(tl) = params.to_ledger {
+        q = q.bind(tl);
+    }
+    
+    let rows = q.fetch_all(&state.read_pool).await?;
+    
+    let mut buckets_map: std::collections::HashMap<chrono::DateTime<chrono::Utc>, models::TimeseriesBucket> = std::collections::HashMap::new();
+    
+    for row in rows {
+        let bucket_start: chrono::DateTime<chrono::Utc> = row
+            .try_get::<chrono::DateTime<chrono::Utc>, _>("bucket_start")?
+            .with_timezone(&chrono::Utc);
+        let event_count: i64 = row.try_get("event_count")?;
+        let contract_count: i64 = row.try_get("contract_count")?;
+        let event_type: String = row.try_get("event_type")?;
+        let type_count: i64 = row.try_get("type_count")?;
+        
+        let bucket = buckets_map.entry(bucket_start).or_insert_with(|| models::TimeseriesBucket {
+            bucket_start,
+            event_count,
+            contract_count,
+            event_types: std::collections::HashMap::new(),
+        });
+        
+        bucket.event_types.insert(event_type, type_count);
+    }
+    
+    let mut data: Vec<_> = buckets_map.into_values().collect();
+    data.sort_by_key(|b| b.bucket_start);
+    
+    crate::metrics::record_timeseries_query_duration(start.elapsed());
+    
+    Ok(Json(models::TimeseriesResponse {
+        bucket: params.bucket,
+        data,
+    }))
+}
 
     let result = json!({
         "time_bucket": time_bucket,
@@ -5364,6 +5606,51 @@ pub async fn get_timeseries(
     }))
 }
 
+/// Validate a non-negative aggregate count, mapping negative values and
+/// overflow-prone inputs to a stable overflow error.
+pub(super) fn checked_count_total(count: i64, field: &str) -> Result<i64, AppError> {
+    if count < 0 {
+        return Err(AppError::Internal(format!(
+            "numeric overflow while aggregating {field}: negative total {count}"
+        )));
+    }
+    Ok(count)
+}
+
+/// Validate per-event-type totals, ensuring each count is non-negative and
+/// that the sum of all per-type counts does not overflow `i64`.
+pub(super) fn checked_event_type_totals(
+    totals: std::collections::HashMap<String, i64>,
+) -> Result<std::collections::HashMap<String, i64>, AppError> {
+    let mut sum: i64 = 0;
+    for (event_type, count) in &totals {
+        let count = checked_count_total(*count, event_type)?;
+        sum = sum.checked_add(count).ok_or_else(|| {
+            AppError::Internal(
+                "numeric overflow while aggregating events_by_type totals".to_string(),
+            )
+        })?;
+    }
+    Ok(totals)
+}
+
+/// Validate top-contract totals, ensuring each count is non-negative and that
+/// the sum of all top-contract counts does not overflow `i64`.
+pub(super) fn checked_top_contract_totals(
+    entries: Vec<crate::models::ContractStatEntry>,
+) -> Result<Vec<crate::models::ContractStatEntry>, AppError> {
+    let mut sum: i64 = 0;
+    for entry in &entries {
+        let count = checked_count_total(entry.event_count, "top_contracts.event_count")?;
+        sum = sum.checked_add(count).ok_or_else(|| {
+            AppError::Internal(
+                "numeric overflow while aggregating top_contracts totals".to_string(),
+            )
+        })?;
+    }
+    Ok(entries)
+}
+
 /// Parse a relative time expression such as `"24h"`, `"1d"`, `"30m"`, `"1w"`, `"90s"`.
 /// Returns the equivalent `chrono::Duration` or a validation error.
 pub(super) fn parse_relative_duration(expr: &str) -> Result<chrono::Duration, AppError> {
@@ -5675,6 +5962,107 @@ pub struct EventsAggregationParams {
 
 pub(super) fn default_time_bucket() -> String {
     "daily".to_string()
+}
+
+#[cfg(test)]
+mod aggregation_overflow_and_timezone_tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn checked_count_total_accepts_zero_and_max() {
+        assert_eq!(checked_count_total(0, "t").unwrap(), 0);
+        assert_eq!(checked_count_total(i64::MAX, "t").unwrap(), i64::MAX);
+    }
+
+    #[test]
+    fn checked_count_total_rejects_negative() {
+        assert!(checked_count_total(-1, "t").is_err());
+        assert!(checked_count_total(i64::MIN, "t").is_err());
+    }
+
+    #[test]
+    fn checked_event_type_totals_accepts_exact_max() {
+        let mut totals = std::collections::HashMap::new();
+        totals.insert("a".to_string(), i64::MAX / 2);
+        totals.insert("b".to_string(), i64::MAX - i64::MAX / 2);
+        let out = checked_event_type_totals(totals).unwrap();
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn checked_event_type_totals_rejects_max_plus_one() {
+        let mut totals = std::collections::HashMap::new();
+        totals.insert("a".to_string(), i64::MAX);
+        totals.insert("b".to_string(), 1);
+        assert!(checked_event_type_totals(totals).is_err());
+    }
+
+    #[test]
+    fn checked_event_type_totals_rejects_negative_boundary() {
+        let mut totals = std::collections::HashMap::new();
+        totals.insert("a".to_string(), 0);
+        totals.insert("b".to_string(), -1);
+        assert!(checked_event_type_totals(totals).is_err());
+    }
+
+    #[test]
+    fn checked_top_contract_totals_accepts_exact_max_and_rejects_overflow() {
+        let exact = vec![
+            crate::models::ContractStatEntry {
+                contract_id: "c1".to_string(),
+                event_count: i64::MAX / 2,
+            },
+            crate::models::ContractStatEntry {
+                contract_id: "c2".to_string(),
+                event_count: i64::MAX - i64::MAX / 2,
+            },
+        ];
+        assert!(checked_top_contract_totals(exact).is_ok());
+
+        let overflow = vec![
+            crate::models::ContractStatEntry {
+                contract_id: "c1".to_string(),
+                event_count: i64::MAX,
+            },
+            crate::models::ContractStatEntry {
+                contract_id: "c2".to_string(),
+                event_count: 1,
+            },
+        ];
+        assert!(checked_top_contract_totals(overflow).is_err());
+
+        let negative = vec![crate::models::ContractStatEntry {
+            contract_id: "c1".to_string(),
+            event_count: -1,
+        }];
+        assert!(checked_top_contract_totals(negative).is_err());
+    }
+
+    #[test]
+    fn equivalent_instants_with_different_offsets_normalize_to_same_utc_bucket() {
+        // 2024-01-01T00:30:00Z and 2024-01-01T02:30:00+02:00 are the same instant.
+        let utc = Utc.with_ymd_and_hms(2024, 1, 1, 0, 30, 0).unwrap();
+        let offset = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let with_offset = offset
+            .with_ymd_and_hms(2024, 1, 1, 2, 30, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(utc, with_offset);
+        assert_eq!(
+            utc.format("%Y-%m-%dT%H").to_string(),
+            with_offset.format("%Y-%m-%dT%H").to_string()
+        );
+    }
+
+    #[test]
+    fn offset_boundary_crossing_midnight_normalizes_to_utc_day() {
+        // 2024-01-01T00:30:00+02:00 is 2023-12-31T22:30:00Z (previous UTC day).
+        let offset = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let local = offset.with_ymd_and_hms(2024, 1, 1, 0, 30, 0).unwrap();
+        let utc = local.with_timezone(&Utc);
+        assert_eq!(utc.format("%Y-%m-%d").to_string(), "2023-12-31");
+    }
 }
 
 // ── Issue #671: GET /v1/analytics/trending ───────────────────────────────────

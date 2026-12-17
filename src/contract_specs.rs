@@ -33,12 +33,85 @@ use crate::routes::AppState;
 const RPC_SPACING: Duration = Duration::from_millis(500);
 /// Bound on the in-memory set of contracts already queued this process.
 const MAX_SEEN: usize = 100_000;
+/// Maximum size of a single WASM custom section we are willing to decode.
+/// Anything larger is rejected before the payload is sliced or parsed.
+const MAX_CUSTOM_SECTION_LEN: usize = 4 * 1024 * 1024;
+/// Maximum length of a custom-section name we are willing to decode.
+const MAX_CUSTOM_SECTION_NAME_LEN: usize = 1024;
+/// Length of a Stellar contract strkey (`C...`).
+const CONTRACT_ID_LEN: usize = 56;
+/// Base32 alphabet used by Stellar strkeys.
+const STRKEY_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/// Version byte for contract strkeys (`C...`).
+const CONTRACT_STRKEY_VERSION: u8 = 6 << 3;
+/// CRC16-XModem polynomial used by Stellar strkeys.
+const STRKEY_CRC_POLY: u16 = 0x1021;
 
 static QUEUE: OnceLock<tokio::sync::mpsc::UnboundedSender<String>> = OnceLock::new();
 static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 pub fn enabled() -> bool {
     std::env::var("AUTO_FETCH_CONTRACT_SPECS").map(|v| v == "true" || v == "1").unwrap_or(false)
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ STRKEY_CRC_POLY } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+fn strkey_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        let val = STRKEY_ALPHABET.iter().position(|&c| c == b)? as u32;
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || (acc & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Canonicalize a contract identifier before any registry lookup or write.
+///
+/// Surrounding whitespace is trimmed and the identifier is upper-cased
+/// (Stellar strkeys are case-insensitive base32). The result must be a
+/// well-formed 56-character contract strkey (`C...`) with a valid CRC16
+/// checksum; anything else is rejected with a predictable validation error.
+/// Already-canonical identifiers are returned unchanged.
+pub fn canonical_contract_id(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != CONTRACT_ID_LEN {
+        return Err(AppError::BadRequest(format!(
+            "invalid contract_id: expected {CONTRACT_ID_LEN} characters"
+        )));
+    }
+    let normalized = trimmed.to_ascii_uppercase();
+    if !normalized.starts_with('C') {
+        return Err(AppError::BadRequest("invalid contract_id: must start with 'C'".into()));
+    }
+    let decoded = strkey_decode(&normalized)
+        .ok_or_else(|| AppError::BadRequest("invalid contract_id: malformed strkey".into()))?;
+    if decoded.len() != 35 || decoded[0] != CONTRACT_STRKEY_VERSION {
+        return Err(AppError::BadRequest("invalid contract_id: wrong strkey version".into()));
+    }
+    let (payload, checksum) = decoded.split_at(decoded.len() - 2);
+    let expected = crc16_xmodem(payload).to_le_bytes();
+    if checksum != expected {
+        return Err(AppError::BadRequest("invalid contract_id: checksum mismatch".into()));
+    }
+    Ok(normalized)
 }
 
 /// How long an on-chain spec is trusted before re-checking the WASM hash.
@@ -57,19 +130,21 @@ fn http() -> &'static reqwest::Client {
 /// Queue `contract_id` for a spec fetch the first time this process sees
 /// it. Cheap and non-blocking; a no-op when the worker is not running.
 pub fn request_fetch(contract_id: &str) {
+    let Ok(contract_id) = canonical_contract_id(contract_id) else { return };
     let Some(tx) = QUEUE.get() else { return };
     let mut seen = SEEN.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if seen.len() >= MAX_SEEN {
         seen.clear();
     }
-    if seen.insert(contract_id.to_owned()) {
-        let _ = tx.send(contract_id.to_owned());
+    if seen.insert(contract_id.clone()) {
+        let _ = tx.send(contract_id);
     }
 }
 
 fn instance_key(contract_id: &str) -> Option<LedgerKey> {
+    let contract_id = canonical_contract_id(contract_id).ok()?;
     Some(LedgerKey::ContractData(LedgerKeyContractData {
-        contract: ScAddress::Contract(ContractId::from_str(contract_id).ok()?),
+        contract: ScAddress::Contract(ContractId::from_str(&contract_id).ok()?),
         key: ScVal::LedgerKeyContractInstance,
         durability: ContractDataDurability::Persistent,
     }))
@@ -102,6 +177,11 @@ fn leb(b: &[u8], p: &mut usize) -> Option<usize> {
 }
 
 /// Return the payloads of all custom sections named `name`, concatenated.
+///
+/// Every declared section length is validated against both the remaining
+/// buffer and [`MAX_CUSTOM_SECTION_LEN`] before the payload is sliced or
+/// decoded; zero-length, truncated, out-of-bounds and oversized sections are
+/// rejected (returning `None`) instead of trusting the declared length.
 pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
     if wasm.get(0..4)? != b"\0asm" {
         return None;
@@ -111,9 +191,12 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
         let id = wasm[p];
         p += 1;
         let size = leb(wasm, &mut p)?;
+        if size == 0 || size > MAX_CUSTOM_SECTION_LEN {
+            return None;
+        }
         let end = p.checked_add(size)?;
         if end > wasm.len() {
-            break;
+            return None;
         }
         if id == 0 {
             // Parse the name within the section bounds only: a name length that
@@ -121,7 +204,13 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
             let section = &wasm[p..end];
             let mut q = 0;
             let nl = leb(section, &mut q)?;
+            if nl == 0 || nl > MAX_CUSTOM_SECTION_NAME_LEN {
+                return None;
+            }
             let name_end = q.checked_add(nl)?;
+            if name_end > section.len() {
+                return None;
+            }
             if section.get(q..name_end)? == name.as_bytes() {
                 out.extend_from_slice(&section[name_end..]);
                 found = true;
@@ -256,6 +345,7 @@ async fn fetch_spec(client: &reqwest::Client, url: &str, wasm_hash: &str) -> Opt
 /// Returns true if an on-chain spec is now stored for the contract. A
 /// manually registered ABI for the contract is left untouched.
 pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, contract_id: &str, wasm_hash: &str) -> bool {
+    let Ok(contract_id) = canonical_contract_id(contract_id) else { return false };
     let cached: Option<Value> = sqlx::query_scalar("SELECT spec FROM contract_spec_cache WHERE wasm_hash = $1")
         .bind(wasm_hash)
         .fetch_optional(pool)
@@ -282,7 +372,7 @@ pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, 
              wasm_hash = EXCLUDED.wasm_hash, updated_at = NOW(), fetched_at = NOW()
          WHERE contract_abis.source = 'onchain'",
     )
-    .bind(contract_id)
+    .bind(&contract_id)
     .bind(&spec)
     .bind(abi_hash)
     .bind(wasm_hash)
@@ -294,10 +384,11 @@ pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, 
 /// Resolve and store the spec for one contract, recording the attempt so
 /// SACs and spec-less contracts are not re-queried for a day.
 async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, contract_id: &str) {
-    let status = match fetch_wasm_hash(client, url, contract_id).await {
+    let Ok(contract_id) = canonical_contract_id(contract_id) else { return };
+    let status = match fetch_wasm_hash(client, url, &contract_id).await {
         None => "no_wasm", // SAC or unresolved: nothing to fetch
         Some(h) => {
-            if store_spec_for(pool, client, url, contract_id, &h).await {
+            if store_spec_for(pool, client, url, &contract_id, &h).await {
                 "ok"
             } else {
                 "no_spec"
@@ -308,19 +399,20 @@ async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, co
         "INSERT INTO contract_spec_attempts (contract_id, status) VALUES ($1, $2)
          ON CONFLICT (contract_id) DO UPDATE SET status = $2, attempted_at = NOW()",
     )
-    .bind(contract_id)
+    .bind(&contract_id)
     .bind(status)
     .execute(pool)
     .await;
 }
 
 async fn needs_spec(pool: &PgPool, contract_id: &str) -> bool {
+    let Ok(contract_id) = canonical_contract_id(contract_id) else { return false };
     sqlx::query_scalar::<_, bool>(
         "SELECT NOT EXISTS (SELECT 1 FROM contract_abis WHERE contract_id = $1)
             AND NOT EXISTS (SELECT 1 FROM contract_spec_attempts
                             WHERE contract_id = $1 AND attempted_at > NOW() - INTERVAL '1 day')",
     )
-    .bind(contract_id)
+    .bind(&contract_id)
     .fetch_one(pool)
     .await
     .unwrap_or(false)
@@ -403,11 +495,13 @@ pub async fn run_worker(pool: PgPool, rpc_url: String) {
 
 type SpecRow = (Value, String, Option<String>, chrono::DateTime<chrono::Utc>);
 
-async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, sqlx::Error> {
+async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, AppError> {
+    let contract_id = canonical_contract_id(contract_id)?;
     sqlx::query_as("SELECT abi, source, wasm_hash, fetched_at FROM contract_abis WHERE contract_id = $1")
-        .bind(contract_id)
+        .bind(&contract_id)
         .fetch_optional(pool)
         .await
+        .map_err(AppError::from)
 }
 
 /// `GET /v1/contracts/{contract_id}/spec`: the contract's spec as JSON.
@@ -428,7 +522,7 @@ pub async fn get_contract_spec(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    crate::handlers::validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let mut row = load_spec(&state.read_pool, &contract_id).await?;
     if row.is_none() && enabled() {
         let url = &state.config.stellar_rpc_url;
@@ -590,5 +684,64 @@ mod tests {
     fn instance_key_requires_contract_strkey() {
         assert!(instance_key("CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA").is_some());
         assert!(instance_key("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").is_none());
+    }
+
+    const CANONICAL_ID: &str = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+
+    #[test]
+    fn canonical_contract_id_normalizes_case_and_whitespace() {
+        assert_eq!(canonical_contract_id(CANONICAL_ID).unwrap(), CANONICAL_ID);
+        let lower = CANONICAL_ID.to_ascii_lowercase();
+        assert_eq!(canonical_contract_id(&lower).unwrap(), CANONICAL_ID);
+        let padded = format!("  \t{lower}\n ");
+        assert_eq!(canonical_contract_id(&padded).unwrap(), CANONICAL_ID);
+        assert!(instance_key(&lower).is_some());
+    }
+
+    #[test]
+    fn canonical_contract_id_rejects_malformed_identifiers() {
+        assert!(canonical_contract_id("").is_err());
+        assert!(canonical_contract_id("   ").is_err());
+        assert!(canonical_contract_id("C123").is_err());
+        // Valid strkey but wrong type (account, not contract).
+        assert!(canonical_contract_id("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").is_err());
+        // One character flipped breaks the checksum.
+        let mut bad = CANONICAL_ID.to_owned();
+        bad.replace_range(10..11, if &CANONICAL_ID[10..11] == "A" { "B" } else { "A" });
+        assert!(canonical_contract_id(&bad).is_err());
+        // Non-base32 characters.
+        assert!(canonical_contract_id(&format!("{}!", &CANONICAL_ID[..55])).is_err());
+    }
+
+    #[test]
+    fn custom_section_length_boundaries() {
+        // Exact boundary: payload of MAX_CUSTOM_SECTION_LEN is accepted.
+        let payload = vec![7u8; MAX_CUSTOM_SECTION_LEN];
+        let w = wasm_with("contractspecv0", &payload);
+        assert_eq!(custom_section(&w, "contractspecv0").unwrap().len(), MAX_CUSTOM_SECTION_LEN);
+
+        // One over the bound is rejected.
+        let payload = vec![7u8; MAX_CUSTOM_SECTION_LEN + 1];
+        let w = wasm_with("contractspecv0", &payload);
+        assert!(custom_section(&w, "contractspecv0").is_none());
+    }
+
+    #[test]
+    fn custom_section_rejects_truncated_and_zero_length() {
+        // Declared size runs past the end of the buffer.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend([0, 10, 0]);
+        w.extend(b"contractspecv0");
+        assert!(custom_section(&w, "contractspecv0").is_none());
+
+        // Zero-length section.
+        let w = b"\0asm\x01\0\0\0\0\0".to_vec();
+        assert!(custom_section(&w, "contractspecv0").is_none());
+        assert!(custom_section(&w, "").is_none());
+
+        // Zero-length name inside a non-empty section.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        w.extend([0, 1, 0]);
+        assert!(custom_section(&w, "").is_none());
     }
 }
