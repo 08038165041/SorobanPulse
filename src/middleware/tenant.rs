@@ -11,11 +11,56 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use http::request::Parts;
+use http::{request::Parts, HeaderName, HeaderValue};
 use crate::multi_tenancy::TenantContext;
 
 const TENANT_HEADER: &str = "x-tenant-id";
 const USER_HEADER: &str = "x-user-id";
+const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Maximum accepted length for a caller-supplied request ID. Longer values are
+/// ignored so untrusted input cannot bloat logs or response headers.
+const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// Normalize an untrusted request ID header value.
+///
+/// Returns `None` when the value is empty, too long, or contains characters
+/// that are unsafe to echo back in headers or logs (control characters,
+/// whitespace, or non-ASCII bytes). This keeps secrets and injected content
+/// out of downstream logs while preserving opaque, well-formed IDs.
+fn sanitize_request_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_REQUEST_ID_LEN {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Extract a sanitized request ID from request headers, if present.
+fn request_id_from_headers(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .and_then(sanitize_request_id)
+}
+
+/// Attach the request ID to a response so streamed and non-streamed responses
+/// carry the same correlation identifier back to the caller.
+fn attach_request_id(response: &mut Response, request_id: Option<&str>) {
+    if let Some(id) = request_id {
+        if let Ok(value) = HeaderValue::from_str(id) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
+        }
+    }
+}
 
 /// Extractor for tenant context from request headers
 #[derive(Debug, Clone)]
@@ -90,7 +135,13 @@ pub async fn tenant_context_middleware(
     let _ctx = resolve_tenant_context(&parts);
 
     let request = Request::from_parts(parts, body);
-    Ok(next.run(request).await)
+    let mut response = next.run(request).await;
+
+    // Propagate the request ID onto the response headers. This applies to
+    // streamed bodies as well, since headers are sent before the body stream.
+    attach_request_id(&mut response, request_id.as_deref());
+
+    Ok(response)
 }
 
 #[cfg(test)]
