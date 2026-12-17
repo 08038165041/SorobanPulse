@@ -669,3 +669,6 @@ conditions.
 
 <!-- handsoff-issue-1643 -->
 - #1643: [Fuzz] Crash found in fuzz_validate_tx_hash — 2026-11-24
+
+<!-- handsoff-issue-1644 -->
+- #1644: [Fuzz] Crash found in fuzz_contract_spec — 2026-11-24
