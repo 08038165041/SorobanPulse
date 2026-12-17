@@ -672,3 +672,6 @@ conditions.
 
 <!-- handsoff-issue-1699 -->
 - #1699: [Fix] Negotiate NDJSON export content types without accepting ambiguous formats
+
+<!-- handsoff-issue-1701 -->
+- #1701: [Fix] Separate contract-summary cache entries by network and tenant
