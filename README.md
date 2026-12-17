@@ -667,8 +667,5 @@ conditions.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-1694 -->
-- #1694: [Fix] Return validation errors for unsupported JSONPath filter operators
-
-<!-- handsoff-issue-1697 -->
-- #1697: [Fix] Quote CSV fields containing line breaks and escape characters
+<!-- handsoff-issue-1688 -->
+- #1688: [Fix] Make event cursors reject malformed and cross-version tokens
