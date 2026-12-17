@@ -669,3 +669,6 @@ conditions.
 
 <!-- handsoff-issue-1690 -->
 - #1690: [Fix] Enforce page limits consistently across event query endpoints
+
+<!-- handsoff-issue-1691 -->
+- #1691: [Fix] Align temporal query bounds across event and aggregation routes
