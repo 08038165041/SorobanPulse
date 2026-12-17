@@ -1,0 +1,27 @@
+# Versioned performance budgets for the nightly load test.
+# Any breach fails the run and opens/updates the tracking issue.
+version: 1
+
+budgets:
+  # GET /v1/events list endpoint
+  list_events:
+    endpoint: "GET /v1/events"
+    p95_ms: 250
+    rps: 200
+    rows: 100000
+
+  # Search endpoint
+  search_events:
+    endpoint: "GET /v1/events/search"
+    p95_ms: 400
+    rps: 100
+    rows: 100000
+
+  # SSE fan-out capacity
+  sse_fanout:
+    clients: 1000
+    max_fanout_lag_ms: 500
+
+  # Ingest throughput floor
+  ingest:
+    min_events_per_second: 5000
