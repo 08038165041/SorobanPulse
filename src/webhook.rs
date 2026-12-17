@@ -6,6 +6,119 @@ use tokio::time::sleep;
 use tracing::{error, info, warn, Span};
 use uuid::Uuid;
 
+/// Maximum number of redirect hops followed for a single webhook delivery.
+///
+/// Redirects are never followed automatically by the outbound client; each hop
+/// is re-validated through the outbound SSRF guard before it is followed
+/// (#1727).
+const MAX_WEBHOOK_REDIRECTS: usize = 5;
+
+/// Canonicalize a webhook endpoint URL so that equivalent spellings share the
+/// same rate-limit bucket (#1729).
+///
+/// Normalization applied:
+/// - scheme and host are lowercased;
+/// - default ports are stripped (`80` for `http`, `443` for `https`);
+/// - the path is normalized (empty path becomes `/`, duplicate slashes are
+///   collapsed, and a trailing slash is removed except for the root path);
+/// - query parameters are sorted by key (then value) so reordering does not
+///   create a distinct bucket.
+///
+/// If the URL cannot be parsed it is returned trimmed but otherwise unchanged,
+/// so callers never panic on untrusted input.
+pub fn canonicalize_webhook_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let mut parsed = match reqwest::Url::parse(trimmed) {
+        Ok(u) => u,
+        Err(_) => return trimmed.to_string(),
+    };
+
+    // `reqwest::Url` already lowercases scheme and host and strips default
+    // ports, but we normalize explicitly to keep the behavior predictable.
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str().map(|h| h.to_ascii_lowercase());
+    let port = parsed.port();
+
+    let mut out = String::new();
+    out.push_str(&scheme);
+    out.push_str("://");
+    if let Some(ref host) = host {
+        if host.contains(':') && !host.starts_with('[') {
+            out.push('[');
+            out.push_str(host);
+            out.push(']');
+        } else {
+            out.push_str(host);
+        }
+    }
+    if let Some(port) = port {
+        let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+        if !is_default {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+    }
+
+    // Normalize the path: collapse duplicate slashes and drop a trailing slash
+    // (except for the root path).
+    let raw_path = parsed.path();
+    let mut segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    segments.retain(|s| !s.is_empty());
+    if segments.is_empty() {
+        out.push('/');
+    } else {
+        for seg in &segments {
+            out.push('/');
+            out.push_str(seg);
+        }
+    }
+
+    // Sort query parameters by key then value.
+    if let Some(query) = parsed.query() {
+        let mut pairs: Vec<(String, String)> = reqwest::Url::parse(&format!("http://x/?{query}"))
+            .map(|u| {
+                u.query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        pairs.sort();
+        if !pairs.is_empty() {
+            out.push('?');
+            let encoded = pairs
+                .iter()
+                .map(|(k, v)| format!("{}={}", k, v))
+                .collect::<Vec<_>>()
+                .join("&");
+            out.push_str(&encoded);
+        }
+    }
+
+    // Preserve fragment if present (rare for webhook endpoints).
+    if let Some(fragment) = parsed.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+
+    // Silence unused-mut warning if the URL implementation changes.
+    let _ = &mut parsed;
+    out
+}
+
+/// Validate a redirect target before following it (#1727).
+///
+/// Returns the generic [`WEBHOOK_URL_VALIDATION_FAILED`] error when the target
+/// is disallowed, so transport details are never leaked to callers.
+pub async fn validate_webhook_redirect_target(target: &str) -> Result<(), String> {
+    if crate::net::outbound::validate_outbound_url(target).await.is_err()
+        || !private_targets_permitted(target)
+    {
+        warn!("Webhook redirect target rejected by outbound SSRF guard");
+        return Err(WEBHOOK_URL_VALIDATION_FAILED.to_string());
+    }
+    Ok(())
+}
+
 /// Generic error returned to callers when a webhook URL fails validation.
 ///
 /// Deliberately opaque: it must not echo transport details, resolved
@@ -377,12 +490,16 @@ pub async fn deliver_with_retry_policy(
         }
     }
 
+    // Canonicalize the endpoint URL before the rate-limit lookup so that
+    // equivalent spellings share a bucket (#1729).
+    let rate_limit_key = canonicalize_webhook_url(&url);
+
     if let Some(pool) = pool {
-        match endpoint_rate_limited(pool, &url).await {
+        match endpoint_rate_limited(pool, &rate_limit_key).await {
             Ok(Some(next_retry_at)) => {
                 enqueue_endpoint_retry(
                     pool,
-                    &url,
+                    &rate_limit_key,
                     &event,
                     &secret,
                     "endpoint rate limited",
@@ -407,7 +524,10 @@ pub async fn deliver_with_retry_policy(
         obj.insert("priority".to_string(), serde_json::json!(priority));
     }
 
-    let body = match serde_json::to_vec(&payload) {
+    // Serialize the payload exactly once. The signature is computed over these
+    // exact bytes and the same buffer is sent as the request body, so the
+    // delivered bytes always match what was signed (#1728).
+    let body: Vec<u8> = match serde_json::to_vec(&payload) {
         Ok(b) => b,
         Err(e) => {
             error!(error = %e, "Failed to re-serialize webhook payload");
@@ -463,27 +583,67 @@ pub async fn deliver_with_retry_policy(
 
                 let _enter = attempt_span.enter();
 
-                let req = client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .header("X-Notification-Priority", priority_header)
-                    .body(body);
-
-                let req = signature_headers.apply(req);
-
-                // Create a span for the HTTP send
-                #[cfg(feature = "full-observability")]
-                let send_span = tracing::info_span!("webhook_http_send");
-
-                #[cfg(not(feature = "full-observability"))]
-                let send_span = tracing::info_span!("webhook_http_send");
-
-                let _send_enter = send_span.enter();
-
+                // Send the exact signed bytes. Redirects are never followed
+                // automatically; each hop is re-validated through the outbound
+                // SSRF guard before it is followed (#1727, #1728).
+                let mut current_url = url.clone();
+                let mut hops = 0usize;
                 let started_at = std::time::Instant::now();
-                let send_result = req.send().await;
+                let send_result = loop {
+                    let req = client
+                        .post(&current_url)
+                        .header("Content-Type", "application/json")
+                        .header("X-Notification-Priority", priority_header.clone())
+                        .body(body.clone());
+
+                    let req = signature_headers.apply(req);
+
+                    // Create a span for the HTTP send
+                    #[cfg(feature = "full-observability")]
+                    let send_span = tracing::info_span!("webhook_http_send");
+
+                    #[cfg(not(feature = "full-observability"))]
+                    let send_span = tracing::info_span!("webhook_http_send");
+
+                    let _send_enter = send_span.enter();
+                    let resp = req.send().await;
+                    drop(_send_enter);
+
+                    match resp {
+                        Ok(resp) if resp.status().is_redirection() => {
+                            let location = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.to_string());
+                            let Some(location) = location else {
+                                break Ok(resp);
+                            };
+                            if hops >= MAX_WEBHOOK_REDIRECTS {
+                                break Err(format!(
+                                    "Too many redirects (max {MAX_WEBHOOK_REDIRECTS})"
+                                ));
+                            }
+                            let next_url = match reqwest::Url::parse(&current_url)
+                                .ok()
+                                .and_then(|base| base.join(&location).ok())
+                            {
+                                Some(u) => u.to_string(),
+                                None => {
+                                    break Err("Invalid redirect target".to_string());
+                                }
+                            };
+                            if validate_webhook_redirect_target(&next_url).await.is_err() {
+                                break Err(WEBHOOK_URL_VALIDATION_FAILED.to_string());
+                            }
+                            hops += 1;
+                            current_url = next_url;
+                            continue;
+                        }
+                        other => break other,
+                    }
+                };
                 let duration_ms = started_at.elapsed().as_millis() as i64;
-                drop(_send_enter);
 
                 // Record the notification delivery cost for this attempt,
                 // attributed to the webhook component (Issue #1264).
@@ -1260,5 +1420,125 @@ mod tests {
         // Ensure the opt-in env var is not set for this test.
         std::env::remove_var("WEBHOOK_ALLOW_PRIVATE_TARGETS");
         assert!(!private_targets_permitted("http://10.1.2.3/hook"));
+    }
+
+    #[test]
+    fn test_canonicalize_webhook_url_lowercases_scheme_and_host() {
+        assert_eq!(
+            canonicalize_webhook_url("HTTPS://Hooks.Example.COM/Path"),
+            "https://hooks.example.com/Path"
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_webhook_url_strips_default_ports() {
+        assert_eq!(
+            canonicalize_webhook_url("http://hooks.example.com:80/hook"),
+            "http://hooks.example.com/hook"
+        );
+        assert_eq!(
+            canonicalize_webhook_url("https://hooks.example.com:443/hook"),
+            "https://hooks.example.com/hook"
+        );
+        // Non-default ports are preserved.
+        assert_eq!(
+            canonicalize_webhook_url("https://hooks.example.com:8443/hook"),
+            "https://hooks.example.com:8443/hook"
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_webhook_url_normalizes_path_and_query() {
+        let a = canonicalize_webhook_url("https://hooks.example.com/hook/?b=2&a=1");
+        let b = canonicalize_webhook_url("https://hooks.example.com/hook?a=1&b=2");
+        assert_eq!(a, b);
+        assert_eq!(a, "https://hooks.example.com/hook?a=1&b=2");
+    }
+
+    #[test]
+    fn test_canonicalize_webhook_url_equivalent_variants_share_bucket() {
+        let variants = [
+            "https://hooks.example.com/hook",
+            "HTTPS://HOOKS.EXAMPLE.COM/hook",
+            "https://hooks.example.com:443/hook",
+            "https://hooks.example.com/hook/",
+            "https://hooks.example.com//hook",
+        ];
+        let canonical = canonicalize_webhook_url(variants[0]);
+        for variant in variants {
+            assert_eq!(
+                canonicalize_webhook_url(variant),
+                canonical,
+                "variant {variant} should map to the same bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_webhook_url_root_path_and_invalid_input() {
+        assert_eq!(
+            canonicalize_webhook_url("https://hooks.example.com"),
+            "https://hooks.example.com/"
+        );
+        assert_eq!(
+            canonicalize_webhook_url("https://hooks.example.com/"),
+            "https://hooks.example.com/"
+        );
+        // Unparseable input is returned trimmed, never panics.
+        assert_eq!(canonicalize_webhook_url("  not a url  "), "not a url");
+    }
+
+    #[tokio::test]
+    async fn test_validate_webhook_redirect_target_rejects_private_target() {
+        let err = validate_webhook_redirect_target("http://127.0.0.1:5432/hook")
+            .await
+            .unwrap_err();
+        assert_eq!(err, WEBHOOK_URL_VALIDATION_FAILED);
+    }
+
+    #[tokio::test]
+    async fn test_validate_webhook_redirect_target_rejects_metadata_ip() {
+        let err = validate_webhook_redirect_target("http://169.254.169.254/latest/meta-data/")
+            .await
+            .unwrap_err();
+        assert_eq!(err, WEBHOOK_URL_VALIDATION_FAILED);
+    }
+
+    #[tokio::test]
+    async fn test_validate_webhook_redirect_target_rejects_non_http_scheme() {
+        let err = validate_webhook_redirect_target("file:///etc/passwd")
+            .await
+            .unwrap_err();
+        assert_eq!(err, WEBHOOK_URL_VALIDATION_FAILED);
+    }
+
+    #[test]
+    fn test_signature_headers_verify_against_exact_serialized_bytes() {
+        // Serialize once, sign, and verify the signature against the exact
+        // bytes that would be sent as the request body (#1728).
+        let event = mock_event("C1");
+        let payload = serde_json::to_value(&event).unwrap();
+        let body = serde_json::to_vec(&payload).unwrap();
+        let headers = SignatureHeaders::new(Some("secret"), &body);
+
+        let legacy = headers.legacy.as_ref().unwrap();
+        let expected_legacy = format!("sha256={}", sign_payload("secret", &body));
+        assert_eq!(legacy, &expected_legacy);
+
+        let v2 = headers.v2.as_ref().unwrap();
+        let ts: i64 = v2
+            .split(',')
+            .next()
+            .unwrap()
+            .trim_start_matches("t=")
+            .parse()
+            .unwrap();
+        let expected_v2 = signature_v2_header("secret", ts, &body);
+        assert_eq!(v2, &expected_v2);
+
+        // Re-serializing the same payload must produce identical bytes so the
+        // signature remains valid for the delivered body.
+        let body_again = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(body, body_again);
     }
 }

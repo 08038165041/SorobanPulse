@@ -366,7 +366,7 @@ After upgrading:
 
 | Name | Type | Default | Required | Feature | Description |
 |------|------|---------|----------|---------|-------------|
-| `RETENTION_DAYS` | integer | `90` | no | — | Days to keep events before automatic pruning. `0` keeps events forever. |
+| `RETENTION_DAYS` | integer | `90` | no | — | Days to keep events before automatic pruning. `0` keeps events forever. Events at or inside the retention boundary are never removed by partition cleanup. |
 | `PRUNING_INTERVAL_HOURS` | integer | `24` | no | — | How often the pruning task runs. |
 | `ARCHIVE_AFTER_DAYS` | integer | `30` | no | — | Age in days after which events are moved to archive storage. |
 | `BLOOM_FILTER_FP_RATE` | float | `0.001` | no | — | False-positive rate of the bloom pre-deduplication filter. |
@@ -389,15 +389,21 @@ After upgrading:
 
 | Name | Type | Default | Required | Feature | Description |
 |------|------|---------|----------|---------|-------------|
-| `WEBHOOK_URL` | url | — | no | — | POST every newly indexed event as JSON to this URL. |
-| `WEBHOOK_SECRET` | secret | — | no | — | HMAC-SHA256 secret. Each delivery carries `X-Signature-256: sha256=<hex>` over the raw body. |
+| `WEBHOOK_URL` | url | — | no | — | POST every newly indexed event as JSON to this URL. Redirects are re-validated against the outbound destination policy and disallowed targets are rejected. |
+| `WEBHOOK_SECRET` | secret | — | no | — | HMAC-SHA256 secret. Each delivery carries `X-Signature-256: sha256=<hex>` computed over the exact request bytes delivered. |
 | `WEBHOOK_CONTRACT_FILTER` | list | — | no | — | Comma-separated contract IDs; only matching events are delivered. Empty delivers all events. |
 | `WEBHOOK_CONTENT_FILTER` | json | — | no | — | JSON content filter such as `{"path":"$.amount","op":"gt","value":"1000000"}`. Invalid filters are logged and ignored. |
-| `WEBHOOK_RATE_LIMIT_PER_MINUTE` | integer | — | no | — | Maximum webhook deliveries per minute. Unset or `0` disables. |
-| `WEBHOOK_RATE_LIMIT_PER_HOUR` | integer | — | no | — | Maximum webhook deliveries per hour. Unset or `0` disables. |
+| `WEBHOOK_RATE_LIMIT_PER_MINUTE` | integer | — | no | — | Maximum webhook deliveries per minute. Unset or `0` disables. Endpoint URLs are canonicalized before the rate-limit lookup, so equivalent URL spellings share one bucket. |
+| `WEBHOOK_RATE_LIMIT_PER_HOUR` | integer | — | no | — | Maximum webhook deliveries per hour. Unset or `0` disables. Endpoint URLs are canonicalized before the rate-limit lookup, so equivalent URL spellings share one bucket. |
 | `WEBHOOK_REQUIRE_HTTPS` | bool | — | no | — | Reject non-HTTPS webhook URLs. Defaults to `true` in staging/production and `false` otherwise. |
 | `WEBHOOK_NOTIFICATION_FORMAT` | string | `raw` | no | — | Payload format: `raw` event JSON, `slack` or `discord`. |
 | `WEBHOOK_MESSAGE_TEMPLATE` | string | — | no | — | Optional message template used to render webhook notifications. |
+
+### Webhook delivery hardening
+
+- **Redirects:** every redirect hop is re-validated against the outbound destination policy (HTTPS requirement, private/loopback address rejection). Redirect targets that fail validation are rejected and the delivery is not followed.
+- **Signatures:** `X-Signature-256` is computed over the exact request bytes that are delivered to the subscriber, so any transformation applied before sending is covered by the signature.
+- **Rate limiting:** webhook endpoint URLs are canonicalized (scheme/host case, default ports, trailing slashes) before the rate-limit lookup, so equivalent spellings of the same endpoint share a single rate-limit bucket.
 
 ## Email notifications
 

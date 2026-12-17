@@ -136,6 +136,13 @@ impl WebhookKeyManager {
 
     /// Sign a payload with the current active key, producing signature +
     /// metadata headers to attach to the outgoing webhook request.
+    ///
+    /// `payload` MUST be the exact byte buffer that is transmitted on the
+    /// wire (i.e. the serialized request body after any transformation such
+    /// as compression or re-serialization). Signing a different buffer than
+    /// the one delivered to subscribers makes the signature unverifiable.
+    /// Use [`Self::sign_request_bytes`] when you have the final body buffer
+    /// to make this contract explicit.
     pub fn sign(&self, payload: &[u8]) -> Result<SignedRequest, SigningError> {
         let key = self.active_key().ok_or(SigningError::NoActiveKey)?;
         let timestamp = now_secs();
@@ -149,6 +156,13 @@ impl WebhookKeyManager {
             timestamp,
             algorithm: "hmac-sha256",
         })
+    }
+
+    /// Sign the exact request body bytes that will be delivered to
+    /// subscribers. This is a thin, explicit wrapper around [`Self::sign`]
+    /// that documents the contract: the signature covers precisely `body`.
+    pub fn sign_request_bytes(&self, body: &[u8]) -> Result<SignedRequest, SigningError> {
+        self.sign(body)
     }
 
     /// Verify an inbound/replayed signature against the known key set,
@@ -190,6 +204,9 @@ impl WebhookKeyManager {
 /// Computes `HMAC-SHA256(secret, "{timestamp}.{payload}")` as a lowercase hex digest.
 /// Binding the timestamp into the signed material (rather than sending it
 /// unsigned alongside) prevents tampering with the timestamp to bypass skew checks.
+///
+/// `payload` must be the exact bytes transmitted to the subscriber; no
+/// normalization or re-serialization is performed here.
 fn compute_signature(secret: &[u8], timestamp: u64, payload: &[u8]) -> String {
     let mut mac = crate::hmac_util::hmac_sha256(secret);
     mac.update(timestamp.to_string().as_bytes());
@@ -297,5 +314,47 @@ mod tests {
         let manager = WebhookKeyManager::new();
         let result = manager.sign(b"payload");
         assert!(matches!(result, Err(SigningError::NoActiveKey)));
+    }
+
+    #[test]
+    fn signature_covers_exact_transmitted_bytes() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"super-secret".to_vec()));
+
+        // The exact bytes that will be written to the wire, including
+        // whitespace and non-UTF8 bytes that a re-serialization could alter.
+        let wire_body: Vec<u8> = b"{ \"event\" : \"test\" }\n\xff".to_vec();
+        let signed = manager.sign_request_bytes(&wire_body).unwrap();
+
+        manager
+            .verify(&signed.key_id, signed.timestamp, &wire_body, &signed.signature_header, 300)
+            .expect("signature over exact wire bytes must verify");
+
+        // Any byte-level tampering (even whitespace) must fail verification.
+        let mut tampered = wire_body.clone();
+        tampered[1] = b' ';
+        let result =
+            manager.verify(&signed.key_id, signed.timestamp, &tampered, &signed.signature_header, 300);
+        assert!(matches!(result, Err(SigningError::Mismatch)));
+    }
+
+    #[test]
+    fn re_serialized_body_does_not_verify() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"super-secret".to_vec()));
+
+        let wire_body = br#"{"event":"test"}"#;
+        let signed = manager.sign_request_bytes(wire_body).unwrap();
+
+        // A semantically equivalent but byte-different body must not verify.
+        let reserialized = br#"{ "event": "test" }"#;
+        let result = manager.verify(
+            &signed.key_id,
+            signed.timestamp,
+            reserialized,
+            &signed.signature_header,
+            300,
+        );
+        assert!(matches!(result, Err(SigningError::Mismatch)));
     }
 }

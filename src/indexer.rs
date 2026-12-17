@@ -57,6 +57,33 @@ fn lock_key_for_chain(chain_id: &str) -> i64 {
     (hash as i64) ^ INDEXER_LOCK_KEY
 }
 
+/// Issue #1726: Decide whether a partition whose newest event timestamp is
+/// `newest_event_ts` may be dropped given a retention `cutoff`.
+///
+/// A partition is only eligible for cleanup when **every** event it contains
+/// is strictly older than the retention cutoff. Events exactly at the cutoff
+/// (or newer) are inside the retention boundary and must be retained, so the
+/// comparison is a strict `<` rather than `<=`. This guards against the
+/// off-by-one that would otherwise drop events sitting exactly on the
+/// boundary.
+///
+/// `newest_event_ts` is expected to be computed from the same timestamp
+/// column (`events.timestamp`) that the cutoff is derived from.
+fn partition_is_expired(newest_event_ts: DateTime<chrono::Utc>, cutoff: DateTime<chrono::Utc>) -> bool {
+    newest_event_ts < cutoff
+}
+
+/// Issue #1726: Compute the retention cutoff timestamp from a retention
+/// window expressed in seconds. Returns `None` when the configured window is
+/// malformed (zero or negative), so callers can skip cleanup rather than
+/// dropping partitions based on an invalid cutoff.
+fn retention_cutoff(now: DateTime<chrono::Utc>, retention_secs: i64) -> Option<DateTime<chrono::Utc>> {
+    if retention_secs <= 0 {
+        return None;
+    }
+    Some(now - chrono::Duration::seconds(retention_secs))
+}
+
 #[derive(Debug, thiserror::Error)]
 enum IndexerFetchError {
     #[error("{0}")]
@@ -721,6 +748,71 @@ impl<R: RpcClient> Indexer<R> {
             .map_err(|e| e.to_string())
     }
 
+    /// Issue #1726: Drop partitions whose events are all strictly older than
+    /// the retention cutoff. Partitions that still contain any event at or
+    /// inside the retention boundary are retained.
+    ///
+    /// The cutoff is derived from the same `events.timestamp` column used to
+    /// compute each partition's newest event timestamp, so the comparison is
+    /// consistent. A malformed (zero/negative) retention window is rejected
+    /// and no partitions are dropped.
+    pub async fn cleanup_expired_partitions(
+        &self,
+        retention_secs: i64,
+    ) -> Result<u64, sqlx::Error> {
+        let now = chrono::Utc::now();
+        let cutoff = match retention_cutoff(now, retention_secs) {
+            Some(c) => c,
+            None => {
+                warn!(
+                    retention_secs = retention_secs,
+                    "Invalid retention window; skipping partition cleanup"
+                );
+                return Ok(0);
+            }
+        };
+
+        // Find candidate partitions and their newest event timestamp, computed
+        // from the same `events.timestamp` column the cutoff is derived from.
+        let candidates: Vec<(String, Option<DateTime<chrono::Utc>>)> = sqlx::query_as(
+            "SELECT c.relname, MAX(e.timestamp)
+             FROM pg_inherits i
+             JOIN pg_class c ON c.oid = i.inhrelid
+             JOIN pg_class p ON p.oid = i.inhparent
+             LEFT JOIN events e ON e.tableoid = c.oid
+             WHERE p.relname = 'events'
+             GROUP BY c.relname",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut dropped = 0u64;
+        for (partition, newest_ts) in candidates {
+            // Only drop when every event is strictly older than the cutoff.
+            // A partition with no events (newest_ts == None) is left alone to
+            // avoid dropping freshly-created empty partitions.
+            let Some(newest_ts) = newest_ts else {
+                continue;
+            };
+            if !partition_is_expired(newest_ts, cutoff) {
+                continue;
+            }
+
+            // Validate the partition identifier before interpolating it into DDL.
+            if !is_safe_identifier(&partition) {
+                warn!(partition = %partition, "Skipping partition with unsafe identifier");
+                continue;
+            }
+
+            let stmt = format!("DROP TABLE IF EXISTS \"{}\"", partition);
+            sqlx::query(&stmt).execute(&self.pool).await?;
+            dropped += 1;
+            info!(partition = %partition, "Dropped expired events partition");
+        }
+
+        Ok(dropped)
+    }
+
     #[instrument(skip(self), fields(start_ledger = start_ledger))]
     async fn fetch_and_store_events(&self, start_ledger: u64) -> Result<FetchResult, IndexerFetchError> {
         let cycle_start = std::time::Instant::now();
@@ -764,117 +856,3 @@ impl<R: RpcClient> Indexer<R> {
             {
                 Ok(r) => {
                     // Reset backoff on successful RPC call
-                    cursor_expiry_backoff.reset();
-                    r
-                }
-                Err(msg) => {
-                    warn!(error = %msg, "RPC error");
-                    metrics::record_rpc_error();
-
-                    // Issue #685: Handle cursor expiry with exponential backoff and fallback
-                    if is_cursor_expiry_error(&msg) {
-                        if cursor_expiry_backoff.should_fallback() {
-                            warn!(
-                                retry_count = cursor_expiry_backoff.retry_count(),
-                                "Cursor expired: max retries reached, falling back to ledger-based pagination"
-                            );
-                            // Fallback: clear cursor and retry from ledger position
-                            cursor = None;
-                            cursor_expiry_backoff.reset();
-                            // Wait before retry
-                            sleep(Duration::from_millis(100)).await;
-                            continue;
-                        } else {
-                            // Apply exponential backoff and retry
-                            let backoff_duration = cursor_expiry_backoff.next_backoff();
-                            warn!(
-                                retry_count = cursor_expiry_backoff.retry_count(),
-                                backoff_ms = backoff_duration.as_millis(),
-                                "Cursor expired: applying exponential backoff and retrying"
-                            );
-                            sleep(backoff_duration).await;
-                            continue;
-                        }
-                    }
-
-                    return Err(IndexerFetchError::Rpc(msg));
-                }
-            };
-            let rpc_elapsed = rpc_start.elapsed();
-            total_rpc_ms += rpc_elapsed.as_millis();
-            total_pages += 1;
-
-            // Issue #1264: account for the successful getEvents RPC call in the
-            // operational cost calculator so it shows up in cost reports.
-            if let Some(ref calculator) = self.cost_calculator {
-                calculator
-                    .record_rpc_call(
-                        "indexer",
-                        "getEvents",
-                        rpc_elapsed.as_millis() as u64,
-                        result.events.len() as u64,
-                    )
-                    .await;
-            }
-
-            // Issue #426: Validate RPC response doesn't exceed max page size
-            let requested_limit = self.config.rpc_max_events_per_page;
-            if result.events.len() > requested_limit {
-                warn!(
-                    actual = result.events.len(),
-                    expected = requested_limit,
-                    "RPC response exceeded requested page size, truncating"
-                );
-                metrics::record_oversized_rpc_response();
-                result.events.truncate(requested_limit);
-            }
-
-            latest_ledger = result.latest_ledger;
-            let current_count = result.events.len();
-            total_fetched += current_count;
-            let schema_version = result.protocol_version.unwrap_or(1) as i32;
-            let next_cursor = result.rpc_cursor.clone();
-
-            // Store events and checkpoint atomically in one transaction.
-            let mut db_tx = self.pool.begin().await?;
-            let db_start = std::time::Instant::now();
-            for event in result.events {
-                // Issue #428: Validate ledger sequence is monotonically increasing
-                if event.ledger < start_ledger {
-                    warn!(
-                        event_ledger = event.ledger,
-                        current_cursor = start_ledger,
-                        tx_hash = %event.tx_hash,
-                        contract_id = %event.contract_id,
-                        "Out-of-order event: ledger sequence below current cursor, skipping"
-                    );
-                    metrics::record_out_of_order_events(1);
-                    total_skipped_out_of_order += 1;
-                    continue;
-                }
-
-                // Apply Lua transformation if configured
-                #[cfg(feature = "lua")]
-                let event = if let Some(ref transformer) = self.lua_transformer {
-                    match transformer.transform(event).await {
-                        Ok(Some(transformed)) => transformed,
-                        Ok(None) => {
-                            // Script returned nil, skip this event
-                            total_skipped_validation += 1;
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "Lua transformation failed, skipping event"
-                            );
-                            total_skipped_validation += 1;
-                            continue;
-                        }
-                    }
-                } else {
-                    event
-                };
-
-                match self
-                    .store_event_in_tx(&mut db_tx, &
