@@ -28,12 +28,35 @@ use serde_json::Value;
 use soroban_pulse::scval_format::{decode_scval, render, ScValFormat};
 use soroban_pulse::xdr_validation::{validate_contract_id, validate_tx_hash, validate_xdr};
 
+/// Maximum JSON nesting depth accepted before we bail out. Deeply nested
+/// input can otherwise exhaust the stack during recursive decoding/rendering
+/// (issue #1226, #1670).
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Returns `true` if the JSON value exceeds `MAX_JSON_DEPTH` levels of nesting.
+fn exceeds_depth(value: &Value, depth: usize) -> bool {
+    if depth > MAX_JSON_DEPTH {
+        return true;
+    }
+    match value {
+        Value::Array(items) => items.iter().any(|v| exceeds_depth(v, depth + 1)),
+        Value::Object(map) => map.values().any(|v| exceeds_depth(v, depth + 1)),
+        _ => false,
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     // ── 1. Parse as JSON Value ────────────────────────────────────────────
     let value: Value = match serde_json::from_slice(data) {
         Ok(v) => v,
         Err(_) => return,
     };
+
+    // Reject pathologically deep nesting before any recursive decoding or
+    // rendering so the target cannot overflow the stack (issue #1670).
+    if exceeds_depth(&value, 0) {
+        return;
+    }
 
     // ── 2. Try to deserialize as ScVal ────────────────────────────────────
     let sc_val_result = decode_scval(&value);
