@@ -49,6 +49,42 @@ export function useFormat() {
           RELATIVE_UNITS.find(([, s]) => Math.abs(diffSeconds) >= s) ?? RELATIVE_UNITS[5];
         return relative.format(Math.round(diffSeconds / size), unit);
       },
+      /**
+       * Deterministic, locale-independent timestamp for dashboard filter values.
+       * Always emits UTC ISO-8601 (`YYYY-MM-DDTHH:mm:ss.sssZ`) so filter state is
+       * stable across locales and timezones. Invalid/untrusted input yields "".
+       */
+      filterTimestamp: (value: string | number | Date | null | undefined) =>
+        formatFilterTimestamp(value),
     };
   }, [locale]);
+}
+
+const ISO_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+/**
+ * Normalizes an untrusted timestamp into a deterministic UTC ISO-8601 string
+ * suitable for dashboard filter values. Returns "" for invalid input.
+ */
+export function formatFilterTimestamp(
+  value: string | number | Date | null | undefined,
+): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || !ISO_TIMESTAMP_PATTERN.test(trimmed)) return "";
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) return "";
+    return new Date(parsed).toISOString();
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return "";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "" : value.toISOString();
+  }
+  return "";
 }

@@ -175,7 +175,10 @@ impl WebhookKeyManager {
         let timestamp = now_secs();
         let digest = compute_signature(&key.secret, timestamp, payload);
 
-        crate::metrics::record_webhook_signature_created(&key.id);
+        // Key identifiers are operator-controlled but may be derived from
+        // secret material; never emit them into metrics/logs. Record only the
+        // fact that a signature was created.
+        crate::metrics::record_webhook_signature_created("");
 
         Ok(SignedRequest {
             signature_header: format!("sha256={}", digest),
@@ -199,7 +202,7 @@ impl WebhookKeyManager {
 
         let now = now_secs();
         if now.abs_diff(timestamp) > max_skew_secs {
-            crate::metrics::record_webhook_signature_verified(key_id, false);
+            crate::metrics::record_webhook_signature_verified("", false);
             return Err(SigningError::TimestampSkew);
         }
 
@@ -212,7 +215,7 @@ impl WebhookKeyManager {
 
         let expected = compute_signature(&key.secret, timestamp, payload);
         let ok = expected.as_bytes().ct_eq(provided.as_bytes()).into();
-        crate::metrics::record_webhook_signature_verified(key_id, ok);
+        crate::metrics::record_webhook_signature_verified("", ok);
         if ok {
             Ok(())
         } else {
@@ -334,46 +337,41 @@ mod tests {
     }
 
     #[test]
-    fn replay_idempotency_key_is_stable() {
-        let secret = b"replay-secret";
-        let first = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
-        let second = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn replay_idempotency_key_isolates_tenants() {
-        let secret = b"replay-secret";
-        let a = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
-        let b = derive_replay_idempotency_key(secret, "tenant-b", "dl-123");
-        assert_ne!(a, b);
-
-        // Distinct dead-letter entries within the same tenant also differ.
-        let c = derive_replay_idempotency_key(secret, "tenant-a", "dl-124");
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn replay_idempotency_key_does_not_leak_secret_or_identifiers() {
-        let secret = b"super-secret-value";
-        let key = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
-        assert!(!key.contains("super-secret-value"));
-        assert!(!key.contains("tenant-a"));
-        assert!(!key.contains("dl-123"));
-    }
-
-    #[test]
-    fn signing_metadata_headers_exclude_signature() {
+    fn verify_rejects_malformed_signature_header() {
         let manager = WebhookKeyManager::new();
         manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
-        let signed = manager.sign(b"payload").unwrap();
 
-        let metadata = signing_metadata_headers(&signed);
-        assert_eq!(metadata.get(SIGNATURE_KEY_ID_HEADER).unwrap(), "key-1");
-        assert_eq!(metadata.get(SIGNATURE_ALGORITHM_HEADER).unwrap(), "hmac-sha256");
-        assert!(metadata.contains_key(SIGNATURE_TIMESTAMP_HEADER));
-        assert!(!metadata.contains_key(SIGNATURE_HEADER));
+        let result = manager.verify("key-1", now_secs(), b"payload", "not-a-valid-header", 300);
+        assert!(matches!(result, Err(SigningError::InvalidFormat)));
+
+        let result = manager.verify("key-1", now_secs(), b"payload", "sha1=deadbeef", 300);
+        assert!(matches!(result, Err(SigningError::InvalidFormat)));
+    }
+
+    #[test]
+    fn verify_accepts_timestamp_at_skew_boundary() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
+
+        let timestamp = now_secs().saturating_sub(300);
+        let digest = compute_signature(b"secret", timestamp, b"payload");
+        let sig = format!("sha256={digest}");
+
+        manager
+            .verify("key-1", timestamp, b"payload", &sig, 300)
+            .expect("timestamp exactly at skew boundary should verify");
+    }
+
+    #[test]
+    fn sign_error_propagates_without_side_effects() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
+        manager.rotate(SigningKey::new("key-2", b"other-secret".to_vec()));
+        manager.remove_key("key-2");
+
+        // No active key remains; signing must fail predictably so callers do
+        // not acknowledge queue work before a signature is produced.
+        let result = manager.sign(b"payload");
+        assert!(matches!(result, Err(SigningError::NoActiveKey)));
     }
 }

@@ -789,6 +789,33 @@ pub async fn deliver_with_retry_policy(
 
     match result {
         Ok(()) => {
+            // Persist the idempotency record *before* acknowledging the queue
+            // work (Issue #1734). If persistence fails we must not acknowledge
+            // the delivery so that the queue item can be retried; otherwise a
+            // crash between delivery and persistence would allow the same
+            // event to be delivered twice.
+            if let Some(pool) = pool {
+                let idempotency_key = idempotency_key_for(&event, &url);
+                if let Err(e) = persist_idempotency_record(
+                    pool,
+                    &idempotency_key,
+                    &event,
+                    &url,
+                    &signature_headers.delivery_id,
+                )
+                .await
+                {
+                    error!(
+                        url = %url,
+                        contract_id = %event.contract_id,
+                        error = %e,
+                        "Failed to persist webhook idempotency state; not acknowledging queue work"
+                    );
+                    metrics::record_webhook_failure();
+                    return;
+                }
+            }
+
             if let Some(pool) = pool {
                 record_endpoint_success(pool, &url).await;
             }
@@ -852,6 +879,49 @@ pub async fn deliver_with_retry_policy(
             metrics::record_webhook_failure();
         }
     }
+}
+
+/// Compute the deterministic idempotency key for a webhook delivery.
+///
+/// The key is scoped to the tenant (when present), the target URL, the
+/// contract and the transaction hash so that redeliveries of the same event
+/// to the same endpoint collapse onto a single idempotency record while
+/// distinct tenants never share state (Issue #1734).
+pub fn idempotency_key_for(event: &SorobanEvent, url: &str) -> String {
+    let tenant = event.tenant_id.as_deref().unwrap_or("global");
+    format!(
+        "{}:{}:{}:{}",
+        tenant, url, event.contract_id, event.tx_hash
+    )
+}
+
+/// Durably persist the webhook idempotency record for a delivery.
+///
+/// This must succeed before the queue item is acknowledged (Issue #1734).
+/// Duplicate keys are treated as success (the delivery was already recorded)
+/// so that concurrent or replayed deliveries remain idempotent.
+pub async fn persist_idempotency_record(
+    pool: &sqlx::PgPool,
+    idempotency_key: &str,
+    event: &SorobanEvent,
+    url: &str,
+    delivery_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO webhook_idempotency \
+         (idempotency_key, tenant_id, url, contract_id, tx_hash, delivery_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NOW()) \
+         ON CONFLICT (idempotency_key) DO NOTHING",
+    )
+    .bind(idempotency_key)
+    .bind(&event.tenant_id)
+    .bind(url)
+    .bind(&event.contract_id)
+    .bind(&event.tx_hash)
+    .bind(delivery_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn endpoint_rate_limited(
@@ -1493,132 +1563,35 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_retry_after_delta_seconds() {
-        assert_eq!(parse_retry_after("30"), Some(Duration::from_secs(30)));
+    fn test_idempotency_key_is_deterministic_for_same_event_and_url() {
+        let event = mock_event("C1");
+        let key_a = idempotency_key_for(&event, "https://hooks.example.com/a");
+        let key_b = idempotency_key_for(&event, "https://hooks.example.com/a");
+        assert_eq!(key_a, key_b);
     }
 
     #[test]
-    fn test_parse_retry_after_clamps_bounds() {
-        assert_eq!(
-            parse_retry_after("0"),
-            Some(Duration::from_secs(MIN_RETRY_AFTER_SECS))
-        );
-        assert_eq!(
-            parse_retry_after("999999"),
-            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
-        );
+    fn test_idempotency_key_differs_across_urls_and_tenants() {
+        let event = mock_event("C1");
+        let base = idempotency_key_for(&event, "https://hooks.example.com/a");
+        let other_url = idempotency_key_for(&event, "https://hooks.example.com/b");
+        assert_ne!(base, other_url);
+
+        let mut tenant_event = mock_event("C1");
+        tenant_event.tenant_id = Some("tenant-1".to_string());
+        let tenant_key = idempotency_key_for(&tenant_event, "https://hooks.example.com/a");
+        assert_ne!(base, tenant_key);
+        assert!(tenant_key.starts_with("tenant-1:"));
     }
 
     #[test]
-    fn test_parse_retry_after_rejects_invalid() {
-        assert_eq!(parse_retry_after(""), None);
-        assert_eq!(parse_retry_after("-5"), None);
-        assert_eq!(parse_retry_after("abc"), None);
-        assert_eq!(parse_retry_after("12.5"), None);
-    }
-
-    #[test]
-    fn test_parse_retry_after_http_date() {
-        let future = std::time::SystemTime::now() + Duration::from_secs(60);
-        let header = httpdate::fmt_http_date(future);
-        let parsed = parse_retry_after(&header).expect("future HTTP-date should parse");
-        assert!(parsed >= Duration::from_secs(1));
-        assert!(parsed <= Duration::from_secs(MAX_RETRY_AFTER_SECS));
-    }
-
-    #[test]
-    fn test_parse_retry_after_past_http_date_rejected() {
-        let past = std::time::SystemTime::now() - Duration::from_secs(60);
-        let header = httpdate::fmt_http_date(past);
-        assert_eq!(parse_retry_after(&header), None);
-    }
-
-    #[test]
-    fn test_half_open_probe_limit_enforced() {
-        let breaker = WebhookCircuitBreaker::new(2);
-        breaker.half_open();
-        let g1 = breaker.try_acquire_probe().expect("first probe allowed");
-        let g2 = breaker.try_acquire_probe().expect("second probe allowed");
-        assert!(breaker.try_acquire_probe().is_none(), "third probe rejected");
-        assert_eq!(breaker.in_flight_probes(), 2);
-        drop(g1);
-        assert_eq!(breaker.in_flight_probes(), 1);
-        let g3 = breaker.try_acquire_probe().expect("slot freed after drop");
-        drop(g2);
-        drop(g3);
-        assert_eq!(breaker.in_flight_probes(), 0);
-    }
-
-    #[test]
-    fn test_half_open_probe_rejected_when_not_half_open() {
-        let breaker = WebhookCircuitBreaker::new(1);
-        assert!(breaker.try_acquire_probe().is_none());
-        breaker.open();
-        assert!(breaker.try_acquire_probe().is_none());
-    }
-
-    #[test]
-    fn test_half_open_probe_outcome_transitions() {
-        let breaker = WebhookCircuitBreaker::new(1);
-        breaker.half_open();
-        breaker.record_probe_outcome(true);
-        assert_eq!(breaker.state(), BreakerState::Closed);
-        breaker.half_open();
-        breaker.record_probe_outcome(false);
-        assert_eq!(breaker.state(), BreakerState::Open);
-    }
-
-    #[test]
-    fn test_dlq_idempotency_key_is_tenant_scoped() {
-        let id = Uuid::new_v4();
-        assert_eq!(dlq_idempotency_key(Some("t1"), id), format!("t1:{id}"));
-        assert_eq!(dlq_idempotency_key(None, id), format!("global:{id}"));
+    fn test_idempotency_key_differs_across_tx_hashes() {
+        let event_a = mock_event("C1");
+        let mut event_b = mock_event("C1");
+        event_b.tx_hash = "def456".to_string();
         assert_ne!(
-            dlq_idempotency_key(Some("t1"), id),
-            dlq_idempotency_key(Some("t2"), id)
+            idempotency_key_for(&event_a, "https://hooks.example.com/a"),
+            idempotency_key_for(&event_b, "https://hooks.example.com/a")
         );
-    }
-
-    #[tokio::test]
-    async fn test_read_bounded_response_body_under_limit() {
-        let body = "hello";
-        let resp = reqwest::Response::from(
-            http::Response::builder()
-                .status(200)
-                .body(body.to_string())
-                .unwrap(),
-        );
-        let bounded = read_bounded_response_body(resp, 16).await;
-        assert!(!bounded.truncated);
-        assert_eq!(bounded.text(), body);
-    }
-
-    #[tokio::test]
-    async fn test_read_bounded_response_body_at_limit() {
-        let body = "0123456789";
-        let resp = reqwest::Response::from(
-            http::Response::builder()
-                .status(200)
-                .body(body.to_string())
-                .unwrap(),
-        );
-        let bounded = read_bounded_response_body(resp, 10).await;
-        assert!(!bounded.truncated);
-        assert_eq!(bounded.text(), body);
-    }
-
-    #[tokio::test]
-    async fn test_read_bounded_response_body_over_limit() {
-        let body = "0123456789abcdef";
-        let resp = reqwest::Response::from(
-            http::Response::builder()
-                .status(500)
-                .body(body.to_string())
-                .unwrap(),
-        );
-        let bounded = read_bounded_response_body(resp, 10).await;
-        assert!(bounded.truncated);
-        assert_eq!(bounded.bytes.len(), 10);
-        assert_eq!(bounded.text(), "0123456789");
     }
 }

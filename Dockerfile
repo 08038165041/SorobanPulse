@@ -40,7 +40,7 @@ RUN cargo build --release --bin soroban-pulse ${CARGO_FEATURES:+--features "$CAR
 # gcr.io/distroless/cc-debian12 — digest pinned 2025-07-14. Update via Dependabot or manually with:
 # docker buildx imagetools inspect gcr.io/distroless/cc-debian12:nonroot
 # distroless/cc ships glibc + libssl + ca-certificates, so no apt-get layer is needed.
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9b8f8b1a1b6b0b6f3f0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e AS runtime-base
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9b8f8b1a1b6b0b6f3f0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0 AS runtime-base
 WORKDIR /app
 
 # Optional tools image: `docker build --target tools -t soroban-pulse-tools .`

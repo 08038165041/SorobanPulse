@@ -1,5 +1,33 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Write;
+
+// ---------------------------------------------------------------------------
+// Output stream routing
+// ---------------------------------------------------------------------------
+
+/// Route a diagnostic message (warning, progress, info) to the correct stream.
+///
+/// When JSON output is active, stdout must remain a pure JSON payload so that
+/// consumers can parse it. Diagnostics therefore go to stderr in that case.
+/// For non-JSON formats the message is written to stdout as before.
+pub fn write_diagnostic(json_output: bool, message: &str) {
+    if json_output {
+        let _ = writeln!(std::io::stderr(), "{message}");
+    } else {
+        let _ = writeln!(std::io::stdout(), "{message}");
+    }
+}
+
+/// Convenience wrapper for warnings.
+pub fn write_warning(json_output: bool, message: &str) {
+    write_diagnostic(json_output, &format!("warning: {message}"));
+}
+
+/// Convenience wrapper for progress updates.
+pub fn write_progress(json_output: bool, message: &str) {
+    write_diagnostic(json_output, &format!("progress: {message}"));
+}
 
 // ---------------------------------------------------------------------------
 // API response shapes
@@ -122,5 +150,55 @@ impl ContractQuery {
         ];
         if let Some(s) = &self.search { p.push(("q".into(), s.clone())); }
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_response_accepts_paginated_and_list() {
+        let paginated: EventsResponse = serde_json::from_str(
+            r#"{"events":[],"page":1,"limit":10,"total":0}"#,
+        )
+        .unwrap();
+        assert!(paginated.into_events().is_empty());
+
+        let list: EventsResponse = serde_json::from_str("[]").unwrap();
+        assert!(list.into_events().is_empty());
+    }
+
+    #[test]
+    fn event_query_params_and_path() {
+        let q = EventQuery {
+            contract_id: Some("CABC".into()),
+            limit: 5,
+            page: 2,
+            sort: "desc".into(),
+            sort_by: "ledger".into(),
+            ..Default::default()
+        };
+        assert_eq!(q.path(), "/v1/events/contract/CABC");
+        let params = q.to_params();
+        assert!(params.contains(&("contract_id".into(), "CABC".into())));
+        assert!(params.contains(&("limit".into(), "5".into())));
+    }
+
+    #[test]
+    fn contract_query_params() {
+        let q = ContractQuery { search: Some("foo".into()), limit: 1, page: 1 };
+        assert_eq!(q.path(), "/v1/contracts");
+        assert!(q.to_params().contains(&("q".into(), "foo".into())));
+    }
+
+    #[test]
+    fn diagnostics_do_not_panic_for_json_and_non_json() {
+        // JSON output routes diagnostics to stderr; non-JSON to stdout.
+        // We only assert the routing decision is stable and never panics.
+        write_warning(true, "json-mode warning");
+        write_progress(true, "json-mode progress");
+        write_warning(false, "text-mode warning");
+        write_progress(false, "text-mode progress");
     }
 }
