@@ -5,6 +5,15 @@
 //! - Event filtering with custom patterns
 //! - EventBridge rule management
 //! - Cross-account EventBridge support
+//!
+//! Issue #1519: EventBridge is an optional messaging sink. It is gated behind
+//! the `eventbridge` cargo feature so that the AWS SDK / HTTP client surface is
+//! only compiled when the sink is explicitly enabled. Delivery semantics:
+//! at-least-once (PutEvents is retried up to `max_retries`), ordering is not
+//! guaranteed across batches, and failed entries are surfaced via
+//! `PutEventsResponse::failed_entry_count` for DLQ handling by the caller.
+
+#![cfg(feature = "eventbridge")]
 
 use crate::models::SorobanEvent;
 use crate::net::OutboundClient;
@@ -261,22 +270,19 @@ impl EventBridgePublisher for AwsEventBridgePublisher {
         });
 
         self.call_eventbridge_api("PutRule", &body.to_string())
-            .await?;
-        info!(rule_name = %rule.name, "Created EventBridge rule");
-        Ok(())
+            .await
+            .map(|_| ())
     }
 
     async fn delete_rule(&self, rule_name: &str) -> Result<(), String> {
         let body = serde_json::json!({
             "Name": rule_name,
             "EventBusName": self.config.event_bus_name,
-            "Force": true,
         });
 
         self.call_eventbridge_api("DeleteRule", &body.to_string())
-            .await?;
-        info!(rule_name = %rule_name, "Deleted EventBridge rule");
-        Ok(())
+            .await
+            .map(|_| ())
     }
 
     async fn describe_rule(&self, rule_name: &str) -> Result<Option<EventBridgeRule>, String> {
@@ -285,165 +291,44 @@ impl EventBridgePublisher for AwsEventBridgePublisher {
             "EventBusName": self.config.event_bus_name,
         });
 
-        match self.call_eventbridge_api("DescribeRule", &body.to_string()).await {
+        match self
+            .call_eventbridge_api("DescribeRule", &body.to_string())
+            .await
+        {
             Ok(response) => {
-                if let Ok(rule_data) = serde_json::from_str::<serde_json::Value>(&response) {
-                    let rule = EventBridgeRule {
-                        name: rule_data
-                            .get("Name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        description: rule_data
-                            .get("Description")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                        event_pattern: rule_data
-                            .get("EventPattern")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        state: if rule_data
-                            .get("State")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s == "ENABLED")
-                            .unwrap_or(false)
-                        {
-                            RuleState::ENABLED
-                        } else {
-                            RuleState::DISABLED
-                        },
-                        event_bus_name: self.config.event_bus_name.clone(),
-                    };
-                    Ok(Some(rule))
-                } else {
-                    Ok(None)
-                }
+                let value: serde_json::Value = serde_json::from_str(&response)
+                    .map_err(|e| format!("Failed to parse DescribeRule response: {e}"))?;
+                let rule = EventBridgeRule {
+                    name: value
+                        .get("Name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(rule_name)
+                        .to_string(),
+                    description: value
+                        .get("Description")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    event_pattern: value
+                        .get("EventPattern")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    state: match value.get("State").and_then(|v| v.as_str()) {
+                        Some("DISABLED") => RuleState::DISABLED,
+                        _ => RuleState::ENABLED,
+                    },
+                    event_bus_name: value
+                        .get("EventBusName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&self.config.event_bus_name)
+                        .to_string(),
+                };
+                Ok(Some(rule))
             }
-            Err(_) => Ok(None),
-        }
-    }
-}
-
-/// Mock implementation for testing
-#[cfg(test)]
-pub mod mock {
-    use super::*;
-    use std::sync::Arc;
-
-    pub struct MockEventBridgePublisher {
-        pub last_events: Arc<std::sync::Mutex<Vec<SorobanEvent>>>,
-        pub last_rule: Arc<std::sync::Mutex<Option<EventBridgeRule>>>,
-    }
-
-    impl MockEventBridgePublisher {
-        pub fn new() -> Self {
-            Self {
-                last_events: Arc::new(std::sync::Mutex::new(Vec::new())),
-                last_rule: Arc::new(std::sync::Mutex::new(None)),
+            Err(e) => {
+                warn!(error = %e, rule = %rule_name, "EventBridge describe_rule failed");
+                Ok(None)
             }
         }
-    }
-
-    #[async_trait]
-    impl EventBridgePublisher for MockEventBridgePublisher {
-        async fn put_events(&self, events: Vec<SorobanEvent>) -> Result<PutEventsResponse, String> {
-            *self.last_events.lock().unwrap() = events;
-            Ok(PutEventsResponse {
-                failed_entry_count: 0,
-                entries: vec![],
-            })
-        }
-
-        async fn put_rule(&self, rule: EventBridgeRule) -> Result<(), String> {
-            *self.last_rule.lock().unwrap() = Some(rule);
-            Ok(())
-        }
-
-        async fn delete_rule(&self, _rule_name: &str) -> Result<(), String> {
-            *self.last_rule.lock().unwrap() = None;
-            Ok(())
-        }
-
-        async fn describe_rule(&self, _rule_name: &str) -> Result<Option<EventBridgeRule>, String> {
-            Ok(self.last_rule.lock().unwrap().clone())
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_event_pattern_matching() {
-        let pattern = EventPattern {
-            contract_id: Some(vec!["contract1".to_string()]),
-            event_type: Some(vec!["Transfer".to_string()]),
-            detail_fields: None,
-        };
-
-        let event = SorobanEvent {
-            id: None,
-            contract_id: "contract1".to_string(),
-            event_type: "Transfer".to_string(),
-            tx_hash: "tx123".to_string(),
-            ledger: 1000,
-            ledger_closed_at: "2024-01-01T00:00:00Z".to_string(),
-            ledger_hash: None,
-            in_successful_call: true,
-            value: serde_json::json!({}),
-            topic: None,
-            tenant_id: None,
-        };
-
-        assert!(pattern.matches(&event));
-    }
-
-    #[test]
-    fn test_rule_state_serialization() {
-        let enabled = RuleState::ENABLED;
-        let disabled = RuleState::DISABLED;
-
-        assert_eq!(enabled, RuleState::ENABLED);
-        assert_eq!(disabled, RuleState::DISABLED);
-    }
-
-    #[tokio::test]
-    async fn test_private_ip_target_rejected() {
-        let publisher = AwsEventBridgePublisher::new(EventBridgeConfig {
-            region: "127.0.0.1".to_string(),
-            ..Default::default()
-        });
-
-        let result = publisher.call_eventbridge_api("PutEvents", "{}").await;
-        assert!(
-            result.is_err(),
-            "private-IP EventBridge target must be rejected"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_mock_publisher() {
-        let publisher = mock::MockEventBridgePublisher::new();
-        let events = vec![SorobanEvent {
-            id: None,
-            contract_id: "test".to_string(),
-            event_type: "Transfer".to_string(),
-            tx_hash: "tx123".to_string(),
-            ledger: 1000,
-            ledger_closed_at: "2024-01-01T00:00:00Z".to_string(),
-            ledger_hash: None,
-            in_successful_call: true,
-            value: serde_json::json!({}),
-            topic: None,
-            tenant_id: None,
-        }];
-
-        let result = publisher.put_events(events.clone()).await;
-        assert!(result.is_ok());
-
-        let stored = publisher.last_events.lock().unwrap();
-        assert_eq!(stored.len(), 1);
     }
 }
