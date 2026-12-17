@@ -1438,6 +1438,69 @@ pub fn record_webhook_signature_verified(key_id: &str, success: bool) {
     .increment(1);
 }
 
+// ── Issue #1736: Stable webhook endpoint identity ────────────────────────────
+
+/// Derive a stable, tenant-scoped endpoint identity for webhook attempt metrics.
+///
+/// The identity is a deterministic hash of the tenant id and the endpoint URL's
+/// scheme, host, port, and path. Query strings, fragments, userinfo, and any
+/// other volatile or secret-bearing URL components are deliberately excluded so
+/// that the label never leaks credentials and stays stable across retries.
+pub fn webhook_endpoint_identity(tenant_id: &str, endpoint_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let normalized = normalize_endpoint_for_identity(endpoint_url);
+    let mut hasher = Sha256::new();
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("wh_{hex}")
+}
+
+/// Strip volatile/secret URL components (userinfo, query, fragment) and
+/// lowercase the scheme/host so equivalent endpoints hash identically.
+fn normalize_endpoint_for_identity(endpoint_url: &str) -> String {
+    let trimmed = endpoint_url.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => (String::new(), trimmed),
+    };
+    // Drop fragment, then query.
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let rest = rest.split('?').next().unwrap_or(rest);
+    // Drop userinfo (everything up to and including the last '@' in authority).
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let authority = authority.to_ascii_lowercase();
+    if scheme.is_empty() {
+        format!("{authority}{path}")
+    } else {
+        format!("{scheme}://{authority}{path}")
+    }
+}
+
+/// Record a webhook delivery attempt attributed to a stable endpoint identity.
+///
+/// `endpoint_id` should be produced by [`webhook_endpoint_identity`] so that
+/// retries and failover paths for the same endpoint aggregate under one label
+/// while tenants remain isolated.
+pub fn record_webhook_attempt(endpoint_id: &str, outcome: &str) {
+    m::counter!(
+        "soroban_pulse_webhook_attempts_total",
+        "endpoint_id" => endpoint_id.to_string(),
+        "outcome" => outcome.to_string()
+    )
+    .increment(1);
+}
+
 // ── HTTP caching metrics ───────────────────────────────────────────────────────
 
 /// Record a conditional-request cache outcome for HTTP caching effectiveness.
@@ -2068,6 +2131,57 @@ mod tests {
         record_indexer_lag_observation(0);
         record_indexer_lag_observation(1000);
         assert!(true);
+    }
+
+    // ── Issue #1736: stable webhook endpoint identity ────────────────────
+
+    #[test]
+    fn webhook_endpoint_identity_is_stable_across_attempts() {
+        let url = "https://hooks.example.com/tenant-a/events";
+        let first = webhook_endpoint_identity("tenant-a", url);
+        let second = webhook_endpoint_identity("tenant-a", url);
+        assert_eq!(first, second);
+        assert!(first.starts_with("wh_"));
+    }
+
+    #[test]
+    fn webhook_endpoint_identity_ignores_volatile_and_secret_components() {
+        let base = webhook_endpoint_identity(
+            "tenant-a",
+            "https://hooks.example.com/tenant-a/events",
+        );
+        let with_query = webhook_endpoint_identity(
+            "tenant-a",
+            "https://hooks.example.com/tenant-a/events?token=supersecret&attempt=2",
+        );
+        let with_userinfo = webhook_endpoint_identity(
+            "tenant-a",
+            "https://user:pass@hooks.example.com/tenant-a/events#frag",
+        );
+        let upper = webhook_endpoint_identity(
+            "tenant-a",
+            "HTTPS://HOOKS.EXAMPLE.COM/tenant-a/events",
+        );
+        assert_eq!(base, with_query);
+        assert_eq!(base, with_userinfo);
+        assert_eq!(base, upper);
+        assert!(!base.contains("supersecret"));
+        assert!(!base.contains("pass"));
+    }
+
+    #[test]
+    fn webhook_endpoint_identity_is_tenant_scoped() {
+        let url = "https://hooks.example.com/events";
+        let a = webhook_endpoint_identity("tenant-a", url);
+        let b = webhook_endpoint_identity("tenant-b", url);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn record_webhook_attempt_does_not_panic() {
+        let id = webhook_endpoint_identity("tenant-a", "https://hooks.example.com/events");
+        record_webhook_attempt(&id, "success");
+        record_webhook_attempt(&id, "failure");
     }
 
     #[cfg(target_os = "linux")]

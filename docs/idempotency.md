@@ -51,8 +51,35 @@ multiple SorobanPulse instances behind a load balancer:
 Either implementation just needs to satisfy the `IdempotencyStore` trait;
 call sites (`dedup_or_execute`) do not change.
 
+## Webhook delivery idempotency
+
+Inbound webhook deliveries (`src/webhook.rs`, `src/webhook_signing.rs`) are
+deduplicated by a tenant-scoped idempotency key derived from the verified
+webhook identity (provider, tenant, and event/delivery id). The key is
+scoped per tenant so one tenant's delivery id can never suppress or replay
+another tenant's delivery.
+
+Ordering guarantee: **idempotency state is persisted before the queue item
+is acknowledged.** The handler records the idempotency entry first and only
+acknowledges (acks) the queue message once that write has succeeded.
+
+Failure and retry semantics:
+
+- If persisting the idempotency state fails, the queue item is **not**
+  acknowledged. The message remains visible to the queue and is redelivered
+  for retry, so no delivery is silently dropped.
+- Because the ack is withheld, a crash between persistence and ack results
+  in a redelivery that hits the persisted idempotency record and is treated
+  as a duplicate (no double side effects).
+- Duplicate deliveries (already-persisted key) are acknowledged without
+  re-running side effects.
+- Persistence failures are logged without secrets (no signature material or
+  raw payloads) and surfaced via the existing error metrics.
+
 ## Testing
 
 See the `tests` module in `src/idempotency.rs`: first-call execution,
 cache hit on retry, expired-key re-execution, expired-entry purging,
-per-route key scoping, and hit/miss counters.
+per-route key scoping, and hit/miss counters. Webhook ordering and
+persistence-failure retry behavior are covered by the tests in
+`src/webhook.rs` and `src/webhook_signing.rs`.
