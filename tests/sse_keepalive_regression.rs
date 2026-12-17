@@ -128,3 +128,42 @@ async fn sse_stream_connection_timeout_not_set_aggressively(pool: PgPool) {
         assert_ne!(connection.to_str().unwrap(), "close");
     }
 }
+
+/// Regression test for #1514: a deliberately slow broadcast consumer must be
+/// told explicitly that it lagged (missed count + resume point) rather than
+/// silently skipping events.
+#[tokio::test]
+async fn slow_broadcast_consumer_receives_explicit_lag_signal() {
+    use soroban_pulse::handlers::events::lagged_event_payload;
+    use tokio::sync::broadcast;
+
+    // Small capacity so the slow consumer is guaranteed to lag.
+    let (tx, mut rx) = broadcast::channel::<u64>(4);
+
+    // Publish more messages than the channel can buffer before the consumer reads.
+    for i in 0..10u64 {
+        let _ = tx.send(i);
+    }
+
+    // The slow consumer should observe a Lagged error with the missed count.
+    let err = rx.recv().await.expect_err("slow consumer should lag");
+    let missed = match err {
+        broadcast::error::RecvError::Lagged(n) => n,
+        other => panic!("expected Lagged, got {other:?}"),
+    };
+    assert!(missed > 0, "lagged count must be positive");
+
+    // The explicit lag payload must surface the missed count and a resume point.
+    let last_id = 42u64;
+    let payload = lagged_event_payload(missed, Some(last_id));
+    assert_eq!(payload["missed"], serde_json::json!(missed));
+    assert_eq!(payload["resume_from"], serde_json::json!(last_id));
+
+    // After the lag signal, the consumer can still drain remaining buffered
+    // events, so no events are silently lost without notification.
+    let mut recovered = 0u64;
+    while rx.try_recv().is_ok() {
+        recovered += 1;
+    }
+    assert!(recovered > 0, "consumer should recover buffered events after lag");
+}

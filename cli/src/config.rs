@@ -17,12 +17,19 @@ pub struct Config {
     pub default_format: String,
     #[serde(default = "default_limit")]
     pub default_limit: u32,
+    #[serde(default = "default_output_mode")]
+    pub output_mode: String,
+    #[serde(default)]
+    pub json: bool,
 }
 
 fn default_base_url() -> String { "http://localhost:3000".into() }
 fn default_timeout()  -> u64    { 30 }
 fn default_format()   -> String { "table".into() }
 fn default_limit()    -> u32    { 25 }
+fn default_output_mode() -> String { "human".into() }
+
+const VALID_OUTPUT_MODES: [&str; 2] = ["human", "json"];
 
 impl Default for Config {
     fn default() -> Self {
@@ -33,6 +40,8 @@ impl Default for Config {
             timeout_secs:  default_timeout(),
             default_format: default_format(),
             default_limit: default_limit(),
+            output_mode: default_output_mode(),
+            json: false,
         }
     }
 }
@@ -45,7 +54,29 @@ impl Config {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("reading config at {}", path.display()))?;
-        toml::from_str(&raw).context("parsing config file")
+        let config: Self = toml::from_str(&raw).context("parsing config file")?;
+        config.validate().context("invalid config file")?;
+        Ok(config)
+    }
+
+    /// Validate untrusted config values, rejecting anything that could break
+    /// predictable CLI output (e.g. an unknown output mode).
+    pub fn validate(&self) -> Result<()> {
+        if !VALID_OUTPUT_MODES.contains(&self.output_mode.as_str()) {
+            anyhow::bail!(
+                "output_mode must be one of: {}",
+                VALID_OUTPUT_MODES.join(", ")
+            );
+        }
+        if !["json", "csv", "table"].contains(&self.default_format.as_str()) {
+            anyhow::bail!("default_format must be one of: json, csv, table");
+        }
+        Ok(())
+    }
+
+    /// Whether the CLI should emit machine-readable JSON output.
+    pub fn is_json_output(&self) -> bool {
+        self.json || self.output_mode == "json"
     }
 
     pub fn save(&self) -> Result<()> {
@@ -71,6 +102,22 @@ impl Config {
                 self.default_format = value.into();
             }
             "default_limit"  => self.default_limit = value.parse().context("default_limit must be a number")?,
+            "output_mode"    => {
+                if !VALID_OUTPUT_MODES.contains(&value) {
+                    anyhow::bail!(
+                        "output_mode must be one of: {}",
+                        VALID_OUTPUT_MODES.join(", ")
+                    );
+                }
+                self.output_mode = value.into();
+            }
+            "json"           => {
+                self.json = match value {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    other => anyhow::bail!("json must be a boolean (true/false), got '{other}'"),
+                };
+            }
             other => anyhow::bail!("unknown config key '{other}'"),
         }
         Ok(())
@@ -84,6 +131,8 @@ impl Config {
             "timeout_secs"   => self.timeout_secs.to_string(),
             "default_format" => self.default_format.clone(),
             "default_limit"  => self.default_limit.to_string(),
+            "output_mode"    => self.output_mode.clone(),
+            "json"           => self.json.to_string(),
             other => anyhow::bail!("unknown config key '{other}'"),
         })
     }

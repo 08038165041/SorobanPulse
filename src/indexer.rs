@@ -57,12 +57,101 @@ fn lock_key_for_chain(chain_id: &str) -> i64 {
     (hash as i64) ^ INDEXER_LOCK_KEY
 }
 
+/// Issue #1726: Decide whether a partition whose newest event timestamp is
+/// `newest_event_ts` may be dropped given a retention `cutoff`.
+///
+/// A partition is only eligible for cleanup when **every** event it contains
+/// is strictly older than the retention cutoff. Events exactly at the cutoff
+/// (or newer) are inside the retention boundary and must be retained, so the
+/// comparison is a strict `<` rather than `<=`. This guards against the
+/// off-by-one that would otherwise drop events sitting exactly on the
+/// boundary.
+///
+/// `newest_event_ts` is expected to be computed from the same timestamp
+/// column (`events.timestamp`) that the cutoff is derived from.
+fn partition_is_expired(newest_event_ts: DateTime<chrono::Utc>, cutoff: DateTime<chrono::Utc>) -> bool {
+    newest_event_ts < cutoff
+}
+
+/// Issue #1726: Compute the retention cutoff timestamp from a retention
+/// window expressed in seconds. Returns `None` when the configured window is
+/// malformed (zero or negative), so callers can skip cleanup rather than
+/// dropping partitions based on an invalid cutoff.
+fn retention_cutoff(now: DateTime<chrono::Utc>, retention_secs: i64) -> Option<DateTime<chrono::Utc>> {
+    if retention_secs <= 0 {
+        return None;
+    }
+    Some(now - chrono::Duration::seconds(retention_secs))
+}
+
 #[derive(Debug, thiserror::Error)]
 enum IndexerFetchError {
     #[error("{0}")]
     Rpc(String),
     #[error(transparent)]
     DbConnection(#[from] sqlx::Error),
+}
+
+/// Typed error returned when a ledger hash fails encoding validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LedgerHashError {
+    #[error("ledger hash must not be empty")]
+    Empty,
+    #[error("ledger hash must be exactly 64 hex characters, got {0}")]
+    InvalidLength(usize),
+    #[error("ledger hash contains non-hex characters")]
+    NonHex,
+}
+
+/// Validate and normalize a ledger hash before it is stored or compared.
+///
+/// Ledger hashes are 32-byte values encoded as 64 lowercase hex characters.
+/// Untrusted input (RPC responses, persisted rows) is rejected unless it is
+/// exactly 64 ASCII hex digits; valid input is normalized to lowercase so
+/// comparisons are case-insensitive and deterministic.
+pub fn normalize_ledger_hash(raw: &str) -> Result<String, LedgerHashError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LedgerHashError::Empty);
+    }
+    if trimmed.len() != 64 {
+        return Err(LedgerHashError::InvalidLength(trimmed.len()));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LedgerHashError::NonHex);
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Compare two ledger hashes after validating and normalizing both.
+///
+/// Returns `Ok(true)` when both hashes are valid and equal (case-insensitive),
+/// `Ok(false)` when both are valid but differ, and `Err` when either side is
+/// malformed so callers never silently treat corrupt links as mismatches.
+pub fn ledger_hashes_match(stored: &str, incoming: &str) -> Result<bool, LedgerHashError> {
+    let stored = normalize_ledger_hash(stored)?;
+    let incoming = normalize_ledger_hash(incoming)?;
+    Ok(stored == incoming)
+}
+
+/// Fingerprint of an RPC page used to detect repeated pages during backfill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageFingerprint {
+    cursor: Option<String>,
+    event_count: usize,
+    first_event_id: Option<String>,
+    last_event_id: Option<String>,
+}
+
+impl PageFingerprint {
+    fn from_page(cursor: &Option<String>, events: &[SorobanEvent]) -> Self {
+        Self {
+            cursor: cursor.clone(),
+            event_count: events.len(),
+            first_event_id: events.first().map(|e| e.id.clone()),
+            last_event_id: events.last().map(|e| e.id.clone()),
+        }
+    }
 }
 
 /// Result of a fetch_and_store_events cycle containing both the next ledger to fetch
@@ -292,6 +381,9 @@ pub struct Indexer<R: RpcClient> {
     lua_transformer: Option<Arc<crate::lua_transform::LuaTransformer>>,
     /// Issue #1254: sha256(network passphrase), used to recognise SAC events.
     sac_network_id: [u8; 32],
+    /// Issue #1725: persistent, tenant-scoped dedup store shared across replicas
+    /// and restarts. `None` falls back to the in-process bloom filters.
+    dedup_store: Option<Arc<dyn crate::dedup_store::EventDedupStore>>,
 }
 
 impl<R: RpcClient> Indexer<R> {
@@ -328,7 +420,14 @@ impl<R: RpcClient> Indexer<R> {
             #[cfg(feature = "lua")]
             lua_transformer: None,
             sac_network_id,
+            dedup_store: None,
         }
+    }
+
+    /// Issue #1725: attach a persistent dedup store so event deduplication is
+    /// coordinated across indexer replicas and survives restarts.
+    pub fn set_dedup_store(&mut self, store: Arc<dyn crate::dedup_store::EventDedupStore>) {
+        self.dedup_store = Some(store);
     }
 
     /// Set the health state for updating the last poll timestamp
@@ -479,6 +578,23 @@ impl<R: RpcClient> Indexer<R> {
                 s.is_active_indexer.store(false, Ordering::Relaxed);
             }
             metrics::record_indexer_is_leader(false);
+        }
+
+        // Issue #1724: surface migration failures instead of continuing with a
+        // partial schema. Startup fails fast so operators see the error rather
+        // than silently indexing against missing tables/columns.
+        if let Err(e) = crate::db::run_migrations(&self.pool).await {
+            error!(error = %e, "Database migration failed; refusing to start indexer with a partial schema");
+            metrics::record_indexer_is_leader(false);
+            if let Some(ref s) = self.indexer_state {
+                s.is_active_indexer.store(false, Ordering::Relaxed);
+            }
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(lock_key)
+                .execute(&self.pool)
+                .await;
+            drop(lock_conn);
+            return;
         }
 
         // Issue #608: validate ledger hash chain on startup when enabled.
@@ -721,6 +837,71 @@ impl<R: RpcClient> Indexer<R> {
             .map_err(|e| e.to_string())
     }
 
+    /// Issue #1726: Drop partitions whose events are all strictly older than
+    /// the retention cutoff. Partitions that still contain any event at or
+    /// inside the retention boundary are retained.
+    ///
+    /// The cutoff is derived from the same `events.timestamp` column used to
+    /// compute each partition's newest event timestamp, so the comparison is
+    /// consistent. A malformed (zero/negative) retention window is rejected
+    /// and no partitions are dropped.
+    pub async fn cleanup_expired_partitions(
+        &self,
+        retention_secs: i64,
+    ) -> Result<u64, sqlx::Error> {
+        let now = chrono::Utc::now();
+        let cutoff = match retention_cutoff(now, retention_secs) {
+            Some(c) => c,
+            None => {
+                warn!(
+                    retention_secs = retention_secs,
+                    "Invalid retention window; skipping partition cleanup"
+                );
+                return Ok(0);
+            }
+        };
+
+        // Find candidate partitions and their newest event timestamp, computed
+        // from the same `events.timestamp` column the cutoff is derived from.
+        let candidates: Vec<(String, Option<DateTime<chrono::Utc>>)> = sqlx::query_as(
+            "SELECT c.relname, MAX(e.timestamp)
+             FROM pg_inherits i
+             JOIN pg_class c ON c.oid = i.inhrelid
+             JOIN pg_class p ON p.oid = i.inhparent
+             LEFT JOIN events e ON e.tableoid = c.oid
+             WHERE p.relname = 'events'
+             GROUP BY c.relname",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut dropped = 0u64;
+        for (partition, newest_ts) in candidates {
+            // Only drop when every event is strictly older than the cutoff.
+            // A partition with no events (newest_ts == None) is left alone to
+            // avoid dropping freshly-created empty partitions.
+            let Some(newest_ts) = newest_ts else {
+                continue;
+            };
+            if !partition_is_expired(newest_ts, cutoff) {
+                continue;
+            }
+
+            // Validate the partition identifier before interpolating it into DDL.
+            if !is_safe_identifier(&partition) {
+                warn!(partition = %partition, "Skipping partition with unsafe identifier");
+                continue;
+            }
+
+            let stmt = format!("DROP TABLE IF EXISTS \"{}\"", partition);
+            sqlx::query(&stmt).execute(&self.pool).await?;
+            dropped += 1;
+            info!(partition = %partition, "Dropped expired events partition");
+        }
+
+        Ok(dropped)
+    }
+
     #[instrument(skip(self), fields(start_ledger = start_ledger))]
     async fn fetch_and_store_events(&self, start_ledger: u64) -> Result<FetchResult, IndexerFetchError> {
         let cycle_start = std::time::Instant::now();
@@ -742,6 +923,10 @@ impl<R: RpcClient> Indexer<R> {
         let start_ledger_for_log = start_ledger;
         // Issue #685: Handle cursor expiry with exponential backoff
         let mut cursor_expiry_backoff = CursorExpiryBackoff::new();
+        // Issue #1723: track the previous page so empty or repeated pages do
+        // not advance the backfill cursor or re-process events.
+        let mut last_page_fingerprint: Option<PageFingerprint> = None;
+        let mut repeated_page_count: u32 = 0;
 
         tracing::debug!(
             start_ledger = start_ledger,
@@ -835,7 +1020,42 @@ impl<R: RpcClient> Indexer<R> {
             let schema_version = result.protocol_version.unwrap_or(1) as i32;
             let next_cursor = result.rpc_cursor.clone();
 
+            // Issue #1723: detect empty and repeated RPC pages before touching
+            // the checkpoint so backfill progress is preserved.
+            let fingerprint = PageFingerprint::from_page(&next_cursor, &result.events);
+            if current_count == 0 {
+                info!(
+                    start_ledger = start_ledger,
+                    cursor = cursor.as_deref().unwrap_or("<none>"),
+                    "RPC returned an empty page; preserving backfill progress"
+                );
+                break;
+            }
+            if last_page_fingerprint.as_ref() == Some(&fingerprint) {
+                repeated_page_count += 1;
+                warn!(
+                    repeated = repeated_page_count,
+                    cursor = cursor.as_deref().unwrap_or("<none>"),
+                    "RPC returned a repeated page; skipping re-processing and backing off"
+                );
+                if repeated_page_count >= 3 {
+                    warn!("Repeated RPC page limit reached; halting backfill cycle");
+                    break;
+                }
+                sleep(Duration::from_millis(self.config.indexer_error_backoff_ms)).await;
+                continue;
+            }
+            repeated_page_count = 0;
+            last_page_fingerprint = Some(fingerprint);
+
             // Store events and checkpoint atomically in one transaction.
+            //
+            // Durability guarantee: the checkpoint (last_cursor and
+            // indexer_state.current_ledger/latest_ledger) is only advanced
+            // after the event writes in this transaction have committed. If
+            // the transaction fails or is rolled back, the checkpoint is left
+            // untouched so the next cycle re-fetches the same page and retries
+            // idempotently (duplicates are absorbed by the unique constraint).
             let mut db_tx = self.pool.begin().await?;
             let db_start = std::time::Instant::now();
             for event in result.events {
@@ -851,6 +1071,23 @@ impl<R: RpcClient> Indexer<R> {
                     metrics::record_out_of_order_events(1);
                     total_skipped_out_of_order += 1;
                     continue;
+                }
+
+                // Issue #1722: validate ledger hash encoding before any
+                // chain-link comparison so malformed hashes are rejected
+                // explicitly rather than silently mismatching.
+                if let Some(ref raw_hash) = event.ledger_hash {
+                    if let Err(e) = normalize_ledger_hash(raw_hash) {
+                        warn!(
+                            event_ledger = event.ledger,
+                            tx_hash = %event.tx_hash,
+                            contract_id = %event.contract_id,
+                            error = %e,
+                            "Invalid ledger hash encoding on incoming event, skipping"
+                        );
+                        total_skipped_validation += 1;
+                        continue;
+                    }
                 }
 
                 // Apply Lua transformation if configured

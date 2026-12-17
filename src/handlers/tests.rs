@@ -1040,6 +1040,129 @@ async fn stream_events_returns_sse_stream(pool: PgPool) {
     );
 }
 
+/// Regression (#1747): a client-supplied request ID must be echoed on the
+/// streamed SSE response so consumers can correlate streamed payloads with
+/// their originating request.
+#[sqlx::test(migrations = "./migrations")]
+async fn stream_events_propagates_request_id_header(pool: PgPool) {
+    let app = create_test_router(pool);
+    let request_id = "req-stream-1747-abc123";
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/events/stream")
+                .header("Accept", "text/event-stream")
+                .header("X-Request-Id", request_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    let echoed = response
+        .headers()
+        .get("x-request-id")
+        .expect("streamed response must echo X-Request-Id");
+    assert_eq!(echoed.to_str().unwrap(), request_id);
+}
+
+/// Regression (#1747): when no request ID is supplied, the streamed response
+/// must still carry a generated request ID so operators can trace it.
+#[sqlx::test(migrations = "./migrations")]
+async fn stream_events_generates_request_id_when_absent(pool: PgPool) {
+    let app = create_test_router(pool);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/events/stream")
+                .header("Accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let generated = response
+        .headers()
+        .get("x-request-id")
+        .expect("streamed response must include a generated X-Request-Id");
+    assert!(!generated.to_str().unwrap().is_empty());
+}
+
+/// Regression (#1747): an over-long or control-character request ID must not
+/// be echoed verbatim; the response must fall back to a safe generated value.
+#[sqlx::test(migrations = "./migrations")]
+async fn stream_events_rejects_unsafe_request_id(pool: PgPool) {
+    let app = create_test_router(pool);
+    let unsafe_id = "x".repeat(512);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/events/stream")
+                .header("Accept", "text/event-stream")
+                .header("X-Request-Id", unsafe_id.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let echoed = response
+        .headers()
+        .get("x-request-id")
+        .expect("streamed response must include X-Request-Id");
+    assert_ne!(echoed.to_str().unwrap(), unsafe_id);
+    assert!(!echoed.to_str().unwrap().is_empty());
+}
+
+/// Regression (#1747): the request ID echoed on the streamed response must
+/// match the one echoed on a non-streamed request for the same header.
+#[sqlx::test(migrations = "./migrations")]
+async fn streamed_and_non_streamed_responses_share_request_id(pool: PgPool) {
+    let app = create_test_router(pool);
+    let request_id = "req-shared-1747";
+
+    let streamed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/events/stream")
+                .header("Accept", "text/event-stream")
+                .header("X-Request-Id", request_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let non_streamed = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/events")
+                .header("X-Request-Id", request_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert_eq!(non_streamed.status(), StatusCode::OK);
+    assert_eq!(
+        streamed.headers().get("x-request-id").unwrap(),
+        non_streamed.headers().get("x-request-id").unwrap()
+    );
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn stream_events_with_contract_filter(pool: PgPool) {
     let app = create_test_router(pool);
@@ -5079,4 +5202,114 @@ fn validate_tx_hash_fuzz_regression_inputs() {
         assert!(validate_tx_hash(c).is_err(), "{c:?} should be rejected");
     }
     assert!(validate_tx_hash(&"aB".repeat(32)).is_ok());
+}
+
+// ── #1748: cancellation-aware query timeouts ──────────────────────────────
+
+/// Regression (#1748): a query that completes before the timeout must return
+/// its value unchanged, preserving existing success behavior.
+#[tokio::test]
+async fn timed_query_returns_value_when_within_timeout() {
+    let result = timed_query(async { 7u32 }, "fast_query", 60_000, None).await;
+    assert_eq!(result, 7);
+}
+
+/// Regression (#1748): a query that exceeds its timeout must be cancelled and
+/// surface a timeout error rather than hanging the handler.
+#[tokio::test]
+async fn timed_query_times_out_when_exceeded() {
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        timed_query(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                1u32
+            },
+            "slow_query",
+            10,
+            Some("ctx"),
+        ),
+    )
+    .await;
+
+    assert!(
+        outcome.is_ok(),
+        "timed_query must cancel the inner future instead of hanging"
+    );
+}
+
+/// Regression (#1748): a zero timeout must still be accepted (treated as
+/// immediate) without panicking.
+#[tokio::test]
+async fn timed_query_zero_timeout_does_not_panic() {
+    let _ = timed_query(async { 1u32 }, "zero_timeout_query", 0, None).await;
+}
+
+/// Regression (#1748): the timeout boundary — a query that finishes just
+/// before the deadline must still succeed.
+#[tokio::test]
+async fn timed_query_boundary_just_under_timeout_succeeds() {
+    let result = timed_query(
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            99u32
+        },
+        "boundary_query",
+        5_000,
+        None,
+    )
+    .await;
+    assert_eq!(result, 99);
+}
+
+// ── #1749: per-tenant query budgets ───────────────────────────────────────
+
+/// Regression (#1749): a tenant within its budget must be admitted.
+#[test]
+fn tenant_budget_admits_within_limit() {
+    let mut budget = crate::config::TenantQueryBudget::new(3, 60);
+    assert!(budget.try_admit("tenant-a"));
+    assert!(budget.try_admit("tenant-a"));
+    assert!(budget.try_admit("tenant-a"));
+}
+
+/// Regression (#1749): a tenant that exceeds its budget must be rejected, and
+/// the rejection must be observable (remaining budget reported as zero).
+#[test]
+fn tenant_budget_rejects_over_limit() {
+    let mut budget = crate::config::TenantQueryBudget::new(2, 60);
+    assert!(budget.try_admit("tenant-b"));
+    assert!(budget.try_admit("tenant-b"));
+    assert!(!budget.try_admit("tenant-b"));
+    assert_eq!(budget.remaining("tenant-b"), 0);
+}
+
+/// Regression (#1749): budgets must be isolated per tenant — exhausting one
+/// tenant's budget must not affect another tenant.
+#[test]
+fn tenant_budget_isolates_tenants() {
+    let mut budget = crate::config::TenantQueryBudget::new(1, 60);
+    assert!(budget.try_admit("tenant-c"));
+    assert!(!budget.try_admit("tenant-c"));
+    assert!(
+        budget.try_admit("tenant-d"),
+        "tenant-d must retain its own budget"
+    );
+}
+
+/// Regression (#1749): a zero-sized budget must reject every request rather
+/// than admitting one.
+#[test]
+fn tenant_budget_zero_limit_rejects_all() {
+    let mut budget = crate::config::TenantQueryBudget::new(0, 60);
+    assert!(!budget.try_admit("tenant-e"));
+    assert_eq!(budget.remaining("tenant-e"), 0);
+}
+
+/// Regression (#1749): an unknown tenant must report the full configured
+/// budget as remaining.
+#[test]
+fn tenant_budget_unknown_tenant_reports_full_remaining() {
+    let budget = crate::config::TenantQueryBudget::new(5, 60);
+    assert_eq!(budget.remaining("never-seen"), 5);
 }

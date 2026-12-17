@@ -366,7 +366,7 @@ After upgrading:
 
 | Name | Type | Default | Required | Feature | Description |
 |------|------|---------|----------|---------|-------------|
-| `RETENTION_DAYS` | integer | `90` | no | — | Days to keep events before automatic pruning. `0` keeps events forever. |
+| `RETENTION_DAYS` | integer | `90` | no | — | Days to keep events before automatic pruning. `0` keeps events forever. Events at or inside the retention boundary are never removed by partition cleanup. |
 | `PRUNING_INTERVAL_HOURS` | integer | `24` | no | — | How often the pruning task runs. |
 | `ARCHIVE_AFTER_DAYS` | integer | `30` | no | — | Age in days after which events are moved to archive storage. |
 | `BLOOM_FILTER_FP_RATE` | float | `0.001` | no | — | False-positive rate of the bloom pre-deduplication filter. |
@@ -375,6 +375,18 @@ After upgrading:
 | `DEDUP_WINDOW_SECS` | integer | `3600` | no | — | Lookback window for content fingerprint deduplication. |
 | `EVENT_COMPRESSION_ENABLED` | bool | `false` | no | — | Gzip-compress `event_data` into `event_data_compressed`. |
 | `EVENT_COMPRESSION_MIGRATION_BATCH_SIZE` | integer | `500` | no | — | Batch size when migrating existing events to compressed storage. |
+
+### Event deduplication across replicas and restarts
+
+Event deduplication is coordinated through the database rather than in-process memory, so it behaves the same whether one indexer replica is running or several are, and whether the process has restarted or not.
+
+- **Persistent fingerprints.** When `ENABLE_CONTENT_DEDUP=true`, a SHA-256 fingerprint of each event's content is recorded in the database alongside the event. Because the fingerprint is persisted, a restart does not reset the deduplication state: an event that was already indexed before the restart is still recognised as a duplicate afterwards.
+- **Replica coordination.** Concurrent indexer replicas (for example during a rolling deploy, or when `ROLE=indexer` is scaled horizontally) all consult and update the same fingerprint store. A duplicate is therefore suppressed even when the original event was written by a different replica, and the suppression is atomic — two replicas racing on the same event cannot both insert it.
+- **Tenant scoping.** Fingerprints are scoped to the tenant that owns the event (`INDEXER_TENANT_ID` in multi-tenant mode). Two tenants indexing byte-identical event content each receive their own copy; deduplication never suppresses an event across tenant boundaries.
+- **Window.** Only events within `DEDUP_WINDOW_SECS` of the current time are considered duplicates. Events older than the window are treated as new, which keeps the fingerprint store bounded and allows legitimate re-emission of identical content after the window has elapsed.
+- **Compatibility.** With `ENABLE_CONTENT_DEDUP=false` (the default) behaviour is unchanged: every event returned by the RPC is inserted. Enabling the flag is safe to do on a running deployment — the first indexer to observe an event records its fingerprint, and any replica that observes the same event afterwards skips it. Disabling the flag stops new fingerprint checks but does not delete fingerprints already stored; they are pruned with the rest of the retention data.
+- **Operational notes.** Deduplication adds one indexed lookup per event, so expect a small increase in write latency when the flag is enabled. Fingerprint rows are subject to the same `RETENTION_DAYS` pruning as events, and the deduplication window should be kept well below the retention period so that pruning never removes a fingerprint that is still needed.
+=======
 
 ## Encryption
 
@@ -389,15 +401,19 @@ After upgrading:
 
 | Name | Type | Default | Required | Feature | Description |
 |------|------|---------|----------|---------|-------------|
-| `WEBHOOK_URL` | url | — | no | — | POST every newly indexed event as JSON to this URL. |
-| `WEBHOOK_SECRET` | secret | — | no | — | HMAC-SHA256 secret. Each delivery carries `X-Signature-256: sha256=<hex>` over the raw body. |
+| `WEBHOOK_URL` | url | — | no | — | POST every newly indexed event as JSON to this URL. Redirects are re-validated against the outbound destination policy and disallowed targets are rejected. |
+| `WEBHOOK_SECRET` | secret | — | no | — | HMAC-SHA256 secret. Each delivery carries `X-Signature-256: sha256=<hex>` computed over the exact request bytes delivered. |
 | `WEBHOOK_CONTRACT_FILTER` | list | — | no | — | Comma-separated contract IDs; only matching events are delivered. Empty delivers all events. |
-| `WEBHOOK_CONTENT_FILTER` | json | — | no | — | JSON content filter such as `{"path":"$.amount","op":"gt","value":"1000000"}`. Invalid filters are logged and ignored. |
+| `WEBHOOK_CONTENT_FILTER` | json | — | no | — | JSON content filter such as `{"path":"$.amount","op":"gt","value":"1000000"}`. Evaluation fails closed: if the filter cannot be parsed or evaluated against an event (malformed JSON, unsupported operator, invalid path, or unexpected value type), the event is **not** delivered and the failure is logged without the filter value or any secrets. |
 | `WEBHOOK_RATE_LIMIT_PER_MINUTE` | integer | — | no | — | Maximum webhook deliveries per minute. Unset or `0` disables. |
 | `WEBHOOK_RATE_LIMIT_PER_HOUR` | integer | — | no | — | Maximum webhook deliveries per hour. Unset or `0` disables. |
 | `WEBHOOK_REQUIRE_HTTPS` | bool | — | no | — | Reject non-HTTPS webhook URLs. Defaults to `true` in staging/production and `false` otherwise. |
 | `WEBHOOK_NOTIFICATION_FORMAT` | string | `raw` | no | — | Payload format: `raw` event JSON, `slack` or `discord`. |
 | `WEBHOOK_MESSAGE_TEMPLATE` | string | — | no | — | Optional message template used to render webhook notifications. |
+
+### Webhook attempt metrics
+
+Webhook delivery attempts are counted with a stable endpoint identity label derived from the configured `WEBHOOK_URL`: the scheme, host and port (with the default port for the scheme made explicit) plus a fixed-length hash of the path. Query strings, userinfo, fragments and any credentials embedded in the URL are never included in the label, so rotating a secret or changing a query parameter does not create a new metric series and secrets never appear in metrics or logs. Two URLs that differ only in query string or credentials share the same endpoint identity; URLs with different hosts, ports or paths do not.
 
 ## Email notifications
 
@@ -515,6 +531,17 @@ After upgrading:
 | `ML_MIN_TRAINING_SAMPLES` | integer | `100` | no | — | Minimum samples required before training. |
 | `ML_CONFIDENCE_THRESHOLD` | float | `0.8` | no | — | Minimum model confidence (0.0–1.0) for a result to be acted on. |
 | `ML_AUTO_RETRAIN` | bool | `true` | no | — | Retrain models automatically on the interval above. |
+
+## SDK retry settings
+
+The JavaScript SDK (`sdk/javascript`) and Python SDK (`sdk/python/soroban_pulse`) validate retry settings **before** any request is sent. Invalid settings raise/reject immediately with a validation error instead of being applied mid-flight:
+
+- `maxRetries` (JS) / `max_retries` (Python) must be a non-negative integer (`0` disables retries). Negative values, non-integers, `NaN`, `Infinity` and non-numeric strings are rejected.
+- `retryDelay` / `retry_delay` (base delay in milliseconds) must be a finite number `>= 0`.
+- `maxRetryDelay` / `max_retry_delay`, when set, must be a finite number `>= retryDelay`; a maximum smaller than the base delay is rejected.
+- `retryBackoffFactor` / `retry_backoff_factor`, when set, must be a finite number `>= 1`.
+
+Validation errors are thrown/rejected synchronously from the client constructor or the first request call, before any network I/O occurs, and the error message names the offending setting without echoing unrelated configuration or credentials.
 
 ## Docker Compose
 
