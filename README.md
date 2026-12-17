@@ -667,14 +667,5 @@ conditions.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-1702 -->
-- #1702: [Fix] Invalidate contract caches after metadata and ABI mutations
-
-<!-- handsoff-issue-1703 -->
-- #1703: [Fix] Report per-row outcomes for partially invalid contract metadata imports
-
-<!-- handsoff-issue-1704 -->
-- #1704: [Fix] Make empty-page pagination metadata match the requested cursor
-
-<!-- handsoff-issue-1705 -->
-- #1705: [Fix] Emit empty time-series buckets consistently for sparse event windows
+<!-- handsoff-issue-1688 -->
+- #1688: [Fix] Make event cursors reject malformed and cross-version tokens
