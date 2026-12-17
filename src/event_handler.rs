@@ -89,7 +89,35 @@ pub enum HandlerResult {
     /// The event has been fully consumed by this stage and should not
     /// propagate further.
     Consumed,
+
+    /// The event was persisted and the write transaction has been committed.
+    ///
+    /// Callers that track durable progress (for example, the indexer advancing
+    /// its checkpoint) must only advance after observing this outcome.  A
+    /// persistence stage that fails to commit must return `Err(AppError)`
+    /// instead of this variant so that checkpoints are never advanced past
+    /// uncommitted writes.
+    Committed(Event),
 }
+
+impl HandlerResult {
+    /// Returns `true` when this outcome confirms that the event write has
+    /// durably committed.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, HandlerResult::Committed(_))
+    }
+
+    /// Returns the event carried by this outcome, if any.
+    ///
+    /// `Skipped` and `Consumed` carry no event and yield `None`.
+    pub fn event(&self) -> Option<&Event> {
+        match self {
+            HandlerResult::Processed(e) | HandlerResult::Committed(e) => Some(e),
+            HandlerResult::Skipped | HandlerResult::Consumed => None,
+        }
+    }
+}
+=======
 
 // ---------------------------------------------------------------------------
 // Core trait
@@ -447,17 +475,28 @@ impl EventHandler for ComposedHandler {
     async fn handle(&self, event: Event) -> Result<HandlerResult, AppError> {
         let mut current = event;
 
+        let mut committed = false;
+
         for handler in &self.handlers {
             match handler.handle(current).await? {
                 HandlerResult::Processed(e) => {
                     current = e;
+                }
+                HandlerResult::Committed(e) => {
+                    current = e;
+                    committed = true;
                 }
                 HandlerResult::Skipped => return Ok(HandlerResult::Skipped),
                 HandlerResult::Consumed => return Ok(HandlerResult::Consumed),
             }
         }
 
-        Ok(HandlerResult::Processed(current))
+        if committed {
+            Ok(HandlerResult::Committed(current))
+        } else {
+            Ok(HandlerResult::Processed(current))
+        }
+=======
     }
 
     fn name(&self) -> &str {
@@ -819,4 +858,115 @@ mod tests {
         let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
         assert!(matches!(result, HandlerResult::Processed(_)));
     }
+
+    // -----------------------------------------------------------------------
+    // Commit-confirmed outcomes
+    // -----------------------------------------------------------------------
+
+    /// A persistence stage that commits successfully.
+    struct CommittingHandler;
+
+    #[async_trait]
+    impl EventHandler for CommittingHandler {
+        async fn handle(&self, event: Event) -> Result<HandlerResult, AppError> {
+            Ok(HandlerResult::Committed(event))
+        }
+
+        fn name(&self) -> &str {
+            "committing"
+        }
+    }
+
+    /// A persistence stage whose write transaction fails to commit.
+    struct FailingCommitHandler;
+
+    #[async_trait]
+    impl EventHandler for FailingCommitHandler {
+        async fn handle(&self, _event: Event) -> Result<HandlerResult, AppError> {
+            Err(AppError::Database(
+                "event write transaction failed to commit".into(),
+            ))
+        }
+
+        fn name(&self) -> &str {
+            "failing_commit"
+        }
+    }
+
+    #[tokio::test]
+    async fn committing_handler_reports_committed_outcome() {
+        let handler = CommittingHandler;
+        let result = handler.handle(make_event(1, "contract")).await.unwrap();
+        assert!(result.is_committed());
+        assert!(matches!(result, HandlerResult::Committed(_)));
+        assert!(result.event().is_some());
+    }
+
+    #[tokio::test]
+    async fn failing_commit_propagates_error_not_processed() {
+        let handler = FailingCommitHandler;
+        let result = handler.handle(make_event(1, "contract")).await;
+        assert!(result.is_err());
+        // A failed commit must never surface as a processed/committed outcome.
+        assert!(result.map(|r| r.is_committed()).unwrap_or(false) == false);
+    }
+
+    #[tokio::test]
+    async fn composed_handler_preserves_committed_outcome() {
+        let h1: Arc<dyn EventHandler> = Arc::new(PassthroughHandler);
+        let h2: Arc<dyn EventHandler> = Arc::new(CommittingHandler);
+        let composed = ComposedHandler::new(vec![h1, h2]);
+        let result = composed.handle(make_event(1, "contract")).await.unwrap();
+        assert!(result.is_committed());
+    }
+
+    #[tokio::test]
+    async fn composed_handler_propagates_commit_failure() {
+        let h1: Arc<dyn EventHandler> = Arc::new(PassthroughHandler);
+        let h2: Arc<dyn EventHandler> = Arc::new(FailingCommitHandler);
+        let composed = ComposedHandler::new(vec![h1, h2]);
+        let result = composed.handle(make_event(1, "contract")).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn pipeline_without_commit_stage_is_not_committed() {
+        let pipeline = HandlerPipeline::new(PassthroughHandler)
+            .filter(|_: &Event| true)
+            .build();
+
+        let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
+        assert!(matches!(result, HandlerResult::Processed(_)));
+        assert!(!result.is_committed());
+    }
+
+    #[tokio::test]
+    async fn pipeline_with_commit_stage_reports_committed() {
+        let pipeline = HandlerPipeline::new(CommittingHandler)
+            .validate(|e: &Event| {
+                if e.ledger > 0 {
+                    Ok(())
+                } else {
+                    Err(AppError::Validation("ledger must be > 0".into()))
+                }
+            })
+            .build();
+
+        let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
+        assert!(result.is_committed());
+    }
+
+    #[tokio::test]
+    async fn pipeline_commit_failure_is_not_recovered_as_committed() {
+        // Recovery that skips must not turn a failed commit into a committed
+        // outcome; the checkpoint must not advance.
+        let pipeline = HandlerPipeline::new(FailingCommitHandler)
+            .recover(|_err| RecoveryAction::Skip)
+            .build();
+
+        let result = pipeline.handle(make_event(1, "contract")).await.unwrap();
+        assert!(matches!(result, HandlerResult::Skipped));
+        assert!(!result.is_committed());
+    }
 }
+=======
