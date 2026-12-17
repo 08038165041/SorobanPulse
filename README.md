@@ -669,3 +669,6 @@ conditions.
 
 <!-- handsoff-issue-1698 -->
 - #1698: [Fix] Escape XML text and attributes in generated event feeds
+
+<!-- handsoff-issue-1699 -->
+- #1699: [Fix] Negotiate NDJSON export content types without accepting ambiguous formats
