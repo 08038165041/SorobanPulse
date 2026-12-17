@@ -123,6 +123,205 @@ fn host_is_private_literal(host: &str) -> bool {
 
 use crate::{metrics, models::SorobanEvent, webhook_template::WebhookTemplate};
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Maximum number of bytes read from a webhook response body (#1733).
+///
+/// Response bodies are only used for diagnostics and DLQ error messages, so
+/// they are bounded to keep a misbehaving receiver from exhausting memory.
+pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 8 * 1024;
+
+/// Default maximum number of concurrent half-open probes allowed through a
+/// webhook circuit breaker (#1731).
+pub const DEFAULT_MAX_HALF_OPEN_PROBES: usize = 1;
+
+/// Minimum delay (seconds) accepted from a `Retry-After` header (#1730).
+pub const MIN_RETRY_AFTER_SECS: u64 = 1;
+/// Maximum delay (seconds) accepted from a `Retry-After` header (#1730).
+pub const MAX_RETRY_AFTER_SECS: u64 = 900;
+
+/// Parse a `Retry-After` header value into a delay in seconds (#1730).
+///
+/// Accepts either delta-seconds (a non-negative integer) or an HTTP-date
+/// (RFC 7231 IMF-fixdate / RFC 850 / asctime). The resulting delay is clamped
+/// to `[MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS]`. Returns `None` when the
+/// value is absent, malformed, negative, or in the past so callers can fall
+/// back to the default backoff. The raw header value is never logged.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Delta-seconds form: reject signs and non-digits.
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = trimmed.parse().ok()?;
+        return Some(Duration::from_secs(
+            secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS),
+        ));
+    }
+
+    // HTTP-date form.
+    let when = httpdate::parse_http_date(trimmed).ok()?;
+    let now = std::time::SystemTime::now();
+    let delta = when.duration_since(now).ok()?;
+    let secs = delta.as_secs();
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(
+        secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS),
+    ))
+}
+
+/// A bounded response body read result (#1733).
+#[derive(Debug, Clone)]
+pub struct BoundedResponseBody {
+    /// Captured body bytes, truncated at the configured limit.
+    pub bytes: Vec<u8>,
+    /// Whether the body exceeded the limit and was truncated.
+    pub truncated: bool,
+}
+
+impl BoundedResponseBody {
+    /// Lossy UTF-8 view of the captured bytes.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+/// Read at most `limit` bytes from a response body, recording truncation
+/// (#1733). Status code and headers remain available on the response before
+/// this is called so retry/circuit-breaker decisions use preserved metadata.
+pub async fn read_bounded_response_body(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> BoundedResponseBody {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit.saturating_sub(bytes.len());
+                if chunk.len() > remaining {
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() >= limit {
+                    // We cannot tell whether more data follows without another
+                    // read; attempt one more chunk to detect truncation.
+                    match resp.chunk().await {
+                        Ok(Some(_)) => truncated = true,
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    BoundedResponseBody { bytes, truncated }
+}
+
+/// Guard that decrements the half-open probe counter on drop, including on
+/// errors or panics (#1731).
+struct HalfOpenProbeGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Webhook circuit breaker with a bounded number of concurrent half-open
+/// probes (#1731).
+#[derive(Debug)]
+pub struct WebhookCircuitBreaker {
+    state: std::sync::Mutex<BreakerState>,
+    in_flight_probes: Arc<AtomicUsize>,
+    max_half_open_probes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+impl WebhookCircuitBreaker {
+    /// Create a breaker with the given failure threshold and probe limit.
+    pub fn new(max_half_open_probes: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(BreakerState::Closed),
+            in_flight_probes: Arc::new(AtomicUsize::new(0)),
+            max_half_open_probes: max_half_open_probes.max(1),
+        }
+    }
+
+    /// Current breaker state.
+    pub fn state(&self) -> BreakerState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Number of half-open probes currently in flight.
+    pub fn in_flight_probes(&self) -> usize {
+        self.in_flight_probes.load(Ordering::SeqCst)
+    }
+
+    /// Transition to the open state.
+    pub fn open(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::Open;
+    }
+
+    /// Transition to the half-open state.
+    pub fn half_open(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::HalfOpen;
+    }
+
+    /// Attempt to acquire a half-open probe slot. Returns `None` when the
+    /// breaker is open or the probe limit is already reached.
+    pub fn try_acquire_probe(&self) -> Option<HalfOpenProbeGuard> {
+        if self.state() != BreakerState::HalfOpen {
+            return None;
+        }
+        loop {
+            let current = self.in_flight_probes.load(Ordering::SeqCst);
+            if current >= self.max_half_open_probes {
+                return None;
+            }
+            if self
+                .in_flight_probes
+                .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some(HalfOpenProbeGuard {
+                    counter: Arc::clone(&self.in_flight_probes),
+                });
+            }
+        }
+    }
+
+    /// Record a probe outcome and drive state transitions.
+    pub fn record_probe_outcome(&self, success: bool) {
+        if success {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::Closed;
+        } else {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = BreakerState::Open;
+        }
+    }
+}
+
+/// Derive a stable, tenant-scoped idempotency key for a DLQ entry (#1732).
+pub fn dlq_idempotency_key(tenant_id: Option<&str>, dlq_id: Uuid) -> String {
+    format!("{}:{}", tenant_id.unwrap_or("global"), dlq_id)
+}
 
 
 /// Transform webhook payload using a template (Issue #678).
@@ -504,13 +703,42 @@ pub async fn deliver_with_retry_policy(
                         );
                         crate::metrics::record_webhook_delivery_success();
                         let status = resp.status().as_u16() as i32;
-                        let body_text = resp.text().await.unwrap_or_default();
-                        (Ok(()), Some(status), body_text)
+                        let bounded =
+                            read_bounded_response_body(resp, MAX_WEBHOOK_RESPONSE_BYTES).await;
+                        if bounded.truncated {
+                            warn!(
+                                url = %url,
+                                status = status,
+                                limit = MAX_WEBHOOK_RESPONSE_BYTES,
+                                "Webhook response body truncated at configured limit"
+                            );
+                        }
+                        (Ok(()), Some(status), bounded.text())
                     }
                     Ok(resp) => {
                         let status = resp.status().as_u16() as i32;
-                        let body_text = resp.text().await.unwrap_or_default();
+                        // Honor Retry-After when present and valid (#1730).
+                        let retry_after = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_retry_after);
+                        let bounded =
+                            read_bounded_response_body(resp, MAX_WEBHOOK_RESPONSE_BYTES).await;
+                        if bounded.truncated {
+                            warn!(
+                                url = %url,
+                                status = status,
+                                limit = MAX_WEBHOOK_RESPONSE_BYTES,
+                                "Webhook response body truncated at configured limit"
+                            );
+                        }
+                        let body_text = bounded.text();
                         let error_msg = format!("HTTP {status}: {body_text}");
+                        if let Some(delay) = retry_after {
+                            // Apply the honored delay before the next attempt.
+                            sleep(delay).await;
+                        }
                         (Err(error_msg), Some(status), body_text)
                     }
                     Err(e) => (Err(format!("Request error: {}", e)), None, String::new()),
@@ -918,16 +1146,23 @@ pub async fn refresh_dlq_depth(pool: &sqlx::PgPool) {
 /// Re-enqueue a single DLQ row into the normal delivery queue and mark it
 /// replayed (Issue #1260). Returns `Ok(false)` if the row does not exist or
 /// has already been replayed.
+///
+/// Replay is idempotent (#1732): the row is atomically claimed via a
+/// conditional `UPDATE ... WHERE replayed_at IS NULL RETURNING` so duplicate
+/// or concurrent replay attempts observe the existing result and do not
+/// re-enqueue delivery.
 pub async fn replay_dlq_entry(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT payload, last_error FROM webhook_dlq \
-         WHERE id = $1 AND replayed_at IS NULL",
+    // Atomically claim the row before doing any work.
+    let claimed = sqlx::query(
+        "UPDATE webhook_dlq SET replayed_at = NOW() \
+         WHERE id = $1 AND replayed_at IS NULL \
+         RETURNING payload, last_error",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?;
 
-    let Some(row) = row else {
+    let Some(row) = claimed else {
         return Ok(false);
     };
 
@@ -951,11 +1186,6 @@ pub async fn replay_dlq_entry(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sql
         chrono::Utc::now(),
     )
     .await;
-
-    sqlx::query("UPDATE webhook_dlq SET replayed_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
 
     refresh_dlq_depth(pool).await;
     Ok(true)
@@ -1260,5 +1490,135 @@ mod tests {
         // Ensure the opt-in env var is not set for this test.
         std::env::remove_var("WEBHOOK_ALLOW_PRIVATE_TARGETS");
         assert!(!private_targets_permitted("http://10.1.2.3/hook"));
+    }
+
+    #[test]
+    fn test_parse_retry_after_delta_seconds() {
+        assert_eq!(parse_retry_after("30"), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn test_parse_retry_after_clamps_bounds() {
+        assert_eq!(
+            parse_retry_after("0"),
+            Some(Duration::from_secs(MIN_RETRY_AFTER_SECS))
+        );
+        assert_eq!(
+            parse_retry_after("999999"),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
+    }
+
+    #[test]
+    fn test_parse_retry_after_rejects_invalid() {
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("-5"), None);
+        assert_eq!(parse_retry_after("abc"), None);
+        assert_eq!(parse_retry_after("12.5"), None);
+    }
+
+    #[test]
+    fn test_parse_retry_after_http_date() {
+        let future = std::time::SystemTime::now() + Duration::from_secs(60);
+        let header = httpdate::fmt_http_date(future);
+        let parsed = parse_retry_after(&header).expect("future HTTP-date should parse");
+        assert!(parsed >= Duration::from_secs(1));
+        assert!(parsed <= Duration::from_secs(MAX_RETRY_AFTER_SECS));
+    }
+
+    #[test]
+    fn test_parse_retry_after_past_http_date_rejected() {
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        let header = httpdate::fmt_http_date(past);
+        assert_eq!(parse_retry_after(&header), None);
+    }
+
+    #[test]
+    fn test_half_open_probe_limit_enforced() {
+        let breaker = WebhookCircuitBreaker::new(2);
+        breaker.half_open();
+        let g1 = breaker.try_acquire_probe().expect("first probe allowed");
+        let g2 = breaker.try_acquire_probe().expect("second probe allowed");
+        assert!(breaker.try_acquire_probe().is_none(), "third probe rejected");
+        assert_eq!(breaker.in_flight_probes(), 2);
+        drop(g1);
+        assert_eq!(breaker.in_flight_probes(), 1);
+        let g3 = breaker.try_acquire_probe().expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
+        assert_eq!(breaker.in_flight_probes(), 0);
+    }
+
+    #[test]
+    fn test_half_open_probe_rejected_when_not_half_open() {
+        let breaker = WebhookCircuitBreaker::new(1);
+        assert!(breaker.try_acquire_probe().is_none());
+        breaker.open();
+        assert!(breaker.try_acquire_probe().is_none());
+    }
+
+    #[test]
+    fn test_half_open_probe_outcome_transitions() {
+        let breaker = WebhookCircuitBreaker::new(1);
+        breaker.half_open();
+        breaker.record_probe_outcome(true);
+        assert_eq!(breaker.state(), BreakerState::Closed);
+        breaker.half_open();
+        breaker.record_probe_outcome(false);
+        assert_eq!(breaker.state(), BreakerState::Open);
+    }
+
+    #[test]
+    fn test_dlq_idempotency_key_is_tenant_scoped() {
+        let id = Uuid::new_v4();
+        assert_eq!(dlq_idempotency_key(Some("t1"), id), format!("t1:{id}"));
+        assert_eq!(dlq_idempotency_key(None, id), format!("global:{id}"));
+        assert_ne!(
+            dlq_idempotency_key(Some("t1"), id),
+            dlq_idempotency_key(Some("t2"), id)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_response_body_under_limit() {
+        let body = "hello";
+        let resp = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .body(body.to_string())
+                .unwrap(),
+        );
+        let bounded = read_bounded_response_body(resp, 16).await;
+        assert!(!bounded.truncated);
+        assert_eq!(bounded.text(), body);
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_response_body_at_limit() {
+        let body = "0123456789";
+        let resp = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .body(body.to_string())
+                .unwrap(),
+        );
+        let bounded = read_bounded_response_body(resp, 10).await;
+        assert!(!bounded.truncated);
+        assert_eq!(bounded.text(), body);
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_response_body_over_limit() {
+        let body = "0123456789abcdef";
+        let resp = reqwest::Response::from(
+            http::Response::builder()
+                .status(500)
+                .body(body.to_string())
+                .unwrap(),
+        );
+        let bounded = read_bounded_response_body(resp, 10).await;
+        assert!(bounded.truncated);
+        assert_eq!(bounded.bytes.len(), 10);
+        assert_eq!(bounded.text(), "0123456789");
     }
 }

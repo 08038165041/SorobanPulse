@@ -61,6 +61,40 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Derives a stable, tenant-scoped idempotency key for dead-letter replay
+/// (Issue #1732).
+///
+/// The key is `HMAC-SHA256(secret, "{tenant_id}\x1f{dead_letter_id}")` rendered
+/// as lowercase hex. Binding the tenant id into the keyed digest guarantees
+/// that two tenants replaying entries with the same dead-letter id never
+/// collide, while the HMAC construction ensures the derived key cannot be used
+/// to recover the secret or to forge keys for other tenants. Neither the
+/// secret nor the raw tenant/entry identifiers are embedded in the output.
+pub fn derive_replay_idempotency_key(
+    secret: &[u8],
+    tenant_id: &str,
+    dead_letter_id: &str,
+) -> String {
+    let mut mac = crate::hmac_util::hmac_sha256(secret);
+    mac.update(tenant_id.as_bytes());
+    mac.update(b"\x1f");
+    mac.update(dead_letter_id.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Returns the signing metadata headers (key id, timestamp, algorithm) without
+/// the signature itself. Useful for bounded response handling and retry
+/// scheduling (Issues #1730, #1731, #1733) where operators need to correlate a
+/// delivery attempt with the signing key that produced it without exposing the
+/// signature material.
+pub fn signing_metadata_headers(signed: &SignedRequest) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert(SIGNATURE_KEY_ID_HEADER.to_string(), signed.key_id.clone());
+    headers.insert(SIGNATURE_TIMESTAMP_HEADER.to_string(), signed.timestamp.to_string());
+    headers.insert(SIGNATURE_ALGORITHM_HEADER.to_string(), signed.algorithm.to_string());
+    headers
+}
+
 /// The computed signature plus the metadata headers a delivery should carry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedRequest {
@@ -297,5 +331,49 @@ mod tests {
         let manager = WebhookKeyManager::new();
         let result = manager.sign(b"payload");
         assert!(matches!(result, Err(SigningError::NoActiveKey)));
+    }
+
+    #[test]
+    fn replay_idempotency_key_is_stable() {
+        let secret = b"replay-secret";
+        let first = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
+        let second = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn replay_idempotency_key_isolates_tenants() {
+        let secret = b"replay-secret";
+        let a = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
+        let b = derive_replay_idempotency_key(secret, "tenant-b", "dl-123");
+        assert_ne!(a, b);
+
+        // Distinct dead-letter entries within the same tenant also differ.
+        let c = derive_replay_idempotency_key(secret, "tenant-a", "dl-124");
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn replay_idempotency_key_does_not_leak_secret_or_identifiers() {
+        let secret = b"super-secret-value";
+        let key = derive_replay_idempotency_key(secret, "tenant-a", "dl-123");
+        assert!(!key.contains("super-secret-value"));
+        assert!(!key.contains("tenant-a"));
+        assert!(!key.contains("dl-123"));
+    }
+
+    #[test]
+    fn signing_metadata_headers_exclude_signature() {
+        let manager = WebhookKeyManager::new();
+        manager.add_key(SigningKey::new("key-1", b"secret".to_vec()));
+        let signed = manager.sign(b"payload").unwrap();
+
+        let metadata = signing_metadata_headers(&signed);
+        assert_eq!(metadata.get(SIGNATURE_KEY_ID_HEADER).unwrap(), "key-1");
+        assert_eq!(metadata.get(SIGNATURE_ALGORITHM_HEADER).unwrap(), "hmac-sha256");
+        assert!(metadata.contains_key(SIGNATURE_TIMESTAMP_HEADER));
+        assert!(!metadata.contains_key(SIGNATURE_HEADER));
     }
 }
