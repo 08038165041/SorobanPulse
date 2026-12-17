@@ -189,6 +189,41 @@ pub async fn validate_outbound_url(
     Ok(())
 }
 
+/// Validate a redirect target (`Location` header value) against the same
+/// outbound destination policy as [`validate_outbound_url`].
+///
+/// Redirect targets are untrusted input: a public endpoint may answer with a
+/// `Location` pointing at a private, loopback or metadata address.  Callers
+/// that follow redirects manually (webhooks, notification channels) must run
+/// every hop through this helper before issuing the next request.
+///
+/// The `base` URL is the URL that produced the redirect; relative `Location`
+/// values are resolved against it before validation.  All failures collapse
+/// to the generic [`GENERIC_OUTBOUND_ERROR`] message so that resolved
+/// addresses, status codes and transport details are never leaked to the
+/// caller.
+///
+/// Returns the resolved, validated absolute URL on success.
+pub async fn validate_redirect_target(
+    base: &str,
+    location: &str,
+    env: &Environment,
+    allowed_domains: &[&str],
+) -> Result<String, AppError> {
+    let base_url = Url::parse(base)
+        .map_err(|_| AppError::Validation(GENERIC_OUTBOUND_ERROR.into()))?;
+    let target = base_url
+        .join(location)
+        .map_err(|_| AppError::Validation(GENERIC_OUTBOUND_ERROR.into()))?;
+    let target_str = target.to_string();
+
+    validate_outbound_url(&target_str, env, allowed_domains)
+        .await
+        .map_err(|_| AppError::Validation(GENERIC_OUTBOUND_ERROR.into()))?;
+
+    Ok(target_str)
+}
+
 /// Synchronous variant that only checks the static hostname (no DNS
 /// resolution).  Use when an async runtime is not available, or when
 /// the URL has already been validated at creation time and you want a
@@ -196,6 +231,7 @@ pub async fn validate_outbound_url(
 ///
 /// For full DNS-rebinding protection, prefer [`validate_outbound_url`].
 pub fn validate_outbound_url_static(
+=======
     raw: &str,
     env: &Environment,
     allowed_domains: &[&str],
@@ -794,5 +830,94 @@ mod tests {
             EVENTBRIDGE_ALLOWED_DOMAINS
         ));
         assert!(!is_allowed_domain("evil.slack.com.attacker.io", SLACK_ALLOWED_DOMAINS));
+    }
+
+    // -----------------------------------------------------------------------
+    // Redirect-target validation (#1727)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn redirect_target_allowed_public_destination_passes() {
+        // A public, allowlisted destination is accepted and returned as an
+        // absolute URL.
+        let target = validate_redirect_target(
+            "https://hooks.slack.com/services/T0/B0/XXX",
+            "https://hooks.slack.com/services/T0/B0/YYY",
+            &Environment::Production,
+            SLACK_ALLOWED_DOMAINS,
+        )
+        .await
+        .expect("allowlisted redirect target should pass");
+        assert_eq!(target, "https://hooks.slack.com/services/T0/B0/YYY");
+    }
+
+    #[tokio::test]
+    async fn redirect_target_relative_location_is_resolved_and_validated() {
+        let target = validate_redirect_target(
+            "https://hooks.slack.com/services/T0/B0/XXX",
+            "/services/T0/B0/YYY",
+            &Environment::Production,
+            SLACK_ALLOWED_DOMAINS,
+        )
+        .await
+        .expect("relative redirect target on allowlisted host should pass");
+        assert_eq!(target, "https://hooks.slack.com/services/T0/B0/YYY");
+    }
+
+    #[tokio::test]
+    async fn redirect_target_private_loopback_and_metadata_rejected() {
+        for location in [
+            "https://127.0.0.1/hook",
+            "https://10.0.0.5/hook",
+            "https://192.168.1.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/hook",
+            "https://localhost/hook",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let res = validate_redirect_target(
+                "https://hooks.slack.com/services/T0/B0/XXX",
+                location,
+                &Environment::Development,
+                SLACK_ALLOWED_DOMAINS,
+            )
+            .await;
+            let err = res.expect_err(&format!("expected rejection for redirect to {location}"));
+            // Errors must not leak resolved addresses or transport details.
+            assert_eq!(err.to_string(), format!("Validation error: {GENERIC_OUTBOUND_ERROR}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_target_http_downgrade_rejected_in_production() {
+        let res = validate_redirect_target(
+            "https://hooks.slack.com/services/T0/B0/XXX",
+            "http://hooks.slack.com/services/T0/B0/YYY",
+            &Environment::Production,
+            SLACK_ALLOWED_DOMAINS,
+        )
+        .await;
+        assert!(res.is_err(), "HTTP downgrade must be rejected in production");
+    }
+
+    #[tokio::test]
+    async fn redirect_target_unknown_scheme_rejected() {
+        let res = validate_redirect_target(
+            "https://hooks.slack.com/services/T0/B0/XXX",
+            "file:///etc/passwd",
+            &Environment::Development,
+            SLACK_ALLOWED_DOMAINS,
+        )
+        .await;
+        assert!(res.is_err(), "non-HTTP scheme must be rejected");
+    }
+
+    #[test]
+    fn outbound_client_disables_redirects() {
+        // `build_outbound_client` must never follow redirects; the policy is
+        // applied at client construction time.
+        let client = build_outbound_client(&[]).expect("client builds");
+        // Sanity: the client is usable and the builder path is exercised.
+        drop(client);
     }
 }

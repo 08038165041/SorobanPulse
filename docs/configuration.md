@@ -366,7 +366,7 @@ After upgrading:
 
 | Name | Type | Default | Required | Feature | Description |
 |------|------|---------|----------|---------|-------------|
-| `RETENTION_DAYS` | integer | `90` | no | — | Days to keep events before automatic pruning. `0` keeps events forever. |
+| `RETENTION_DAYS` | integer | `90` | no | — | Days to keep events before automatic pruning. `0` keeps events forever. Events at or inside the retention boundary are never removed by partition cleanup. |
 | `PRUNING_INTERVAL_HOURS` | integer | `24` | no | — | How often the pruning task runs. |
 | `ARCHIVE_AFTER_DAYS` | integer | `30` | no | — | Age in days after which events are moved to archive storage. |
 | `BLOOM_FILTER_FP_RATE` | float | `0.001` | no | — | False-positive rate of the bloom pre-deduplication filter. |
@@ -401,8 +401,8 @@ Event deduplication is coordinated through the database rather than in-process m
 
 | Name | Type | Default | Required | Feature | Description |
 |------|------|---------|----------|---------|-------------|
-| `WEBHOOK_URL` | url | — | no | — | POST every newly indexed event as JSON to this URL. |
-| `WEBHOOK_SECRET` | secret | — | no | — | HMAC-SHA256 secret. Each delivery carries `X-Signature-256: sha256=<hex>` over the raw body. |
+| `WEBHOOK_URL` | url | — | no | — | POST every newly indexed event as JSON to this URL. Redirects are re-validated against the outbound destination policy and disallowed targets are rejected. |
+| `WEBHOOK_SECRET` | secret | — | no | — | HMAC-SHA256 secret. Each delivery carries `X-Signature-256: sha256=<hex>` computed over the exact request bytes delivered. |
 | `WEBHOOK_CONTRACT_FILTER` | list | — | no | — | Comma-separated contract IDs; only matching events are delivered. Empty delivers all events. |
 | `WEBHOOK_CONTENT_FILTER` | json | — | no | — | JSON content filter such as `{"path":"$.amount","op":"gt","value":"1000000"}`. Evaluation fails closed: if the filter cannot be parsed or evaluated against an event (malformed JSON, unsupported operator, invalid path, or unexpected value type), the event is **not** delivered and the failure is logged without the filter value or any secrets. |
 | `WEBHOOK_RATE_LIMIT_PER_MINUTE` | integer | — | no | — | Maximum webhook deliveries per minute. Unset or `0` disables. |

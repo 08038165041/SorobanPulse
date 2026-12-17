@@ -57,6 +57,33 @@ fn lock_key_for_chain(chain_id: &str) -> i64 {
     (hash as i64) ^ INDEXER_LOCK_KEY
 }
 
+/// Issue #1726: Decide whether a partition whose newest event timestamp is
+/// `newest_event_ts` may be dropped given a retention `cutoff`.
+///
+/// A partition is only eligible for cleanup when **every** event it contains
+/// is strictly older than the retention cutoff. Events exactly at the cutoff
+/// (or newer) are inside the retention boundary and must be retained, so the
+/// comparison is a strict `<` rather than `<=`. This guards against the
+/// off-by-one that would otherwise drop events sitting exactly on the
+/// boundary.
+///
+/// `newest_event_ts` is expected to be computed from the same timestamp
+/// column (`events.timestamp`) that the cutoff is derived from.
+fn partition_is_expired(newest_event_ts: DateTime<chrono::Utc>, cutoff: DateTime<chrono::Utc>) -> bool {
+    newest_event_ts < cutoff
+}
+
+/// Issue #1726: Compute the retention cutoff timestamp from a retention
+/// window expressed in seconds. Returns `None` when the configured window is
+/// malformed (zero or negative), so callers can skip cleanup rather than
+/// dropping partitions based on an invalid cutoff.
+fn retention_cutoff(now: DateTime<chrono::Utc>, retention_secs: i64) -> Option<DateTime<chrono::Utc>> {
+    if retention_secs <= 0 {
+        return None;
+    }
+    Some(now - chrono::Duration::seconds(retention_secs))
+}
+
 #[derive(Debug, thiserror::Error)]
 enum IndexerFetchError {
     #[error("{0}")]
@@ -808,6 +835,71 @@ impl<R: RpcClient> Indexer<R> {
             .await
             .map(|result| result.next_ledger)
             .map_err(|e| e.to_string())
+    }
+
+    /// Issue #1726: Drop partitions whose events are all strictly older than
+    /// the retention cutoff. Partitions that still contain any event at or
+    /// inside the retention boundary are retained.
+    ///
+    /// The cutoff is derived from the same `events.timestamp` column used to
+    /// compute each partition's newest event timestamp, so the comparison is
+    /// consistent. A malformed (zero/negative) retention window is rejected
+    /// and no partitions are dropped.
+    pub async fn cleanup_expired_partitions(
+        &self,
+        retention_secs: i64,
+    ) -> Result<u64, sqlx::Error> {
+        let now = chrono::Utc::now();
+        let cutoff = match retention_cutoff(now, retention_secs) {
+            Some(c) => c,
+            None => {
+                warn!(
+                    retention_secs = retention_secs,
+                    "Invalid retention window; skipping partition cleanup"
+                );
+                return Ok(0);
+            }
+        };
+
+        // Find candidate partitions and their newest event timestamp, computed
+        // from the same `events.timestamp` column the cutoff is derived from.
+        let candidates: Vec<(String, Option<DateTime<chrono::Utc>>)> = sqlx::query_as(
+            "SELECT c.relname, MAX(e.timestamp)
+             FROM pg_inherits i
+             JOIN pg_class c ON c.oid = i.inhrelid
+             JOIN pg_class p ON p.oid = i.inhparent
+             LEFT JOIN events e ON e.tableoid = c.oid
+             WHERE p.relname = 'events'
+             GROUP BY c.relname",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut dropped = 0u64;
+        for (partition, newest_ts) in candidates {
+            // Only drop when every event is strictly older than the cutoff.
+            // A partition with no events (newest_ts == None) is left alone to
+            // avoid dropping freshly-created empty partitions.
+            let Some(newest_ts) = newest_ts else {
+                continue;
+            };
+            if !partition_is_expired(newest_ts, cutoff) {
+                continue;
+            }
+
+            // Validate the partition identifier before interpolating it into DDL.
+            if !is_safe_identifier(&partition) {
+                warn!(partition = %partition, "Skipping partition with unsafe identifier");
+                continue;
+            }
+
+            let stmt = format!("DROP TABLE IF EXISTS \"{}\"", partition);
+            sqlx::query(&stmt).execute(&self.pool).await?;
+            dropped += 1;
+            info!(partition = %partition, "Dropped expired events partition");
+        }
+
+        Ok(dropped)
     }
 
     #[instrument(skip(self), fields(start_ledger = start_ledger))]

@@ -383,6 +383,79 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Retention filter decorator
+// ---------------------------------------------------------------------------
+
+/// Wraps an inner handler with a retention-boundary filter.
+///
+/// Events whose timestamp falls **at or inside** the retention boundary
+/// (`event.timestamp >= cutoff`) are passed to the inner handler.  Only events
+/// strictly older than the cutoff (`event.timestamp < cutoff`) are skipped.
+///
+/// This mirrors the strict boundary semantics used by partition cleanup in
+/// `src/indexer.rs`: an event exactly on the cutoff is retained, never dropped.
+///
+/// ## Usage
+/// ```rust,ignore
+/// let handler = RetentionFilterDecorator::new(inner, cutoff);
+/// ```
+pub struct RetentionFilterDecorator<H>
+where
+    H: EventHandler,
+{
+    inner: H,
+    cutoff: chrono::DateTime<chrono::Utc>,
+    handler_name: String,
+}
+
+impl<H> RetentionFilterDecorator<H>
+where
+    H: EventHandler,
+{
+    /// Create a retention filter wrapping `inner` with the given `cutoff`.
+    ///
+    /// Events with `timestamp >= cutoff` are retained; events with
+    /// `timestamp < cutoff` are skipped.
+    pub fn new(inner: H, cutoff: chrono::DateTime<chrono::Utc>) -> Self {
+        let handler_name = format!("retention({})", inner.name());
+        Self {
+            inner,
+            cutoff,
+            handler_name,
+        }
+    }
+
+    /// Returns `true` when the event is inside the retention boundary.
+    ///
+    /// The boundary is inclusive: an event exactly at `cutoff` is retained.
+    pub fn is_within_retention(&self, event: &Event) -> bool {
+        event.timestamp >= self.cutoff
+    }
+}
+
+#[async_trait]
+impl<H> EventHandler for RetentionFilterDecorator<H>
+where
+    H: EventHandler,
+{
+    async fn handle(&self, event: Event) -> Result<HandlerResult, AppError> {
+        if self.is_within_retention(&event) {
+            self.inner.handle(event).await
+        } else {
+            Ok(HandlerResult::Skipped)
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.handler_name
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some("Skips events strictly older than the retention cutoff; boundary events are retained.")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Validation decorator
 // ---------------------------------------------------------------------------
 
@@ -867,6 +940,71 @@ mod tests {
         let mut bad = make_event(1, "contract");
         bad.tx_hash = "zz".to_string();
         assert!(handler.handle(bad).await.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // RetentionFilterDecorator
+    // -----------------------------------------------------------------------
+
+    fn make_event_at(timestamp: chrono::DateTime<Utc>) -> Event {
+        let mut event = make_event(1, "contract");
+        event.timestamp = timestamp;
+        event
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_event_exactly_on_boundary() {
+        let cutoff = Utc::now();
+        let handler = RetentionFilterDecorator::new(PassthroughHandler, cutoff);
+        let result = handler
+            .handle(make_event_at(cutoff))
+            .await
+            .unwrap();
+        assert!(matches!(result, HandlerResult::Processed(_)));
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_event_inside_boundary() {
+        let cutoff = Utc::now();
+        let handler = RetentionFilterDecorator::new(PassthroughHandler, cutoff);
+        let inside = cutoff + chrono::Duration::seconds(1);
+        let result = handler.handle(make_event_at(inside)).await.unwrap();
+        assert!(matches!(result, HandlerResult::Processed(_)));
+    }
+
+    #[tokio::test]
+    async fn retention_skips_event_strictly_before_boundary() {
+        let cutoff = Utc::now();
+        let handler = RetentionFilterDecorator::new(PassthroughHandler, cutoff);
+        let outside = cutoff - chrono::Duration::nanoseconds(1);
+        let result = handler.handle(make_event_at(outside)).await.unwrap();
+        assert!(matches!(result, HandlerResult::Skipped));
+    }
+
+    #[tokio::test]
+    async fn pipeline_retain_since_boundary_semantics() {
+        let cutoff = Utc::now();
+        let pipeline = HandlerPipeline::new(PassthroughHandler)
+            .retain_since(cutoff)
+            .build();
+
+        // Exactly on the boundary → retained.
+        let on_boundary = pipeline.handle(make_event_at(cutoff)).await.unwrap();
+        assert!(matches!(on_boundary, HandlerResult::Processed(_)));
+
+        // Strictly before the boundary → skipped.
+        let before = pipeline
+            .handle(make_event_at(cutoff - chrono::Duration::seconds(1)))
+            .await
+            .unwrap();
+        assert!(matches!(before, HandlerResult::Skipped));
+
+        // After the boundary → retained.
+        let after = pipeline
+            .handle(make_event_at(cutoff + chrono::Duration::seconds(1)))
+            .await
+            .unwrap();
+        assert!(matches!(after, HandlerResult::Processed(_)));
     }
 }
 =======

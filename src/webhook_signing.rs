@@ -170,6 +170,13 @@ impl WebhookKeyManager {
 
     /// Sign a payload with the current active key, producing signature +
     /// metadata headers to attach to the outgoing webhook request.
+    ///
+    /// `payload` MUST be the exact byte buffer that is transmitted on the
+    /// wire (i.e. the serialized request body after any transformation such
+    /// as compression or re-serialization). Signing a different buffer than
+    /// the one delivered to subscribers makes the signature unverifiable.
+    /// Use [`Self::sign_request_bytes`] when you have the final body buffer
+    /// to make this contract explicit.
     pub fn sign(&self, payload: &[u8]) -> Result<SignedRequest, SigningError> {
         let key = self.active_key().ok_or(SigningError::NoActiveKey)?;
         let timestamp = now_secs();
@@ -186,6 +193,13 @@ impl WebhookKeyManager {
             timestamp,
             algorithm: "hmac-sha256",
         })
+    }
+
+    /// Sign the exact request body bytes that will be delivered to
+    /// subscribers. This is a thin, explicit wrapper around [`Self::sign`]
+    /// that documents the contract: the signature covers precisely `body`.
+    pub fn sign_request_bytes(&self, body: &[u8]) -> Result<SignedRequest, SigningError> {
+        self.sign(body)
     }
 
     /// Verify an inbound/replayed signature against the known key set,
@@ -227,6 +241,9 @@ impl WebhookKeyManager {
 /// Computes `HMAC-SHA256(secret, "{timestamp}.{payload}")` as a lowercase hex digest.
 /// Binding the timestamp into the signed material (rather than sending it
 /// unsigned alongside) prevents tampering with the timestamp to bypass skew checks.
+///
+/// `payload` must be the exact bytes transmitted to the subscriber; no
+/// normalization or re-serialization is performed here.
 fn compute_signature(secret: &[u8], timestamp: u64, payload: &[u8]) -> String {
     let mut mac = crate::hmac_util::hmac_sha256(secret);
     mac.update(timestamp.to_string().as_bytes());
