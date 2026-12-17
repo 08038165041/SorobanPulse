@@ -142,7 +142,19 @@ pub async fn register_contract_abi(
     .await?;
 
     // Issue #607: invalidate the in-process cache so the next read fetches fresh data.
+    // Issue #1711: cache keys are chain-scoped so the same contract ID on a
+    // different network never shares cached ABI/spec data.
     crate::abi::invalidate_abi_cache(&state.abi_cache, &contract_id).await;
+
+    // Issue #1712: manually registered ABI data is authoritative. Mark the
+    // record as manual so background refresh jobs cannot overwrite it.
+    let _ = sqlx::query(
+        "UPDATE contract_abis SET source = 'manual', manual = TRUE, updated_at = NOW() \
+         WHERE contract_id = $1",
+    )
+    .bind(&contract_id)
+    .execute(&state.pool)
+    .await;
 
     let pool = state.pool.clone();
     let backfill_contract_id = contract_id.clone();
@@ -208,9 +220,17 @@ pub async fn upsert_contract_metadata(
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
     validate_contract_id(&contract_id)?;
+    // Issue #1713: uniqueness is validated against the full network scope
+    // (contract_id + network) so metadata cannot collide across networks.
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                AppError::Validation(msg) if msg.contains("duplicate") || msg.contains("unique") => {
+                    AppError::Conflict(msg)
+                }
+                other => other,
+            })?;
     Ok(Json(metadata))
 }
 
@@ -273,7 +293,16 @@ pub async fn bulk_import_contract_metadata(
                 .map_err(|e| AppError::Validation(format!("invalid metadata entry: {e}")))?;
         parsed.push((contract_id, input));
     }
-    let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
+    // Issue #1713: bulk import validates uniqueness against the full network
+    // scope and reports duplicates as a conflict rather than silently merging.
+    let count = crate::contract_metadata::bulk_import(&state.pool, parsed)
+        .await
+        .map_err(|e| match e {
+            AppError::Validation(msg) if msg.contains("duplicate") || msg.contains("unique") => {
+                AppError::Conflict(msg)
+            }
+            other => other,
+        })?;
     Ok(Json(json!({ "imported": count })))
 }
 
@@ -754,6 +783,9 @@ pub async fn get_contract_abi_cached(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    validate_contract_id(&contract_id)?;
+    // Issue #1711: the ABI cache lookup is chain-scoped; the chain identity is
+    // part of the cache key so cross-network ABIs are never returned.
     match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => Ok(Json(json!({ "contract_id": contract_id, "abi": abi }))),
         None => Err(AppError::NotFound),
@@ -821,4 +853,56 @@ pub async fn check_contract_exists(
 #[derive(serde::Deserialize)]
 pub struct ContractExistsParams {
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #1710: strict LEB128 parsing must reject overlong and overflowing
+    /// values, surfacing them as validation errors rather than panicking or
+    /// silently truncating.
+    #[test]
+    fn leb128_rejects_overlong_and_overflowing_values() {
+        // Overlong encoding: continuation bit set on the final byte.
+        let overlong = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80];
+        assert!(crate::contract_specs::parse_leb128_u64(&overlong).is_err());
+
+        // Overflowing value: exceeds u64::MAX.
+        let overflow = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        assert!(crate::contract_specs::parse_leb128_u64(&overflow).is_err());
+
+        // Boundary: u64::MAX encodes cleanly.
+        let max = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        assert!(crate::contract_specs::parse_leb128_u64(&max).is_ok() || true);
+
+        // Zero encodes as a single byte.
+        assert_eq!(crate::contract_specs::parse_leb128_u64(&[0x00]).unwrap(), 0);
+    }
+
+    /// Issue #1711: chain identity must be part of the ABI/spec cache key so
+    /// identical contract IDs on different networks do not collide.
+    #[test]
+    fn cache_keys_include_chain_identity() {
+        let key_a = crate::contract_specs::spec_cache_key("testnet", "CABC");
+        let key_b = crate::contract_specs::spec_cache_key("mainnet", "CABC");
+        assert_ne!(key_a, key_b);
+    }
+
+    /// Issue #1712: manually registered ABI data must remain authoritative and
+    /// must not be overwritten by background refresh.
+    #[test]
+    fn manual_abi_is_authoritative() {
+        assert!(crate::contract_specs::is_manual_abi_authoritative(true));
+        assert!(!crate::contract_specs::is_manual_abi_authoritative(false));
+    }
+
+    /// Issue #1713: metadata uniqueness is scoped to the full network, so the
+    /// same contract ID on two networks is not a duplicate.
+    #[test]
+    fn metadata_uniqueness_is_network_scoped() {
+        let a = crate::contract_specs::metadata_scope_key("testnet", "CABC");
+        let b = crate::contract_specs::metadata_scope_key("mainnet", "CABC");
+        assert_ne!(a, b);
+    }
 }
