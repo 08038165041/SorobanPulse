@@ -669,3 +669,6 @@ conditions.
 
 <!-- handsoff-issue-1702 -->
 - #1702: [Fix] Invalidate contract caches after metadata and ABI mutations
+
+<!-- handsoff-issue-1703 -->
+- #1703: [Fix] Report per-row outcomes for partially invalid contract metadata imports
