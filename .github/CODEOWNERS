@@ -1,57 +1,56 @@
-# Code owners for Soroban Pulse.
-# Keep this file in sync with MAINTAINERS.md — see GOVERNANCE.md.
-# Later rules take precedence over earlier ones.
+# CODEOWNERS for Soroban Pulse
+# Ownership mirrors MAINTAINERS.md. When you change MAINTAINERS.md, update this file in the same PR.
+# See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
 
-# Default owners for everything not matched below
-*                               @Soroban-Pulse/maintainers
+# Default owner for anything not listed below
+* @Soroban-Pulse/maintainers
 
-# Backend: indexer, API, database
-/src/                           @Soroban-Pulse/backend
-/migrations/                    @Soroban-Pulse/backend
-/.sqlx/                         @Soroban-Pulse/backend
-/benches/                       @Soroban-Pulse/backend
-/tests/                         @Soroban-Pulse/backend
-/Cargo.toml                     @Soroban-Pulse/backend
-/Cargo.lock                     @Soroban-Pulse/backend
+# --- Security-sensitive paths (mandatory security-owner review) ---
+# Auth middleware
+/src/**/auth* @Soroban-Pulse/security
+/src/**/middleware/auth* @Soroban-Pulse/security
+# Outbound networking
+/src/**/net/outbound.rs @Soroban-Pulse/security
+# Lua transform
+/src/**/lua_transform.rs @Soroban-Pulse/security
+# Email tokens
+/src/**/email_token.rs @Soroban-Pulse/security
+# Integration secrets
+/src/**/integration_secrets.rs @Soroban-Pulse/security
+# Security policy and dependency policy
+/SECURITY.md @Soroban-Pulse/security
+/deny.toml @Soroban-Pulse/security
 
-# Security-sensitive code and policy
-/src/encryption.rs              @Soroban-Pulse/security @Soroban-Pulse/backend
-/src/reencrypt.rs               @Soroban-Pulse/security @Soroban-Pulse/backend
-/src/crypto/                    @Soroban-Pulse/security @Soroban-Pulse/backend
-/src/zero_trust.rs              @Soroban-Pulse/security @Soroban-Pulse/backend
-/tests/security/                @Soroban-Pulse/security
-/deny.toml                      @Soroban-Pulse/security
-/.gitleaks.toml                 @Soroban-Pulse/security
+# --- CI / workflows ---
+/.github/workflows/ @Soroban-Pulse/security @Soroban-Pulse/maintainers
+/.github/CODEOWNERS @Soroban-Pulse/maintainers
 
-# SDKs and client tooling
-/sdk/                           @Soroban-Pulse/sdk
-/packages/                      @Soroban-Pulse/sdk
-/cli/                           @Soroban-Pulse/sdk
-/vscode-extension/              @Soroban-Pulse/sdk
-/openapi.json                   @Soroban-Pulse/sdk @Soroban-Pulse/backend
+# --- Backend ---
+/src/ @Soroban-Pulse/backend
+/migrations/ @Soroban-Pulse/backend
 
-# Frontend
-/dashboard/                     @Soroban-Pulse/frontend
-/frontend/                      @Soroban-Pulse/frontend
-/web/                           @Soroban-Pulse/frontend
+# --- Frontend / Web ---
+/web/ @Soroban-Pulse/frontend
+/dashboard/ @Soroban-Pulse/frontend
+/frontend/ @Soroban-Pulse/frontend
+/design/ @Soroban-Pulse/frontend
 
-# Infrastructure and CI
-/.github/workflows/             @Soroban-Pulse/infra
-/Dockerfile                     @Soroban-Pulse/infra
-/docker-compose*.yml            @Soroban-Pulse/infra
-/helm/                          @Soroban-Pulse/infra
-/k8s/                           @Soroban-Pulse/infra
-/terraform/                     @Soroban-Pulse/infra
-/gitops/                        @Soroban-Pulse/infra
+# --- SDKs and clients ---
+/sdk/ @Soroban-Pulse/sdk
+/cli/ @Soroban-Pulse/sdk
+/vscode-extension/ @Soroban-Pulse/sdk
 
-# Documentation
-/docs/                          @Soroban-Pulse/docs
-*.md                            @Soroban-Pulse/docs
+# --- Infrastructure / deployment ---
+/helm/ @Soroban-Pulse/infra
+/k8s/ @Soroban-Pulse/infra
+/terraform/ @Soroban-Pulse/infra
+/gitops/ @Soroban-Pulse/infra
+/edge/ @Soroban-Pulse/infra
 
-# Governance, policy and legal (after *.md so these win)
-/SECURITY.md                    @Soroban-Pulse/security @Soroban-Pulse/maintainers
-/LICENSE                        @Soroban-Pulse/maintainers
-/CODE_OF_CONDUCT.md             @Soroban-Pulse/maintainers
-/GOVERNANCE.md                  @Soroban-Pulse/maintainers
-/MAINTAINERS.md                 @Soroban-Pulse/maintainers
-/.github/CODEOWNERS             @Soroban-Pulse/maintainers
+# --- Fuzzing and training ---
+/fuzz/ @Soroban-Pulse/security
+/training/ @Soroban-Pulse/backend
+
+# --- Documentation ---
+/docs/ @Soroban-Pulse/docs
+/*.md @Soroban-Pulse/docs

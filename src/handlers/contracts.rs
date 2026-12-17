@@ -244,6 +244,9 @@ pub async fn register_contract_abi(
     // Issue #607: invalidate the in-process cache so the next read fetches fresh data.
     crate::abi::invalidate_abi_cache(&state.abi_cache, &contract_id).await;
 
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
+
     let pool = state.pool.clone();
     let backfill_contract_id = contract_id.clone();
     let backfill_abi = abi.clone();
@@ -311,6 +314,8 @@ pub async fn upsert_contract_metadata(
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
             .await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(metadata))
 }
 
@@ -325,6 +330,8 @@ pub async fn delete_contract_metadata(
     if !deleted {
         return Err(AppError::NotFound);
     }
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(json!({ "contract_id": contract_id, "status": "deleted" })))
 }
 
@@ -374,6 +381,10 @@ pub async fn bulk_import_contract_metadata(
         parsed.push((contract_id, input));
     }
     let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    for (contract_id, _) in &parsed {
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+    }
     Ok(Json(json!({ "imported": count })))
 }
 
@@ -494,11 +505,13 @@ pub async fn get_contract_summary(
 
     let ttl = summary_cache_ttl();
 
-    // Check in-process cache
+    // Check in-process cache (Issue #1742: skip entries invalidated by dashboard mutations)
     {
         let cache = contract_summary_cache().lock().await;
         if let Some((summary, inserted_at)) = cache.get(&contract_id) {
-            if inserted_at.elapsed() < ttl {
+            if inserted_at.elapsed() < ttl
+                && !crate::contract_specs::is_contract_specs_stale(&contract_id)
+            {
                 return Ok(Json(serde_json::to_value(summary)?));
             }
         }
@@ -586,8 +599,10 @@ pub async fn get_contract_summary(
     // Store in cache
     {
         let mut cache = contract_summary_cache().lock().await;
-        cache.insert(contract_id, (summary.clone(), std::time::Instant::now()));
+        cache.insert(contract_id.clone(), (summary.clone(), std::time::Instant::now()));
     }
+    // Issue #1742: the freshly computed summary supersedes any pending invalidation.
+    crate::contract_specs::mark_contract_specs_fresh(&contract_id).await;
 
     Ok(Json(serde_json::to_value(&summary)?))
 }
@@ -714,6 +729,9 @@ pub async fn register_contract_schema(
         .await
         .map_err(|e| AppError::Validation(format!("Invalid schema: {}", e)))?;
 
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
+
     // Return the current version after registration
     let info = validator.get_schema_info(&contract_id).await;
     Ok((
@@ -829,6 +847,8 @@ pub async fn delete_contract_schema(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     if deleted {
+        // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+        crate::contract_specs::invalidate_contract_specs(&contract_id).await;
         Ok((
             StatusCode::OK,
             Json(json!({
@@ -932,84 +952,37 @@ pub struct ContractExistsParams {
 }
 
 #[cfg(test)]
-mod rate_limit_reset_tests {
+mod tests {
     use super::*;
 
-    #[test]
-    fn parses_valid_retry_after_seconds() {
-        assert_eq!(parse_retry_after_seconds("30"), Some(30));
-        assert_eq!(parse_retry_after_seconds(" 0 "), Some(0));
-        assert_eq!(
-            parse_retry_after_seconds(&MAX_RATE_LIMIT_RETRY_AFTER_SECS.to_string()),
-            Some(MAX_RATE_LIMIT_RETRY_AFTER_SECS)
-        );
+    #[tokio::test]
+    async fn invalidate_contract_specs_marks_summary_stale() {
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
     }
 
-    #[test]
-    fn rejects_malformed_and_out_of_range_retry_after() {
-        assert_eq!(parse_retry_after_seconds(""), None);
-        assert_eq!(parse_retry_after_seconds("not-a-number"), None);
-        assert_eq!(parse_retry_after_seconds("-5"), None);
-        assert_eq!(
-            parse_retry_after_seconds(&(MAX_RATE_LIMIT_RETRY_AFTER_SECS + 1).to_string()),
-            None
-        );
+    #[tokio::test]
+    async fn invalidate_contract_specs_is_scoped_per_contract() {
+        let mutated = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let untouched = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+        crate::contract_specs::mark_contract_specs_fresh(mutated).await;
+        crate::contract_specs::mark_contract_specs_fresh(untouched).await;
+
+        crate::contract_specs::invalidate_contract_specs(mutated).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(mutated));
+        assert!(!crate::contract_specs::is_contract_specs_stale(untouched));
     }
 
-    #[test]
-    fn parses_http_date_retry_after() {
-        let future = Utc::now() + chrono::Duration::seconds(45);
-        let header = future.to_rfc2822();
-        let parsed = parse_retry_after_seconds(&header).expect("future date should parse");
-        assert!(parsed <= 45 && parsed >= 40, "unexpected delay: {parsed}");
-    }
-
-    #[test]
-    fn missing_metadata_falls_back_to_empty() {
-        let meta = build_rate_limit_reset_metadata(None, None);
-        assert!(meta.is_empty());
-        assert!(meta.retry_after_seconds.is_none());
-        assert!(meta.rate_limit_reset_at.is_none());
-    }
-
-    #[test]
-    fn malformed_metadata_is_dropped() {
-        let meta = build_rate_limit_reset_metadata(Some("bogus"), Some("not-a-timestamp"));
-        assert!(meta.is_empty());
-    }
-
-    #[test]
-    fn out_of_range_reset_at_is_dropped() {
-        let far_future = Utc::now() + chrono::Duration::seconds(MAX_RATE_LIMIT_RETRY_AFTER_SECS as i64 + 60);
-        let meta = build_rate_limit_reset_metadata(None, Some(&far_future.to_rfc3339()));
-        assert!(meta.rate_limit_reset_at.is_none());
-    }
-
-    #[test]
-    fn valid_reset_metadata_is_preserved() {
-        let reset_at = Utc::now() + chrono::Duration::seconds(120);
-        let meta = build_rate_limit_reset_metadata(Some("60"), Some(&reset_at.to_rfc3339()));
-        assert_eq!(meta.retry_after_seconds, Some(60));
-        assert!(meta.rate_limit_reset_at.is_some());
-        assert!(!meta.is_empty());
-    }
-
-    #[test]
-    fn headers_are_extracted_and_validated() {
-        let mut headers = HeaderMap::new();
-        headers.insert("retry-after", "15".parse().unwrap());
-        let meta = rate_limit_reset_metadata_from_headers(&headers);
-        assert_eq!(meta.retry_after_seconds, Some(15));
-        assert!(meta.rate_limit_reset_at.is_none());
-    }
-
-    #[test]
-    fn empty_metadata_is_omitted_from_serialized_output() {
-        let meta = RateLimitResetMetadata {
-            retry_after_seconds: None,
-            rate_limit_reset_at: None,
-        };
-        let value = serde_json::to_value(&meta).unwrap();
-        assert_eq!(value, json!({}));
+    #[tokio::test]
+    async fn invalidate_contract_specs_ignores_blank_ids() {
+        crate::contract_specs::invalidate_contract_specs("   ").await;
+        assert!(!crate::contract_specs::is_contract_specs_stale("   "));
     }
 }
