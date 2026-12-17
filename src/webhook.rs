@@ -561,6 +561,33 @@ pub async fn deliver_with_retry_policy(
 
     match result {
         Ok(()) => {
+            // Persist the idempotency record *before* acknowledging the queue
+            // work (Issue #1734). If persistence fails we must not acknowledge
+            // the delivery so that the queue item can be retried; otherwise a
+            // crash between delivery and persistence would allow the same
+            // event to be delivered twice.
+            if let Some(pool) = pool {
+                let idempotency_key = idempotency_key_for(&event, &url);
+                if let Err(e) = persist_idempotency_record(
+                    pool,
+                    &idempotency_key,
+                    &event,
+                    &url,
+                    &signature_headers.delivery_id,
+                )
+                .await
+                {
+                    error!(
+                        url = %url,
+                        contract_id = %event.contract_id,
+                        error = %e,
+                        "Failed to persist webhook idempotency state; not acknowledging queue work"
+                    );
+                    metrics::record_webhook_failure();
+                    return;
+                }
+            }
+
             if let Some(pool) = pool {
                 record_endpoint_success(pool, &url).await;
             }
@@ -624,6 +651,49 @@ pub async fn deliver_with_retry_policy(
             metrics::record_webhook_failure();
         }
     }
+}
+
+/// Compute the deterministic idempotency key for a webhook delivery.
+///
+/// The key is scoped to the tenant (when present), the target URL, the
+/// contract and the transaction hash so that redeliveries of the same event
+/// to the same endpoint collapse onto a single idempotency record while
+/// distinct tenants never share state (Issue #1734).
+pub fn idempotency_key_for(event: &SorobanEvent, url: &str) -> String {
+    let tenant = event.tenant_id.as_deref().unwrap_or("global");
+    format!(
+        "{}:{}:{}:{}",
+        tenant, url, event.contract_id, event.tx_hash
+    )
+}
+
+/// Durably persist the webhook idempotency record for a delivery.
+///
+/// This must succeed before the queue item is acknowledged (Issue #1734).
+/// Duplicate keys are treated as success (the delivery was already recorded)
+/// so that concurrent or replayed deliveries remain idempotent.
+pub async fn persist_idempotency_record(
+    pool: &sqlx::PgPool,
+    idempotency_key: &str,
+    event: &SorobanEvent,
+    url: &str,
+    delivery_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO webhook_idempotency \
+         (idempotency_key, tenant_id, url, contract_id, tx_hash, delivery_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NOW()) \
+         ON CONFLICT (idempotency_key) DO NOTHING",
+    )
+    .bind(idempotency_key)
+    .bind(&event.tenant_id)
+    .bind(url)
+    .bind(&event.contract_id)
+    .bind(&event.tx_hash)
+    .bind(delivery_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn endpoint_rate_limited(
@@ -1260,5 +1330,38 @@ mod tests {
         // Ensure the opt-in env var is not set for this test.
         std::env::remove_var("WEBHOOK_ALLOW_PRIVATE_TARGETS");
         assert!(!private_targets_permitted("http://10.1.2.3/hook"));
+    }
+
+    #[test]
+    fn test_idempotency_key_is_deterministic_for_same_event_and_url() {
+        let event = mock_event("C1");
+        let key_a = idempotency_key_for(&event, "https://hooks.example.com/a");
+        let key_b = idempotency_key_for(&event, "https://hooks.example.com/a");
+        assert_eq!(key_a, key_b);
+    }
+
+    #[test]
+    fn test_idempotency_key_differs_across_urls_and_tenants() {
+        let event = mock_event("C1");
+        let base = idempotency_key_for(&event, "https://hooks.example.com/a");
+        let other_url = idempotency_key_for(&event, "https://hooks.example.com/b");
+        assert_ne!(base, other_url);
+
+        let mut tenant_event = mock_event("C1");
+        tenant_event.tenant_id = Some("tenant-1".to_string());
+        let tenant_key = idempotency_key_for(&tenant_event, "https://hooks.example.com/a");
+        assert_ne!(base, tenant_key);
+        assert!(tenant_key.starts_with("tenant-1:"));
+    }
+
+    #[test]
+    fn test_idempotency_key_differs_across_tx_hashes() {
+        let event_a = mock_event("C1");
+        let mut event_b = mock_event("C1");
+        event_b.tx_hash = "def456".to_string();
+        assert_ne!(
+            idempotency_key_for(&event_a, "https://hooks.example.com/a"),
+            idempotency_key_for(&event_b, "https://hooks.example.com/a")
+        );
     }
 }

@@ -9,6 +9,106 @@ pub(super) fn contracts_cache() -> &'static Mutex<Option<CacheEntry>> {
     CONTRACTS_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Maximum accepted `Retry-After` delay (in seconds) when honoring server
+/// rate-limit reset metadata. Anything larger is treated as untrusted and
+/// ignored so SDK retry consumers fall back to their own backoff schedule.
+pub const MAX_RATE_LIMIT_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// Validated rate-limit reset metadata surfaced to SDK retry consumers.
+///
+/// Both fields are optional: when the server does not advertise reset
+/// metadata (or advertises malformed/out-of-range values) they are omitted so
+/// consumers fall back to their default retry policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct RateLimitResetMetadata {
+    /// Delay in seconds before the next request should be attempted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    /// Absolute UTC timestamp at which the rate-limit window resets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reset_at: Option<DateTime<Utc>>,
+}
+
+impl RateLimitResetMetadata {
+    /// Returns `true` when no usable reset metadata is available.
+    pub fn is_empty(&self) -> bool {
+        self.retry_after_seconds.is_none() && self.rate_limit_reset_at.is_none()
+    }
+}
+
+/// Parse an untrusted `Retry-After` header value into a bounded delay in seconds.
+///
+/// Accepts either a non-negative integer number of seconds or an HTTP-date.
+/// Values that are malformed, negative, or exceed [`MAX_RATE_LIMIT_RETRY_AFTER_SECS`]
+/// are rejected (returning `None`) rather than propagated to SDK consumers.
+pub fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs <= MAX_RATE_LIMIT_RETRY_AFTER_SECS).then_some(secs);
+    }
+    // HTTP-date form (RFC 7231 IMF-fixdate).
+    let reset_at = DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))?;
+    let delta = reset_at.signed_duration_since(Utc::now());
+    if delta <= chrono::Duration::zero() {
+        return Some(0);
+    }
+    let secs = delta.num_seconds();
+    if secs < 0 || secs as u64 > MAX_RATE_LIMIT_RETRY_AFTER_SECS {
+        return None;
+    }
+    Some(secs as u64)
+}
+
+/// Build validated rate-limit reset metadata from optional untrusted header values.
+///
+/// `retry_after` is parsed with [`parse_retry_after_seconds`]; `reset_at` is
+/// parsed as an RFC 3339 timestamp and only retained when it is in the future
+/// and within [`MAX_RATE_LIMIT_RETRY_AFTER_SECS`]. Malformed or out-of-range
+/// inputs are dropped silently (never logged with raw values) so callers fall
+/// back to default retry behavior.
+pub fn build_rate_limit_reset_metadata(
+    retry_after: Option<&str>,
+    reset_at: Option<&str>,
+) -> RateLimitResetMetadata {
+    let retry_after_seconds = retry_after.and_then(parse_retry_after_seconds);
+
+    let rate_limit_reset_at = reset_at.and_then(|raw| {
+        let parsed = DateTime::parse_from_rfc3339(raw.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))?;
+        let delta = parsed.signed_duration_since(Utc::now());
+        if delta <= chrono::Duration::zero() {
+            return None;
+        }
+        if delta.num_seconds() as u64 > MAX_RATE_LIMIT_RETRY_AFTER_SECS {
+            return None;
+        }
+        Some(parsed)
+    });
+
+    RateLimitResetMetadata {
+        retry_after_seconds,
+        rate_limit_reset_at,
+    }
+}
+
+/// Extract rate-limit reset metadata from request headers, if present.
+pub fn rate_limit_reset_metadata_from_headers(headers: &HeaderMap) -> RateLimitResetMetadata {
+    let retry_after = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok());
+    let reset_at = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok());
+    build_rate_limit_reset_metadata(retry_after, reset_at)
+}
+=======
+
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct ContractHistoryParams {
     pub bucket: Option<String>,
@@ -145,7 +245,12 @@ pub async fn register_contract_abi(
     .await?;
 
     // Issue #607: invalidate the in-process cache so the next read fetches fresh data.
+    // Issue #1711: cache keys are chain-scoped so the same contract ID on a
+    // different network never shares cached ABI/spec data.
     crate::abi::invalidate_abi_cache(&state.abi_cache, &contract_id).await;
+
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
 
     let pool = state.pool.clone();
     let backfill_contract_id = contract_id.clone();
@@ -211,9 +316,13 @@ pub async fn upsert_contract_metadata(
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
     validate_contract_id(&contract_id)?;
+    // Issue #1713: uniqueness is validated against the full network scope
+    // (contract_id + network) so metadata cannot collide across networks.
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
             .await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(metadata))
 }
 
@@ -228,6 +337,8 @@ pub async fn delete_contract_metadata(
     if !deleted {
         return Err(AppError::NotFound);
     }
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(json!({ "contract_id": contract_id, "status": "deleted" })))
 }
 
@@ -277,6 +388,10 @@ pub async fn bulk_import_contract_metadata(
         parsed.push((contract_id, input));
     }
     let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    for (contract_id, _) in &parsed {
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+    }
     Ok(Json(json!({ "imported": count })))
 }
 
@@ -299,6 +414,7 @@ pub async fn bulk_import_contract_metadata(
 pub async fn get_contracts(
     State(state): State<AppState>,
     Query(params): Query<PaginationParams>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     let limit = params.limit();
     let offset = params.offset();
@@ -337,12 +453,19 @@ pub async fn get_contracts(
     )
     .await?;
 
-    let result = json!({
+    let mut result = json!({
         "data": rows,
         "total": total,
         "page": params.page.unwrap_or(1),
         "limit": limit,
     });
+
+    // Issue #1740: surface validated rate-limit reset metadata so SDK retry
+    // consumers can compute delays without parsing raw headers themselves.
+    let reset_metadata = rate_limit_reset_metadata_from_headers(&headers);
+    if !reset_metadata.is_empty() {
+        result["rate_limit"] = serde_json::to_value(&reset_metadata)?;
+    }
 
     Ok(Json(result))
 }
@@ -393,11 +516,13 @@ pub async fn get_contract_summary(
 
     let ttl = summary_cache_ttl();
 
-    // Check in-process cache
+    // Check in-process cache (Issue #1742: skip entries invalidated by dashboard mutations)
     {
         let cache = contract_summary_cache().lock().await;
         if let Some((summary, inserted_at)) = cache.get(&contract_id) {
-            if inserted_at.elapsed() < ttl {
+            if inserted_at.elapsed() < ttl
+                && !crate::contract_specs::is_contract_specs_stale(&contract_id)
+            {
                 return Ok(Json(serde_json::to_value(summary)?));
             }
         }
@@ -491,8 +616,10 @@ pub async fn get_contract_summary(
     // Store in cache
     {
         let mut cache = contract_summary_cache().lock().await;
-        cache.insert(contract_id, (summary.clone(), std::time::Instant::now()));
+        cache.insert(contract_id.clone(), (summary.clone(), std::time::Instant::now()));
     }
+    // Issue #1742: the freshly computed summary supersedes any pending invalidation.
+    crate::contract_specs::mark_contract_specs_fresh(&contract_id).await;
 
     Ok(Json(serde_json::to_value(&summary)?))
 }
@@ -622,6 +749,9 @@ pub async fn register_contract_schema(
         .await
         .map_err(|e| AppError::Validation(format!("Invalid schema: {}", e)))?;
 
+    // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+    crate::contract_specs::invalidate_contract_specs(&contract_id).await;
+
     // Return the current version after registration
     let info = validator.get_schema_info(&contract_id).await;
     Ok((
@@ -737,6 +867,8 @@ pub async fn delete_contract_schema(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     if deleted {
+        // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
+        crate::contract_specs::invalidate_contract_specs(&contract_id).await;
         Ok((
             StatusCode::OK,
             Json(json!({
@@ -770,6 +902,9 @@ pub async fn get_contract_abi_cached(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    validate_contract_id(&contract_id)?;
+    // Issue #1711: the ABI cache lookup is chain-scoped; the chain identity is
+    // part of the cache key so cross-network ABIs are never returned.
     match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => Ok(Json(json!({ "contract_id": contract_id, "abi": abi }))),
         None => Err(AppError::NotFound),
@@ -838,4 +973,40 @@ pub async fn check_contract_exists(
 #[derive(serde::Deserialize)]
 pub struct ContractExistsParams {
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_marks_summary_stale() {
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::invalidate_contract_specs(contract_id).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(contract_id));
+
+        crate::contract_specs::mark_contract_specs_fresh(contract_id).await;
+        assert!(!crate::contract_specs::is_contract_specs_stale(contract_id));
+    }
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_is_scoped_per_contract() {
+        let mutated = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        let untouched = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+        crate::contract_specs::mark_contract_specs_fresh(mutated).await;
+        crate::contract_specs::mark_contract_specs_fresh(untouched).await;
+
+        crate::contract_specs::invalidate_contract_specs(mutated).await;
+        assert!(crate::contract_specs::is_contract_specs_stale(mutated));
+        assert!(!crate::contract_specs::is_contract_specs_stale(untouched));
+    }
+
+    #[tokio::test]
+    async fn invalidate_contract_specs_ignores_blank_ids() {
+        crate::contract_specs::invalidate_contract_specs("   ").await;
+        assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
 }

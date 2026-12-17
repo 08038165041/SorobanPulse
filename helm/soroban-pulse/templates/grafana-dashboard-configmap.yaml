@@ -17,6 +17,8 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 data:
-  soroban-pulse-dashboard.json: |-
-{{ .Files.Get "dashboards/soroban-pulse-dashboard.json" | indent 4 }}
+  {{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+  {{- end }}
 {{- end }}

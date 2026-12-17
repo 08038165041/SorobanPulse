@@ -343,6 +343,10 @@ class Configuration:
         """HTTP status codes that trigger a retry.
         """
 
+        self._async_pagination_closed = False
+        """Tracks whether async pagination generators have been closed.
+        """
+
     def __deepcopy__(self, memo:  Dict[int, Any]) -> Self:
         cls = self.__class__
         result = cls.__new__(cls)
@@ -359,6 +363,24 @@ class Configuration:
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
+
+    @property
+    def async_pagination_closed(self) -> bool:
+        """Whether async pagination generators have been closed.
+
+        Set when an async pagination generator is closed early (e.g. the
+        consumer breaks out of iteration, calls ``aclose()``, or an exception
+        is raised during iteration). Safe to read at any time.
+        """
+        return getattr(self, "_async_pagination_closed", False)
+
+    def mark_async_pagination_closed(self) -> None:
+        """Mark async pagination generators as closed (idempotent)."""
+        object.__setattr__(self, "_async_pagination_closed", True)
+
+    def reset_async_pagination_closed(self) -> None:
+        """Reset the async pagination closed marker (idempotent)."""
+        object.__setattr__(self, "_async_pagination_closed", False)
 
     @classmethod
     def set_default(cls, default: Optional[Self]) -> None:

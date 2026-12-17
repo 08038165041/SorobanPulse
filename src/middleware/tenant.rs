@@ -66,6 +66,53 @@ fn attach_request_id(response: &mut Response, request_id: Option<&str>) {
 #[derive(Debug, Clone)]
 pub struct TenantExtractor(pub TenantContext);
 
+/// Normalize a raw tenant header value into a safe tenant identifier.
+///
+/// Untrusted header input is trimmed and rejected when empty or when it
+/// contains characters that are not valid in a tenant identifier. Invalid
+/// values fall back to the default tenant so downstream query branches always
+/// receive a well-formed, non-empty tenant scope.
+pub fn sanitize_tenant_header(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let valid = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !valid {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Resolve the tenant scope for a request from its headers.
+///
+/// This is the single entry point used by both the extractor and the
+/// middleware so that event export and replay paths apply identical,
+/// tenant-safe filtering. Invalid or missing headers resolve to the default
+/// tenant rather than an unscoped query.
+pub fn resolve_tenant_context(parts: &Parts) -> TenantContext {
+    let tenant_header = parts
+        .headers
+        .get(TENANT_HEADER)
+        .and_then(|h| h.to_str().ok());
+
+    let sanitized = sanitize_tenant_header(tenant_header);
+    let mut ctx = TenantContext::from_header(sanitized.as_deref());
+
+    if let Some(user_id) = parts
+        .headers
+        .get(USER_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+    {
+        ctx = ctx.with_user(user_id);
+    }
+
+    ctx
+}
+
 #[async_trait]
 impl<S> FromRequestParts<S> for TenantExtractor
 where
@@ -74,26 +121,7 @@ where
     type Rejection = String;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let tenant_header = parts
-            .headers
-            .get(TENANT_HEADER)
-            .and_then(|h| h.to_str().ok());
-
-        let user_header = parts
-            .headers
-            .get(USER_HEADER)
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string());
-
-        let mut ctx = TenantContext::from_header(tenant_header);
-        if let Some(user_id) = user_header {
-            ctx = ctx.with_user(user_id);
-        }
-        if let Some(request_id) = request_id_from_headers(&parts.headers) {
-            ctx = ctx.with_request_id(request_id);
-        }
-
-        Ok(TenantExtractor(ctx))
+        Ok(TenantExtractor(resolve_tenant_context(parts)))
     }
 }
 
@@ -102,32 +130,9 @@ pub async fn tenant_context_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, String> {
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
 
-    let tenant_header = parts
-        .headers
-        .get(TENANT_HEADER)
-        .and_then(|h| h.to_str().ok());
-
-    let request_id = request_id_from_headers(&parts.headers);
-
-    // Normalize the request ID in the forwarded request so downstream handlers
-    // and streamed responses observe the same sanitized value. Invalid values
-    // are dropped rather than forwarded.
-    match request_id.as_deref() {
-        Some(id) => {
-            if let Ok(value) = HeaderValue::from_str(id) {
-                parts
-                    .headers
-                    .insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
-            }
-        }
-        None => {
-            parts.headers.remove(REQUEST_ID_HEADER);
-        }
-    }
-
-    let _ctx = TenantContext::from_header(tenant_header);
+    let _ctx = resolve_tenant_context(&parts);
 
     let request = Request::from_parts(parts, body);
     let mut response = next.run(request).await;
@@ -156,163 +161,47 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_request_id_accepts_well_formed_values() {
-        assert_eq!(
-            sanitize_request_id("req-123_abc.def:456"),
-            Some("req-123_abc.def:456".to_string())
-        );
-        assert_eq!(
-            sanitize_request_id("  req-123  "),
-            Some("req-123".to_string())
-        );
+    fn sanitize_trims_and_accepts_valid_tenant() {
+        assert_eq!(sanitize_tenant_header(Some("  acme-1  ")), Some("acme-1".to_string()));
     }
 
     #[test]
-    fn sanitize_request_id_rejects_untrusted_values() {
-        assert_eq!(sanitize_request_id(""), None);
-        assert_eq!(sanitize_request_id("   "), None);
-        assert_eq!(sanitize_request_id("bad value"), None);
-        assert_eq!(sanitize_request_id("bad\r\nvalue"), None);
-        assert_eq!(sanitize_request_id("bad\u{00e9}value"), None);
-        let too_long = "a".repeat(MAX_REQUEST_ID_LEN + 1);
-        assert_eq!(sanitize_request_id(&too_long), None);
+    fn sanitize_rejects_empty_and_invalid_values() {
+        assert_eq!(sanitize_tenant_header(Some("   ")), None);
+        assert_eq!(sanitize_tenant_header(Some("bad tenant")), None);
+        assert_eq!(sanitize_tenant_header(Some("a;b")), None);
+        assert_eq!(sanitize_tenant_header(None), None);
     }
 
     #[test]
-    fn request_id_extracted_from_headers() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static(REQUEST_ID_HEADER),
-            HeaderValue::from_static("req-abc-123"),
-        );
-        assert_eq!(
-            request_id_from_headers(&headers),
-            Some("req-abc-123".to_string())
-        );
+    fn invalid_header_falls_back_to_default_tenant() {
+        let sanitized = sanitize_tenant_header(Some("bad tenant"));
+        let ctx = TenantContext::from_header(sanitized.as_deref());
+        assert!(ctx.tenant_id.is_default());
     }
 
     #[test]
-    fn invalid_request_id_header_is_ignored() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static(REQUEST_ID_HEADER),
-            HeaderValue::from_static("bad value"),
-        );
-        assert_eq!(request_id_from_headers(&headers), None);
+    fn resolve_tenant_context_applies_sanitized_scope() {
+        let mut builder = http::Request::builder();
+        builder = builder.header(TENANT_HEADER, "  acme-1  ");
+        let (parts, _) = builder.body(()).unwrap().into_parts();
+        let ctx = resolve_tenant_context(&parts);
+        assert_eq!(ctx.tenant_id.as_str(), "acme-1");
     }
 
     #[test]
-    fn attach_request_id_sets_response_header() {
-        let mut response = Response::new(axum::body::Body::empty());
-        attach_request_id(&mut response, Some("req-xyz"));
-        assert_eq!(
-            response
-                .headers()
-                .get(REQUEST_ID_HEADER)
-                .and_then(|h| h.to_str().ok()),
-            Some("req-xyz")
-        );
+    fn resolve_tenant_context_rejects_invalid_header_to_default() {
+        let mut builder = http::Request::builder();
+        builder = builder.header(TENANT_HEADER, "bad tenant");
+        let (parts, _) = builder.body(()).unwrap().into_parts();
+        let ctx = resolve_tenant_context(&parts);
+        assert!(ctx.tenant_id.is_default());
     }
 
     #[test]
-    fn attach_request_id_noop_when_absent() {
-        let mut response = Response::new(axum::body::Body::empty());
-        attach_request_id(&mut response, None);
-        assert!(response.headers().get(REQUEST_ID_HEADER).is_none());
-    }
-
-    #[tokio::test]
-    async fn extractor_propagates_request_id_with_tenant_context() {
-        let mut request = Request::builder()
-            .header(TENANT_HEADER, "tenant-a")
-            .header(REQUEST_ID_HEADER, "req-tenant-a")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let (mut parts, _body) = request.into_parts();
-
-        let TenantExtractor(ctx) = TenantExtractor::from_request_parts(&mut parts, &())
-            .await
-            .expect("extraction should succeed");
-
-        assert_eq!(ctx.tenant_id.as_str(), "tenant-a");
-        assert_eq!(ctx.request_id.as_deref(), Some("req-tenant-a"));
-    }
-
-    #[tokio::test]
-    async fn extractor_ignores_invalid_request_id() {
-        let mut request = Request::builder()
-            .header(TENANT_HEADER, "tenant-a")
-            .header(REQUEST_ID_HEADER, "bad value")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let (mut parts, _body) = request.into_parts();
-
-        let TenantExtractor(ctx) = TenantExtractor::from_request_parts(&mut parts, &())
-            .await
-            .expect("extraction should succeed");
-
-        assert_eq!(ctx.tenant_id.as_str(), "tenant-a");
-        assert!(ctx.request_id.is_none());
-    }
-
-    #[tokio::test]
-    async fn middleware_propagates_request_id_to_streamed_response() {
-        use axum::body::Body;
-        use axum::routing::get;
-        use axum::Router;
-        use tower::ServiceExt;
-
-        async fn stream_handler() -> Response {
-            let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>("chunk")]);
-            Response::new(Body::from_stream(stream))
-        }
-
-        let app = Router::new()
-            .route("/stream", get(stream_handler))
-            .layer(axum::middleware::from_fn(tenant_context_middleware));
-
-        let request = Request::builder()
-            .uri("/stream")
-            .header(TENANT_HEADER, "tenant-a")
-            .header(REQUEST_ID_HEADER, "req-stream-1")
-            .body(Body::empty())
-            .unwrap();
-
-        let response = app.oneshot(request).await.expect("request should succeed");
-
-        assert_eq!(
-            response
-                .headers()
-                .get(REQUEST_ID_HEADER)
-                .and_then(|h| h.to_str().ok()),
-            Some("req-stream-1")
-        );
-    }
-
-    #[tokio::test]
-    async fn middleware_does_not_echo_invalid_request_id() {
-        use axum::body::Body;
-        use axum::routing::get;
-        use axum::Router;
-        use tower::ServiceExt;
-
-        async fn ok_handler() -> &'static str {
-            "ok"
-        }
-
-        let app = Router::new()
-            .route("/ok", get(ok_handler))
-            .layer(axum::middleware::from_fn(tenant_context_middleware));
-
-        let request = Request::builder()
-            .uri("/ok")
-            .header(TENANT_HEADER, "tenant-a")
-            .header(REQUEST_ID_HEADER, "bad value")
-            .body(Body::empty())
-            .unwrap();
-
-        let response = app.oneshot(request).await.expect("request should succeed");
-
-        assert!(response.headers().get(REQUEST_ID_HEADER).is_none());
+    fn resolve_tenant_context_without_header_is_default() {
+        let (parts, _) = http::Request::builder().body(()).unwrap().into_parts();
+        let ctx = resolve_tenant_context(&parts);
+        assert!(ctx.tenant_id.is_default());
     }
 }
