@@ -2,6 +2,9 @@
 
 Welcome to the SorobanPulse Training & Certification Program. This comprehensive program is designed for operators, developers, and administrators working with SorobanPulse.
 
+> **Last verified against version:** `0.1.0` (commit `2bdb302`).
+> Training content is reviewed against each release; steps that no longer match the implementation are corrected or removed.
+
 ## 📚 Training Tracks
 
 ### 1. **Operator Fundamentals** (Beginner)
@@ -49,9 +52,10 @@ Advanced Architecture (SPCA)
 
 ### Module 3: API Integration
 - REST API usage
-- GraphQL queries
 - WebSocket connections
 - Rate limiting and authentication
+
+> **Note:** GraphQL is not currently mounted by the API server. GraphQL queries are not part of this module until the endpoint is enabled.
 
 ### Module 4: Event Processing
 - Event streams and SSE
