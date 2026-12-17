@@ -58,12 +58,85 @@ const MAX_RETRY_AFTER_SECS: u64 = 3_600;
 const RPC_SPACING: Duration = Duration::from_millis(500);
 /// Bound on the in-memory set of contracts already queued this process.
 const MAX_SEEN: usize = 100_000;
+/// Maximum size of a single WASM custom section we are willing to decode.
+/// Anything larger is rejected before the payload is sliced or parsed.
+const MAX_CUSTOM_SECTION_LEN: usize = 4 * 1024 * 1024;
+/// Maximum length of a custom-section name we are willing to decode.
+const MAX_CUSTOM_SECTION_NAME_LEN: usize = 1024;
+/// Length of a Stellar contract strkey (`C...`).
+const CONTRACT_ID_LEN: usize = 56;
+/// Base32 alphabet used by Stellar strkeys.
+const STRKEY_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+/// Version byte for contract strkeys (`C...`).
+const CONTRACT_STRKEY_VERSION: u8 = 6 << 3;
+/// CRC16-XModem polynomial used by Stellar strkeys.
+const STRKEY_CRC_POLY: u16 = 0x1021;
 
 static QUEUE: OnceLock<tokio::sync::mpsc::UnboundedSender<String>> = OnceLock::new();
 static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 pub fn enabled() -> bool {
     std::env::var("AUTO_FETCH_CONTRACT_SPECS").map(|v| v == "true" || v == "1").unwrap_or(false)
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ STRKEY_CRC_POLY } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+fn strkey_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        let val = STRKEY_ALPHABET.iter().position(|&c| c == b)? as u32;
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || (acc & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Canonicalize a contract identifier before any registry lookup or write.
+///
+/// Surrounding whitespace is trimmed and the identifier is upper-cased
+/// (Stellar strkeys are case-insensitive base32). The result must be a
+/// well-formed 56-character contract strkey (`C...`) with a valid CRC16
+/// checksum; anything else is rejected with a predictable validation error.
+/// Already-canonical identifiers are returned unchanged.
+pub fn canonical_contract_id(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != CONTRACT_ID_LEN {
+        return Err(AppError::BadRequest(format!(
+            "invalid contract_id: expected {CONTRACT_ID_LEN} characters"
+        )));
+    }
+    let normalized = trimmed.to_ascii_uppercase();
+    if !normalized.starts_with('C') {
+        return Err(AppError::BadRequest("invalid contract_id: must start with 'C'".into()));
+    }
+    let decoded = strkey_decode(&normalized)
+        .ok_or_else(|| AppError::BadRequest("invalid contract_id: malformed strkey".into()))?;
+    if decoded.len() != 35 || decoded[0] != CONTRACT_STRKEY_VERSION {
+        return Err(AppError::BadRequest("invalid contract_id: wrong strkey version".into()));
+    }
+    let (payload, checksum) = decoded.split_at(decoded.len() - 2);
+    let expected = crc16_xmodem(payload).to_le_bytes();
+    if checksum != expected {
+        return Err(AppError::BadRequest("invalid contract_id: checksum mismatch".into()));
+    }
+    Ok(normalized)
 }
 
 /// How long an on-chain spec is trusted before re-checking the WASM hash.
@@ -91,8 +164,8 @@ pub fn request_fetch(contract_id: &str) {
     if seen.len() >= MAX_SEEN {
         seen.clear();
     }
-    if seen.insert(contract_id.to_owned()) {
-        let _ = tx.send(contract_id.to_owned());
+    if seen.insert(contract_id.clone()) {
+        let _ = tx.send(contract_id);
     }
 }
 
@@ -202,8 +275,9 @@ pub fn apply_upgrade_boundary(specs: &mut Vec<VersionedSpec>, boundary_ledger: i
 }
 
 fn instance_key(contract_id: &str) -> Option<LedgerKey> {
+    let contract_id = canonical_contract_id(contract_id).ok()?;
     Some(LedgerKey::ContractData(LedgerKeyContractData {
-        contract: ScAddress::Contract(ContractId::from_str(contract_id).ok()?),
+        contract: ScAddress::Contract(ContractId::from_str(&contract_id).ok()?),
         key: ScVal::LedgerKeyContractInstance,
         durability: ContractDataDurability::Persistent,
     }))
@@ -272,7 +346,7 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
         let (size, _) = leb(wasm, &mut p)?;
         let end = p.checked_add(size)?;
         if end > wasm.len() {
-            break;
+            return None;
         }
         if id == 0 {
             // Parse the name within the section bounds only: a name length that
@@ -281,6 +355,9 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
             let mut q = 0;
             let (nl, _) = leb(section, &mut q)?;
             let name_end = q.checked_add(nl)?;
+            if name_end > section.len() {
+                return None;
+            }
             if section.get(q..name_end)? == name.as_bytes() {
                 out.extend_from_slice(&section[name_end..]);
                 found = true;
@@ -459,7 +536,7 @@ pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, 
              wasm_hash = EXCLUDED.wasm_hash, updated_at = NOW(), fetched_at = NOW()
          WHERE contract_abis.source = 'onchain'",
     )
-    .bind(contract_id)
+    .bind(&contract_id)
     .bind(&spec)
     .bind(abi_hash)
     .bind(wasm_hash)
@@ -495,7 +572,7 @@ async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, co
         "INSERT INTO contract_spec_attempts (contract_id, status) VALUES ($1, $2)
          ON CONFLICT (contract_id) DO UPDATE SET status = $2, attempted_at = NOW()",
     )
-    .bind(contract_id)
+    .bind(&contract_id)
     .bind(status)
     .execute(pool)
     .await;
@@ -503,12 +580,13 @@ async fn fetch_and_record(pool: &PgPool, client: &reqwest::Client, url: &str, co
 }
 
 async fn needs_spec(pool: &PgPool, contract_id: &str) -> bool {
+    let Ok(contract_id) = canonical_contract_id(contract_id) else { return false };
     sqlx::query_scalar::<_, bool>(
         "SELECT NOT EXISTS (SELECT 1 FROM contract_abis WHERE contract_id = $1)
             AND NOT EXISTS (SELECT 1 FROM contract_spec_attempts
                             WHERE contract_id = $1 AND attempted_at > NOW() - INTERVAL '1 day')",
     )
-    .bind(contract_id)
+    .bind(&contract_id)
     .fetch_one(pool)
     .await
     .unwrap_or(false)
@@ -646,11 +724,13 @@ pub async fn run_worker(pool: PgPool, rpc_url: String) {
 
 type SpecRow = (Value, String, Option<String>, chrono::DateTime<chrono::Utc>);
 
-async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, sqlx::Error> {
+async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, AppError> {
+    let contract_id = canonical_contract_id(contract_id)?;
     sqlx::query_as("SELECT abi, source, wasm_hash, fetched_at FROM contract_abis WHERE contract_id = $1")
-        .bind(contract_id)
+        .bind(&contract_id)
         .fetch_optional(pool)
         .await
+        .map_err(AppError::from)
 }
 
 /// Validated server rate-limit reset metadata surfaced to SDK clients so
@@ -751,7 +831,7 @@ pub async fn get_contract_spec(
     Path(contract_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, AppError> {
-    crate::handlers::validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     let mut row = load_spec(&state.read_pool, &contract_id).await?;
     if row.is_none() && enabled() {
         let url = &state.config.stellar_rpc_url;
