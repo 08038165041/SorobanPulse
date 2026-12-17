@@ -664,3 +664,8 @@ Soroban Pulse is licensed under the [MIT License](LICENSE). Unless you
 explicitly state otherwise, any contribution you intentionally submit for
 inclusion in this project is licensed as above, without any additional terms or
 conditions.
+
+## Handsoff notes
+
+<!-- handsoff-issue-1504 -->
+- #1504: [Testing] Standardise database tests on `#[sqlx::test]` with per-test isolated databases
