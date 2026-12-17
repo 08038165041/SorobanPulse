@@ -91,23 +91,48 @@ pub fn wasm_hash_from_instance(entry: &LedgerEntryData) -> Option<[u8; 32]> {
     }
 }
 
-fn leb(b: &[u8], p: &mut usize) -> Option<usize> {
-    let (mut r, mut shift) = (0usize, 0);
+/// Maximum number of bytes a canonical LEB128 encoding of a `usize` may use.
+const MAX_LEB_BYTES: usize = (usize::BITS as usize).div_ceil(7);
+
+/// Strict, bounded LEB128 decoder for unsigned 32-bit values (WASM section
+/// and name lengths). Rejects truncated input, overlong encodings (more than
+/// [`MAX_LEB_BYTES`] bytes, or a redundant trailing zero continuation byte)
+/// and values that overflow `usize`. Returns the decoded value and the number
+/// of bytes consumed.
+fn leb(b: &[u8], p: &mut usize) -> Option<(usize, usize)> {
+    let (mut r, mut shift, mut consumed) = (0usize, 0u32, 0usize);
     loop {
         let byte = *b.get(*p)?;
         *p += 1;
-        r |= ((byte & 0x7f) as usize) << shift;
+        consumed += 1;
+        if consumed > MAX_LEB_BYTES {
+            return None; // overlong encoding
+        }
+        let low = (byte & 0x7f) as usize;
+        // Checked shift/or: reject values that overflow the target width.
+        let shifted = low.checked_shl(shift)?;
+        if (shifted >> shift) != low {
+            return None;
+        }
+        r = r.checked_or(shifted)?;
         if byte & 0x80 == 0 {
-            return Some(r);
+            // Reject non-canonical (overlong) encodings: a multi-byte encoding
+            // whose final byte is zero could have been encoded in fewer bytes.
+            if consumed > 1 && low == 0 {
+                return None;
+            }
+            return Some((r, consumed));
         }
         shift += 7;
-        if shift > 35 {
-            return None;
+        if shift >= usize::BITS {
+            return None; // overflow: continuation byte beyond target width
         }
     }
 }
 
 /// Return the payloads of all custom sections named `name`, concatenated.
+/// Malformed WASM (truncated, overlong or overflowing LEB128 lengths) yields
+/// `None` so callers reject the contract rather than silently accepting it.
 pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
     if wasm.get(0..4)? != b"\0asm" {
         return None;
@@ -116,7 +141,7 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
     while p < wasm.len() {
         let id = wasm[p];
         p += 1;
-        let size = leb(wasm, &mut p)?;
+        let (size, _) = leb(wasm, &mut p)?;
         let end = p.checked_add(size)?;
         if end > wasm.len() {
             break;
@@ -126,7 +151,7 @@ pub fn custom_section(wasm: &[u8], name: &str) -> Option<Vec<u8>> {
             // runs past `end` must not be allowed to read (or slice) beyond it.
             let section = &wasm[p..end];
             let mut q = 0;
-            let nl = leb(section, &mut q)?;
+            let (nl, _) = leb(section, &mut q)?;
             let name_end = q.checked_add(nl)?;
             if section.get(q..name_end)? == name.as_bytes() {
                 out.extend_from_slice(&section[name_end..]);
@@ -258,12 +283,30 @@ async fn fetch_spec(client: &reqwest::Client, url: &str, wasm_hash: &str) -> Opt
     }
 }
 
+/// Chain identity used to scope contract spec cache keys. Distinct chains
+/// (networks) must never share a cache entry even for the same WASM hash.
+pub fn chain_identity(rpc_url: &str) -> String {
+    std::env::var("STELLAR_NETWORK")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| rpc_url.trim().trim_end_matches('/').to_owned())
+}
+
+/// Cache key for a contract spec: chain identity + WASM hash.
+pub fn spec_cache_key(chain: &str, wasm_hash: &str) -> String {
+    format!("{chain}:{wasm_hash}")
+}
+
 /// Fetch and cache the spec for `wasm_hash`, then link it to `contract_id`.
 /// Returns true if an on-chain spec is now stored for the contract. A
-/// manually registered ABI for the contract is left untouched.
+/// manually registered ABI for the contract is left untouched: the cache is
+/// keyed by chain identity + WASM hash, and the `contract_abis` upsert only
+/// updates rows whose `source = 'onchain'`.
 pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, contract_id: &str, wasm_hash: &str) -> bool {
+    let chain = chain_identity(url);
+    let cache_key = spec_cache_key(&chain, wasm_hash);
     let cached: Option<Value> = sqlx::query_scalar("SELECT spec FROM contract_spec_cache WHERE wasm_hash = $1")
-        .bind(wasm_hash)
+        .bind(&cache_key)
         .fetch_optional(pool)
         .await
         .ok()
@@ -273,7 +316,7 @@ pub async fn store_spec_for(pool: &PgPool, client: &reqwest::Client, url: &str, 
         None => {
             let Some(s) = fetch_spec(client, url, wasm_hash).await else { return false };
             let _ = sqlx::query("INSERT INTO contract_spec_cache (wasm_hash, spec) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                .bind(wasm_hash)
+                .bind(&cache_key)
                 .bind(&s)
                 .execute(pool)
                 .await;

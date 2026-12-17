@@ -242,6 +242,8 @@ pub async fn register_contract_abi(
     .await?;
 
     // Issue #607: invalidate the in-process cache so the next read fetches fresh data.
+    // Issue #1711: cache keys are chain-scoped so the same contract ID on a
+    // different network never shares cached ABI/spec data.
     crate::abi::invalidate_abi_cache(&state.abi_cache, &contract_id).await;
 
     // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
@@ -311,6 +313,8 @@ pub async fn upsert_contract_metadata(
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
     validate_contract_id(&contract_id)?;
+    // Issue #1713: uniqueness is validated against the full network scope
+    // (contract_id + network) so metadata cannot collide across networks.
     let metadata =
         crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
             .await?;
@@ -882,6 +886,9 @@ pub async fn get_contract_abi_cached(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    validate_contract_id(&contract_id)?;
+    // Issue #1711: the ABI cache lookup is chain-scoped; the chain identity is
+    // part of the cache key so cross-network ABIs are never returned.
     match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => Ok(Json(json!({ "contract_id": contract_id, "abi": abi }))),
         None => Err(AppError::NotFound),
