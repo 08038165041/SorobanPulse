@@ -6,6 +6,7 @@
 
 pub mod bigquery;
 pub mod snowflake;
+pub mod schema_drift;
 pub mod schema_mapping;
 pub mod incremental;
 pub mod transform;
@@ -45,6 +46,9 @@ pub struct WarehouseExportConfig {
     pub watermark_column: String,
     /// Max rows per batch sent to the warehouse API.
     pub batch_size: usize,
+    /// Optional event field projection applied before warehouse export (Issue #1767).
+    /// When `None`, all non-internal fields are exported (existing behavior).
+    pub projection_fields: Option<Vec<String>>,
 }
 
 impl Default for WarehouseExportConfig {
@@ -56,6 +60,7 @@ impl Default for WarehouseExportConfig {
             incremental: true,
             watermark_column: "ingested_at".to_string(),
             batch_size: 5_000,
+            projection_fields: None,
         }
     }
 }
@@ -118,7 +123,8 @@ pub fn export_to_warehouse(
 ) -> Result<WarehouseExportResult, WarehouseError> {
     exporter.ensure_schema(config)?;
 
-    let transformed = transform::apply_default_transforms(rows);
+    let transformed =
+        transform::apply_transforms_with_projection(rows, config.projection_fields.as_deref());
 
     if config.incremental {
         incremental::export_incremental(exporter, config, &transformed)
@@ -127,32 +133,133 @@ pub fn export_to_warehouse(
     }
 }
 
-/// Resumable, tenant-isolated warehouse export entry point (Issue #1750).
-///
-/// Applies default transforms and delegates to `incremental::export_incremental_resumable`,
-/// committing checkpoints after every batch.
-pub fn export_to_warehouse_resumable(
+/// Export an arbitrary iterator of event rows to a warehouse in bounded chunks
+/// of `config.batch_size` (clamped to `[1, 100_000]`) so large exports never
+/// buffer the full dataset in memory (issue #1751).
+pub fn export_streaming_to_warehouse<I>(
     exporter: &dyn WarehouseExporter,
     config: &WarehouseExportConfig,
-    rows: &[serde_json::Value],
-    store: &dyn incremental::CheckpointStore,
-    tenant_id: Option<&str>,
-    resume_token: Option<&str>,
-) -> Result<incremental::ResumableExportResult, incremental::ResumableExportError> {
-    if let Err(error) = exporter.ensure_schema(config) {
-        return Err(incremental::ResumableExportError {
-            error,
-            checkpoint: None,
-        });
+    rows: I,
+) -> Result<WarehouseExportResult, WarehouseError>
+where
+    I: IntoIterator<Item = serde_json::Value>,
+{
+    exporter.ensure_schema(config)?;
+
+    let batch_size = config.batch_size.clamp(1, 100_000);
+    let mut aggregate = WarehouseExportResult::default();
+    let mut chunk: Vec<serde_json::Value> = Vec::with_capacity(batch_size.min(4_096));
+
+    for row in rows {
+        chunk.push(row);
+        if chunk.len() >= batch_size {
+            let transformed = transform::apply_default_transforms(&chunk);
+            chunk.clear();
+            let batch_res = if config.incremental {
+                incremental::export_incremental(exporter, config, &transformed)?
+            } else {
+                exporter.export_rows(config, &transformed)?
+            };
+            aggregate.rows_exported += batch_res.rows_exported;
+            aggregate.batches += batch_res.batches.max(1);
+            if batch_res.last_watermark.is_some() {
+                aggregate.last_watermark = batch_res.last_watermark;
+            }
+            aggregate.errors.extend(batch_res.errors);
+        }
     }
 
-    let transformed = transform::apply_default_transforms(rows);
-    incremental::export_incremental_resumable(
-        exporter,
-        config,
-        &transformed,
-        store,
-        tenant_id,
-        resume_token,
-    )
+    if !chunk.is_empty() {
+        let transformed = transform::apply_default_transforms(&chunk);
+        let batch_res = if config.incremental {
+            incremental::export_incremental(exporter, config, &transformed)?
+        } else {
+            exporter.export_rows(config, &transformed)?
+        };
+        aggregate.rows_exported += batch_res.rows_exported;
+        aggregate.batches += batch_res.batches.max(1);
+        if batch_res.last_watermark.is_some() {
+            aggregate.last_watermark = batch_res.last_watermark;
+        }
+        aggregate.errors.extend(batch_res.errors);
+    }
+
+    Ok(aggregate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingExporter {
+        calls: AtomicUsize,
+    }
+
+    impl WarehouseExporter for CountingExporter {
+        fn export_rows(
+            &self,
+            _config: &WarehouseExportConfig,
+            rows: &[serde_json::Value],
+        ) -> Result<WarehouseExportResult, WarehouseError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(WarehouseExportResult {
+                rows_exported: rows.len() as u64,
+                batches: 1,
+                last_watermark: rows
+                    .last()
+                    .and_then(|r| r.get("ingested_at"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                errors: Vec::new(),
+            })
+        }
+
+        fn ensure_schema(&self, _config: &WarehouseExportConfig) -> Result<(), WarehouseError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn export_streaming_to_warehouse_chunks_bounded_batches() {
+        let exporter = CountingExporter {
+            calls: AtomicUsize::new(0),
+        };
+        let cfg = WarehouseExportConfig {
+            batch_size: 2,
+            incremental: false,
+            ..WarehouseExportConfig::default()
+        };
+        let rows = (0..5).map(|i| {
+            serde_json::json!({
+                "id": format!("evt-{i}"),
+                "ingested_at": format!("2026-01-01T00:00:0{i}Z")
+            })
+        });
+
+        let result = export_streaming_to_warehouse(&exporter, &cfg, rows).unwrap();
+        assert_eq!(result.rows_exported, 5);
+        assert_eq!(result.batches, 3);
+        assert_eq!(exporter.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            result.last_watermark.as_deref(),
+            Some("2026-01-01T00:00:04Z")
+        );
+    }
+
+    #[test]
+    fn export_streaming_to_warehouse_handles_empty_input() {
+        let exporter = CountingExporter {
+            calls: AtomicUsize::new(0),
+        };
+        let cfg = WarehouseExportConfig {
+            batch_size: 0, // clamped to 1
+            incremental: false,
+            ..WarehouseExportConfig::default()
+        };
+        let result = export_streaming_to_warehouse(&exporter, &cfg, std::iter::empty()).unwrap();
+        assert_eq!(result.rows_exported, 0);
+        assert_eq!(result.batches, 0);
+        assert_eq!(exporter.calls.load(Ordering::SeqCst), 0);
+    }
 }

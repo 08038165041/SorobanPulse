@@ -118,26 +118,135 @@ impl Default for ServerSettings {
     }
 }
 
+/// Where a configuration value originated.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfigSource {
+    /// Loaded from a process environment variable.
+    Environment,
+    /// Loaded from the TOML file referenced by `CONFIG_FILE`.
+    TomlFile { path: String },
+    /// Built-in default value.
+    Default,
+    /// Cross-field or semantic validation rule.
+    Semantic,
+}
+
+impl std::fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigSource::Environment => write!(f, "env"),
+            ConfigSource::TomlFile { path } => write!(f, "toml:{path}"),
+            ConfigSource::Default => write!(f, "default"),
+            ConfigSource::Semantic => write!(f, "semantic"),
+        }
+    }
+}
+
+/// Typed validation error produced while loading or validating configuration
+/// from environment variables and/or a TOML `CONFIG_FILE`.
+///
+/// Secret values are never embedded in error variants or formatted messages.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ConfigValidationError {
+    /// Reading `CONFIG_FILE` failed with an I/O error other than `NotFound`.
+    #[error("CONFIG_FILE '{path}' could not be read: {message}")]
+    TomlReadError { path: String, message: String },
+
+    /// `CONFIG_FILE` exists but contains invalid TOML syntax.
+    #[error("CONFIG_FILE '{path}' contains invalid TOML: {message}")]
+    TomlParseError { path: String, message: String },
+
+    /// A key in `CONFIG_FILE` has an unsupported TOML value type (e.g. table or array).
+    #[error("{key} in CONFIG_FILE '{path}' has unsupported TOML type '{actual_type}'; expected {expected_type}")]
+    InvalidTomlValueType {
+        key: String,
+        path: String,
+        actual_type: String,
+        expected_type: String,
+    },
+
+    /// A numeric setting could not be parsed as an integer.
+    #[error("{key} ({source}) is not a valid integer. Expected {expected}.")]
+    InvalidInteger {
+        key: String,
+        source: ConfigSource,
+        expected: String,
+    },
+
+    /// A numeric setting parsed as an integer but fell outside allowed bounds.
+    #[error("{key} ({source}) is out of range [{min}, {max}]. Expected {expected}.")]
+    OutOfRange {
+        key: String,
+        source: ConfigSource,
+        min: String,
+        max: String,
+        expected: String,
+    },
+
+    /// A boolean setting was not a recognized boolean literal.
+    #[error("{key} ({source}) is not a valid boolean. Expected true or false.")]
+    InvalidBoolean {
+        key: String,
+        source: ConfigSource,
+    },
+
+    /// A setting failed format or domain validation.
+    #[error("{key} ({source}): {message}")]
+    InvalidValue {
+        key: String,
+        source: ConfigSource,
+        message: String,
+    },
+
+    /// Cross-field or semantic configuration check failed.
+    #[error("{message}")]
+    SemanticViolation { message: String },
+}
+
 /// Every problem found while building a [`Config`], reported together so
 /// operators can fix them in one pass.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("Configuration errors ({} found):\n{}", .errors.len(), .errors.join("\n"))]
 pub struct ConfigError {
     errors: Vec<String>,
+    typed_errors: Vec<ConfigValidationError>,
 }
 
 impl ConfigError {
     fn new(errors: Vec<String>) -> Self {
+        let typed_errors = errors
+            .iter()
+            .map(|e| ConfigValidationError::SemanticViolation {
+                message: e.trim().to_string(),
+            })
+            .collect();
+        Self::from_parts(errors, typed_errors)
+    }
+
+    pub(crate) fn from_parts(
+        errors: Vec<String>,
+        typed_errors: Vec<ConfigValidationError>,
+    ) -> Self {
         let errors = errors
             .into_iter()
             .map(|e| format!("  {}", e.trim()))
             .collect();
-        Self { errors }
+        Self {
+            errors,
+            typed_errors,
+        }
     }
 
     /// The individual problems, one per entry.
     pub fn errors(&self) -> &[String] {
         &self.errors
+    }
+
+    /// Machine-readable typed validation errors for programmatic handling.
+    pub fn typed_errors(&self) -> &[ConfigValidationError] {
+        &self.typed_errors
     }
 }
 
@@ -147,6 +256,8 @@ pub struct ConfigBuilder<Db = Missing, Rpc = Missing> {
     config: Config,
     /// Parse errors collected by [`ConfigBuilder::from_env`], reported by `build`.
     errors: Vec<String>,
+    /// Typed validation errors collected during env/TOML loading.
+    typed_errors: Vec<ConfigValidationError>,
     _state: PhantomData<(Db, Rpc)>,
 }
 
@@ -156,6 +267,7 @@ impl ConfigBuilder<Missing, Missing> {
         Self {
             config: Config::default(),
             errors: Vec::new(),
+            typed_errors: Vec::new(),
             _state: PhantomData,
         }
     }
@@ -170,14 +282,16 @@ impl Default for ConfigBuilder<Missing, Missing> {
 impl ConfigBuilder<Set, Set> {
     /// Load every setting from the environment and `CONFIG_FILE`.
     ///
-    /// Parse errors (malformed integers, bad hex keys, ...) are deferred to
-    /// [`ConfigBuilder::build`] so they are reported alongside every semantic
-    /// check. Individual settings can still be overridden before building.
+    /// Parse errors (malformed integers, bad TOML syntax, unsupported TOML
+    /// value types, bad hex keys, ...) are deferred to [`ConfigBuilder::build`]
+    /// so they are reported alongside every semantic check. Individual settings
+    /// can still be overridden before building.
     pub fn from_env() -> Self {
-        let (config, errors) = Config::read_env();
+        let (config, errors, typed_errors) = Config::read_env_typed();
         Self {
             config,
             errors,
+            typed_errors,
             _state: PhantomData,
         }
     }
@@ -190,6 +304,7 @@ impl ConfigBuilder<Set, Set> {
         let Self {
             mut config,
             mut errors,
+            mut typed_errors,
             ..
         } = self;
 
@@ -197,10 +312,15 @@ impl ConfigBuilder<Set, Set> {
         for warning in &report.warnings {
             tracing::warn!(config_warning = warning.as_str(), "Configuration warning");
         }
+        for semantic_err in &report.errors {
+            typed_errors.push(ConfigValidationError::SemanticViolation {
+                message: semantic_err.trim().to_string(),
+            });
+        }
         errors.extend(report.errors);
 
         if !errors.is_empty() {
-            return Err(ConfigError::new(errors));
+            return Err(ConfigError::from_parts(errors, typed_errors));
         }
 
         // The URLs passed validation above; normalise them (strip any
@@ -231,6 +351,7 @@ impl<Rpc> ConfigBuilder<Missing, Rpc> {
         ConfigBuilder {
             config,
             errors: self.errors,
+            typed_errors: self.typed_errors,
             _state: PhantomData,
         }
     }
@@ -248,6 +369,7 @@ impl<Db> ConfigBuilder<Db, Missing> {
         ConfigBuilder {
             config,
             errors: self.errors,
+            typed_errors: self.typed_errors,
             _state: PhantomData,
         }
     }
@@ -371,5 +493,23 @@ mod tests {
         };
         let err = builder.build().unwrap_err();
         assert!(err.errors().iter().any(|e| e.contains("PORT")), "{err}");
+    }
+
+    #[test]
+    fn build_exposes_typed_validation_errors_for_semantic_and_parse_failures() {
+        let err = ConfigBuilder::new()
+            .with_database(DatabaseSettings {
+                min_connections: 50,
+                max_connections: 5,
+                ..DatabaseSettings::new("mysql://wrong")
+            })
+            .with_rpc(RpcSettings::new("ftp://example.com"))
+            .build()
+            .unwrap_err();
+        assert!(!err.typed_errors().is_empty());
+        assert!(err
+            .typed_errors()
+            .iter()
+            .all(|e| matches!(e, ConfigValidationError::SemanticViolation { .. })));
     }
 }

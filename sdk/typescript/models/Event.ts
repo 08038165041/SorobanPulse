@@ -13,6 +13,11 @@
  */
 
 import { mapValues } from '../runtime';
+import type { ContractIdentity } from './ContractIdentity';
+import {
+    ContractIdentityFromJSON,
+    ContractIdentityToJSON,
+} from './ContractIdentity';
 import type { EventType } from './EventType';
 import {
     EventTypeFromJSON,
@@ -75,6 +80,18 @@ export interface Event {
      * @memberof Event
      */
     txHash: string;
+    /**
+     * Normalized Stellar network identifier (Issue #1782).
+     * @type {string}
+     * @memberof Event
+     */
+    network?: string;
+    /**
+     * Network-aware canonical contract identity (Issue #1782).
+     * @type {ContractIdentity}
+     * @memberof Event
+     */
+    contractIdentity?: ContractIdentity;
 }
 
 
@@ -112,6 +129,8 @@ export function EventFromJSONTyped(json: any, ignoreDiscriminator: boolean): Eve
         'ledger': json['ledger'],
         'timestamp': (new Date(json['timestamp'])),
         'txHash': json['tx_hash'],
+        'network': json['network'] == null ? undefined : json['network'],
+        'contractIdentity': json['contract_identity'] == null ? undefined : ContractIdentityFromJSON(json['contract_identity']),
     };
 }
 
@@ -134,6 +153,8 @@ export function EventToJSONTyped(value?: Event | null, ignoreDiscriminator: bool
         'ledger': value['ledger'],
         'timestamp': value['timestamp'].toISOString(),
         'tx_hash': value['txHash'],
+        'network': value['network'],
+        'contract_identity': ContractIdentityToJSON(value['contractIdentity']),
     };
 }
 

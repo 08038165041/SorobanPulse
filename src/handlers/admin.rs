@@ -1036,26 +1036,128 @@ pub async fn list_feature_flags(State(state): State<AppState>) -> Result<Json<Va
     Ok(Json(json!({ "flags": flags, "count": count })))
 }
 
-/// Return the feature flag audit trail (most recent 100 entries).
+/// Query parameters for the feature-flag audit trail endpoint (Issue #1760).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct FeatureFlagAuditQueryParams {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Return the feature flag audit trail with bounded retention and keyset pagination.
 #[utoipa::path(
     get,
     path = "/v1/admin/feature-flags/audit",
     tag = "admin",
+    params(
+        ("from"   = Option<String>, Query, description = "ISO-8601 start datetime (bounded by retention window)"),
+        ("to"     = Option<String>, Query, description = "ISO-8601 end datetime (inclusive)"),
+        ("limit"  = Option<i64>,    Query, description = "Max entries to return (default 100)"),
+        ("cursor" = Option<String>, Query, description = "Opaque keyset cursor from next_cursor"),
+    ),
     responses(
         (status = 200, description = "Audit trail"),
+        (status = 400, description = "Invalid query parameters", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
-pub async fn get_feature_flag_audit(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    let rows: Vec<(uuid::Uuid, String, String, Option<String>, String, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as(
-            "SELECT a.id, f.name, a.action, a.reason, a.triggered_by, a.created_at
-             FROM feature_flag_audit a
-             JOIN feature_flags f ON f.id = a.flag_id
-             ORDER BY a.created_at DESC LIMIT 100",
-        )
-        .fetch_all(&state.pool)
-        .await?;
+pub async fn get_feature_flag_audit(
+    State(state): State<AppState>,
+    Query(params): Query<FeatureFlagAuditQueryParams>,
+) -> Result<Json<Value>, AppError> {
+    let cursor_key: Option<(DateTime<Utc>, Uuid)> = params
+        .cursor
+        .as_deref()
+        .map(decode_created_at_cursor)
+        .transpose()?;
+
+    let from_dt: Option<DateTime<Utc>> = params
+        .from
+        .as_deref()
+        .map(|s| {
+            s.parse::<DateTime<Utc>>()
+                .map_err(|_| AppError::Validation(format!("invalid 'from' datetime: {s}")))
+        })
+        .transpose()?;
+
+    let to_dt: Option<DateTime<Utc>> = params
+        .to
+        .as_deref()
+        .map(|s| {
+            s.parse::<DateTime<Utc>>()
+                .map_err(|_| AppError::Validation(format!("invalid 'to' datetime: {s}")))
+        })
+        .transpose()?;
+
+    let bounds_cfg = crate::audit_logging::AuditQueryBoundsConfig::from_config(&state.config);
+    let bounds = crate::audit_logging::resolve_audit_query_bounds(
+        Utc::now(),
+        from_dt,
+        to_dt,
+        params.limit,
+        None,
+        cursor_key.is_some(),
+        &bounds_cfg,
+    )?;
+
+    let mut conditions: Vec<String> = vec!["a.created_at >= $1".to_string()];
+    let mut idx: i32 = 2;
+    if bounds.to.is_some() {
+        conditions.push(format!("a.created_at <= ${idx}"));
+        idx += 1;
+    }
+    if cursor_key.is_some() {
+        conditions.push(format!("(a.created_at, a.id) < (${idx}, ${})", idx + 1));
+        idx += 2;
+    }
+
+    let sql = format!(
+        "SELECT a.id, f.name, a.action, a.reason, a.triggered_by, a.created_at \
+         FROM feature_flag_audit a \
+         JOIN feature_flags f ON f.id = a.flag_id \
+         WHERE {} \
+         ORDER BY a.created_at DESC, a.id DESC \
+         LIMIT ${idx}",
+        conditions.join(" AND ")
+    );
+
+    let mut q = sqlx::query_as::<
+        _,
+        (
+            uuid::Uuid,
+            String,
+            String,
+            Option<String>,
+            String,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(&sql)
+    .bind(bounds.effective_from);
+    if let Some(t) = bounds.to {
+        q = q.bind(t);
+    }
+    if let Some((created_at, id)) = cursor_key {
+        q = q.bind(created_at).bind(id);
+    }
+    q = q.bind(bounds.limit + 1);
+
+    let mut rows = q.fetch_all(&state.pool).await?;
+    let has_more = rows.len() as i64 > bounds.limit;
+    if has_more {
+        rows.truncate(bounds.limit as usize);
+    }
+
+    let next_cursor = if has_more {
+        rows.last()
+            .map(|(id, _, _, _, _, created_at)| encode_created_at_cursor(*created_at, *id))
+    } else {
+        None
+    };
 
     let entries: Vec<Value> = rows
         .into_iter()
@@ -1072,7 +1174,16 @@ pub async fn get_feature_flag_audit(State(state): State<AppState>) -> Result<Jso
         .collect();
 
     let count = entries.len();
-    Ok(Json(json!({ "entries": entries, "count": count })))
+    Ok(Json(json!({
+        "entries":           entries,
+        "count":             count,
+        "limit":             bounds.limit,
+        "has_more":          has_more,
+        "next_cursor":       next_cursor,
+        "retention_days":    bounds.retention_days,
+        "retention_cutoff":  bounds.retention_cutoff,
+        "retention_clamped": bounds.retention_clamped,
+    })))
 }
 
 /// Trigger a background migration that gzip-compresses all uncompressed events.
@@ -1130,6 +1241,401 @@ pub struct RestoreFromArchiveRequest {
     /// When true, restored events replace existing rows with the same id (upsert).
     #[serde(default)]
     pub upsert: bool,
+    /// Optional caller-supplied idempotency key. When omitted, a deterministic
+    /// key is derived from `(tenant_id, key, upsert)` so duplicate restore
+    /// calls are safely idempotent (issue #1757).
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// When true, parses and validates the archive without writing to the database.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Optional tenant scope for tenant-isolated restore reporting.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+/// Lifecycle status of an archive restore operation (issue #1757).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveRestoreStatus {
+    InProgress,
+    Completed,
+    CompletedWithErrors,
+    DryRun,
+    Failed,
+}
+
+impl ArchiveRestoreStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::CompletedWithErrors => "completed_with_errors",
+            Self::DryRun => "dry_run",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Structured, reportable summary of an archive restore operation (issue #1757).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ArchiveRestoreReport {
+    /// Unique identifier for this restore execution.
+    pub restore_id: String,
+    /// Idempotency key associated with this restore.
+    pub idempotency_key: String,
+    /// S3 key restored.
+    pub key: String,
+    /// Whether upsert mode was requested.
+    pub upsert: bool,
+    /// Whether the operation ran in dry-run mode.
+    pub dry_run: bool,
+    /// True when this response was served from an idempotent replay of a prior run.
+    pub idempotent_replay: bool,
+    /// Final or current lifecycle status.
+    pub status: ArchiveRestoreStatus,
+    /// Backwards-compatible total of events written (`inserted + updated`).
+    pub restored: usize,
+    /// Number of new rows inserted.
+    pub inserted: usize,
+    /// Number of existing rows updated (when `upsert = true`).
+    pub updated: usize,
+    /// Number of existing rows skipped due to `ON CONFLICT DO NOTHING`.
+    pub skipped: usize,
+    /// Number of malformed lines or DB write errors encountered.
+    pub errors: usize,
+    /// Total non-empty lines inspected in the archive.
+    pub total_lines: usize,
+    /// Hex-encoded SHA-256 checksum of the archive payload (when downloaded).
+    pub archive_sha256: String,
+    /// Timestamp when the restore began.
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Timestamp when the restore completed.
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Elapsed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Optional tenant scope that owns this report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Sanitized failure message if the operation failed before completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+/// Outcome of attempting to start an idempotent archive restore.
+#[derive(Debug)]
+pub enum RestoreBeginOutcome {
+    /// No prior completed/in-progress run exists; caller should execute with this `restore_id`.
+    Proceed(String),
+    /// A prior completed run matches this idempotency key; caller should return this report.
+    Replay(ArchiveRestoreReport),
+    /// A matching restore is currently in progress.
+    InProgress(String),
+}
+
+/// Bounded, thread-safe in-memory tracker for idempotent and reportable archive
+/// restore operations (issue #1757).
+pub struct ArchiveRestoreTracker {
+    max_history: usize,
+    inner: std::sync::Mutex<ArchiveRestoreTrackerState>,
+}
+
+#[derive(Default)]
+struct ArchiveRestoreTrackerState {
+    /// Insertion-ordered restore IDs for bounded FIFO eviction.
+    order: std::collections::VecDeque<String>,
+    /// Map from `restore_id` -> report.
+    by_id: std::collections::HashMap<String, ArchiveRestoreReport>,
+    /// Map from `(tenant_id, idempotency_key)` -> `restore_id`.
+    by_idempotency: std::collections::HashMap<(Option<String>, String), String>,
+}
+
+impl ArchiveRestoreTracker {
+    /// Create a new tracker retaining at most `max_history` restore reports.
+    #[must_use]
+    pub fn new(max_history: usize) -> Self {
+        Self {
+            max_history: max_history.clamp(1, 10_000),
+            inner: std::sync::Mutex::new(ArchiveRestoreTrackerState::default()),
+        }
+    }
+
+    /// Begin a restore operation or replay an existing completed one for the
+    /// same `(tenant_id, idempotency_key)`.
+    pub fn begin_or_replay(
+        &self,
+        idempotency_key: &str,
+        key: &str,
+        upsert: bool,
+        dry_run: bool,
+        tenant_id: Option<String>,
+    ) -> RestoreBeginOutcome {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lookup_key = (tenant_id.clone(), idempotency_key.to_string());
+
+        if let Some(existing_id) = state.by_idempotency.get(&lookup_key).cloned() {
+            if let Some(existing) = state.by_id.get(&existing_id) {
+                match existing.status {
+                    ArchiveRestoreStatus::InProgress => {
+                        return RestoreBeginOutcome::InProgress(existing_id);
+                    }
+                    ArchiveRestoreStatus::Completed
+                    | ArchiveRestoreStatus::CompletedWithErrors
+                    | ArchiveRestoreStatus::DryRun => {
+                        let mut replayed = existing.clone();
+                        replayed.idempotent_replay = true;
+                        return RestoreBeginOutcome::Replay(replayed);
+                    }
+                    ArchiveRestoreStatus::Failed => {
+                        // Allow retrying a previously failed restore with the same key.
+                    }
+                }
+            }
+        }
+
+        let restore_id = uuid::Uuid::new_v4().to_string();
+        let report = ArchiveRestoreReport {
+            restore_id: restore_id.clone(),
+            idempotency_key: idempotency_key.to_string(),
+            key: key.to_string(),
+            upsert,
+            dry_run,
+            idempotent_replay: false,
+            status: ArchiveRestoreStatus::InProgress,
+            restored: 0,
+            inserted: 0,
+            updated: 0,
+            skipped: 0,
+            errors: 0,
+            total_lines: 0,
+            archive_sha256: String::new(),
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+            duration_ms: 0,
+            tenant_id: tenant_id.clone(),
+            failure_reason: None,
+        };
+
+        state.order.push_back(restore_id.clone());
+        state.by_id.insert(restore_id.clone(), report);
+        state.by_idempotency.insert(lookup_key, restore_id.clone());
+        self.evict_if_needed(&mut state);
+
+        RestoreBeginOutcome::Proceed(restore_id)
+    }
+
+    /// Record the final report for an in-progress restore operation.
+    pub fn complete(&self, report: ArchiveRestoreReport) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lookup_key = (report.tenant_id.clone(), report.idempotency_key.clone());
+        let id = report.restore_id.clone();
+        if !state.by_id.contains_key(&id) {
+            state.order.push_back(id.clone());
+        }
+        state.by_id.insert(id.clone(), report);
+        state.by_idempotency.insert(lookup_key, id);
+        self.evict_if_needed(&mut state);
+    }
+
+    /// Fetch a single restore report by `restore_id`, enforcing tenant isolation.
+    #[must_use]
+    pub fn get_report(
+        &self,
+        restore_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Option<ArchiveRestoreReport> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let report = state.by_id.get(restore_id)?;
+        if let Some(req_tenant) = tenant_id {
+            if report.tenant_id.as_deref() != Some(req_tenant) {
+                return None;
+            }
+        }
+        Some(report.clone())
+    }
+
+    /// List recent restore reports (newest first), optionally scoped to `tenant_id`.
+    #[must_use]
+    pub fn list_reports(
+        &self,
+        limit: usize,
+        tenant_id: Option<&str>,
+    ) -> Vec<ArchiveRestoreReport> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounded = limit.clamp(1, 500);
+        state
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| state.by_id.get(id))
+            .filter(|r| match tenant_id {
+                Some(t) => r.tenant_id.as_deref() == Some(t),
+                None => true,
+            })
+            .take(bounded)
+            .cloned()
+            .collect()
+    }
+
+    fn evict_if_needed(&self, state: &mut ArchiveRestoreTrackerState) {
+        while state.order.len() > self.max_history {
+            if let Some(oldest_id) = state.order.pop_front() {
+                if let Some(removed) = state.by_id.remove(&oldest_id) {
+                    let k = (removed.tenant_id, removed.idempotency_key);
+                    if state.by_idempotency.get(&k).map(String::as_str) == Some(oldest_id.as_str())
+                    {
+                        state.by_idempotency.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static ARCHIVE_RESTORE_TRACKER: std::sync::OnceLock<ArchiveRestoreTracker> =
+    std::sync::OnceLock::new();
+
+/// Process-wide archive restore tracker.
+pub fn global_archive_restore_tracker() -> &'static ArchiveRestoreTracker {
+    ARCHIVE_RESTORE_TRACKER.get_or_init(|| ArchiveRestoreTracker::new(500))
+}
+
+/// Validate an untrusted S3 archive key against path traversal, control
+/// characters, excessive length, and configured archive prefix (issue #1757).
+pub fn validate_archive_key(key: &str, allowed_prefix: &str) -> Result<(), AppError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("key must not be empty".to_string()));
+    }
+    if trimmed.len() > 1024 {
+        return Err(AppError::Validation(
+            "key exceeds maximum length of 1024 characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::Validation(
+            "key contains invalid path characters or traversal sequence".to_string(),
+        ));
+    }
+    let normalized_prefix = allowed_prefix.trim().trim_matches('/');
+    if !normalized_prefix.is_empty()
+        && !(trimmed == normalized_prefix || trimmed.starts_with(&format!("{normalized_prefix}/")))
+    {
+        return Err(AppError::Validation(
+            "key is outside the configured archive prefix".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate or deterministically derive an idempotency key for an archive restore.
+pub fn resolve_archive_idempotency_key(
+    provided: Option<&str>,
+    tenant_id: Option<&str>,
+    key: &str,
+    upsert: bool,
+    dry_run: bool,
+) -> Result<String, AppError> {
+    if let Some(raw) = provided {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(AppError::Validation(
+                "idempotency_key must be between 1 and 128 characters".to_string(),
+            ));
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        {
+            return Err(AppError::Validation(
+                "idempotency_key contains disallowed characters".to_string(),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(tenant_id.unwrap_or("default").as_bytes());
+    hasher.update(b"|");
+    hasher.update(key.as_bytes());
+    hasher.update(b"|");
+    hasher.update(if upsert { b"upsert" } else { b"insert" });
+    hasher.update(b"|");
+    hasher.update(if dry_run { b"dry" } else { b"live" });
+    Ok(format!("auto-{:x}", hasher.finalize()))
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct ListArchiveRestoresParams {
+    /// Maximum number of reports to return (default 50, max 500).
+    pub limit: Option<usize>,
+    /// Optional tenant scope filter.
+    pub tenant_id: Option<String>,
+}
+
+/// `GET /v1/archive/restores` — list recent archive restore reports (issue #1757).
+#[utoipa::path(
+    get,
+    path = "/v1/archive/restores",
+    tag = "archive",
+    params(
+        ("limit" = Option<usize>, Query, description = "Max reports to return (default 50, max 500)"),
+        ("tenant_id" = Option<String>, Query, description = "Filter reports by tenant_id"),
+    ),
+    responses(
+        (status = 200, description = "Recent archive restore reports"),
+    )
+)]
+pub async fn list_archive_restores(
+    Query(params): Query<ListArchiveRestoresParams>,
+) -> Result<Json<Value>, AppError> {
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let reports = global_archive_restore_tracker().list_reports(limit, params.tenant_id.as_deref());
+    Ok(Json(json!({
+        "data": reports,
+        "returned": reports.len(),
+    })))
+}
+
+/// `GET /v1/archive/restores/{restore_id}` — fetch a single archive restore report (issue #1757).
+#[utoipa::path(
+    get,
+    path = "/v1/archive/restores/{restore_id}",
+    tag = "archive",
+    params(
+        ("restore_id" = String, Path, description = "Archive restore execution ID"),
+        ("tenant_id" = Option<String>, Query, description = "Optional tenant scope for isolation"),
+    ),
+    responses(
+        (status = 200, description = "Archive restore report", body = ArchiveRestoreReport),
+        (status = 404, description = "Restore report not found"),
+    )
+)]
+pub async fn get_archive_restore_report(
+    axum::extract::Path(restore_id): axum::extract::Path<String>,
+    Query(params): Query<ListArchiveRestoresParams>,
+) -> Result<Json<ArchiveRestoreReport>, AppError> {
+    let report = global_archive_restore_tracker()
+        .get_report(&restore_id, params.tenant_id.as_deref())
+        .ok_or_else(|| AppError::NotFound(format!("archive restore report '{restore_id}' not found")))?;
+    Ok(Json(report))
 }
 
 /// `GET /v1/archive/query` — query archived event files in cold storage.
@@ -1225,17 +1731,24 @@ pub async fn restore_from_archive(
     State(state): State<AppState>,
     Json(body): Json<RestoreFromArchiveRequest>,
 ) -> Result<Json<Value>, AppError> {
+    // Always validate untrusted input and idempotency key before touching S3 or DB.
+    validate_archive_key(&body.key, &state.config.archive_s3_prefix)?;
+    let idempotency_key = resolve_archive_idempotency_key(
+        body.idempotency_key.as_deref(),
+        body.tenant_id.as_deref(),
+        &body.key,
+        body.upsert,
+        body.dry_run,
+    )?;
+
     #[cfg(feature = "archive")]
     {
         use flate2::read::GzDecoder;
+        use sha2::{Digest, Sha256};
         use std::io::{BufRead, BufReader};
 
-        if body.key.is_empty() {
-            return Err(AppError::Validation("key must not be empty".to_string()));
-        }
-
-        let (bucket, _prefix) = match &state.config.archive_s3_bucket {
-            Some(b) => (b.clone(), state.config.archive_s3_prefix.clone()),
+        let bucket = match &state.config.archive_s3_bucket {
+            Some(b) => b.clone(),
             None => {
                 return Err(AppError::Validation(
                     "ARCHIVE_S3_BUCKET is not configured".to_string(),
@@ -1243,45 +1756,138 @@ pub async fn restore_from_archive(
             }
         };
 
+        let tracker = global_archive_restore_tracker();
+        let restore_id = match tracker.begin_or_replay(
+            &idempotency_key,
+            &body.key,
+            body.upsert,
+            body.dry_run,
+            body.tenant_id.clone(),
+        ) {
+            RestoreBeginOutcome::Replay(report) => {
+                metrics::counter!(
+                    "soroban_pulse_archive_restore_runs_total",
+                    1,
+                    "status" => "idempotent_replay"
+                );
+                return Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| {
+                    json!({
+                        "key": body.key,
+                        "idempotent_replay": true,
+                    })
+                })));
+            }
+            RestoreBeginOutcome::InProgress(active_id) => {
+                return Err(AppError::Validation(format!(
+                    "archive restore already in progress (restore_id={active_id})"
+                )));
+            }
+            RestoreBeginOutcome::Proceed(id) => id,
+        };
+
+        let started_at = chrono::Utc::now();
+        let started_instant = std::time::Instant::now();
+
         let aws_cfg = aws_config::load_from_env().await;
         let s3 = aws_sdk_s3::Client::new(&aws_cfg);
 
-        let resp = s3
+        let resp = match s3
             .get_object()
             .bucket(&bucket)
             .key(&body.key)
             .send()
             .await
-            .map_err(|e| AppError::Internal(format!("S3 get_object failed: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = "S3 get_object failed".to_string();
+                tracing::warn!(restore_id = %restore_id, key = %body.key, error = %e, "Archive download failed");
+                tracker.complete(ArchiveRestoreReport {
+                    restore_id: restore_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    key: body.key.clone(),
+                    upsert: body.upsert,
+                    dry_run: body.dry_run,
+                    idempotent_replay: false,
+                    status: ArchiveRestoreStatus::Failed,
+                    restored: 0,
+                    inserted: 0,
+                    updated: 0,
+                    skipped: 0,
+                    errors: 1,
+                    total_lines: 0,
+                    archive_sha256: String::new(),
+                    started_at,
+                    completed_at: Some(chrono::Utc::now()),
+                    duration_ms: started_instant.elapsed().as_millis() as u64,
+                    tenant_id: body.tenant_id.clone(),
+                    failure_reason: Some(reason.clone()),
+                });
+                metrics::counter!("soroban_pulse_archive_restore_runs_total", 1, "status" => "failed");
+                return Err(AppError::Internal(reason));
+            }
+        };
 
-        let bytes = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read S3 body: {e}")))?
-            .into_bytes();
+        let bytes = match resp.body.collect().await {
+            Ok(agg) => agg.into_bytes(),
+            Err(e) => {
+                let reason = "Failed to read archive payload".to_string();
+                tracing::warn!(restore_id = %restore_id, key = %body.key, error = %e, "Archive read failed");
+                tracker.complete(ArchiveRestoreReport {
+                    restore_id: restore_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    key: body.key.clone(),
+                    upsert: body.upsert,
+                    dry_run: body.dry_run,
+                    idempotent_replay: false,
+                    status: ArchiveRestoreStatus::Failed,
+                    restored: 0,
+                    inserted: 0,
+                    updated: 0,
+                    skipped: 0,
+                    errors: 1,
+                    total_lines: 0,
+                    archive_sha256: String::new(),
+                    started_at,
+                    completed_at: Some(chrono::Utc::now()),
+                    duration_ms: started_instant.elapsed().as_millis() as u64,
+                    tenant_id: body.tenant_id.clone(),
+                    failure_reason: Some(reason.clone()),
+                });
+                metrics::counter!("soroban_pulse_archive_restore_runs_total", 1, "status" => "failed");
+                return Err(AppError::Internal(reason));
+            }
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(bytes.as_ref());
+        let archive_sha256 = format!("{:x}", hasher.finalize());
 
         let decoder = GzDecoder::new(bytes.as_ref());
         let reader = BufReader::new(decoder);
 
-        let mut restored = 0usize;
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
         let mut errors = 0usize;
+        let mut total_lines = 0usize;
 
         for line in reader.lines() {
             let line = match line {
                 Ok(l) if l.trim().is_empty() => continue,
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to read line from archive");
+                    tracing::warn!(restore_id = %restore_id, error = %e, "Failed to read line from archive");
                     errors += 1;
                     continue;
                 }
             };
+            total_lines += 1;
 
             let event: serde_json::Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to parse event JSON from archive");
+                    tracing::warn!(restore_id = %restore_id, error = %e, "Failed to parse event JSON from archive");
                     errors += 1;
                     continue;
                 }
@@ -1294,6 +1900,17 @@ pub async fn restore_from_archive(
             let ledger = event["ledger"].as_i64().unwrap_or(0);
             let timestamp = event["timestamp"].as_str().unwrap_or_default();
             let event_data = &event["event_data"];
+
+            if uuid::Uuid::parse_str(id).is_err() || contract_id.is_empty() || timestamp.is_empty()
+            {
+                errors += 1;
+                continue;
+            }
+
+            if body.dry_run {
+                inserted += 1;
+                continue;
+            }
 
             let result = if body.upsert {
                 sqlx::query(
@@ -1325,24 +1942,90 @@ pub async fn restore_from_archive(
             .await;
 
             match result {
-                Ok(_) => restored += 1,
+                Ok(done) => {
+                    if done.rows_affected() == 0 {
+                        skipped += 1;
+                    } else if body.upsert {
+                        updated += 1;
+                    } else {
+                        inserted += 1;
+                    }
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to restore event from archive");
+                    tracing::warn!(restore_id = %restore_id, error = %e, "Failed to restore event from archive");
                     errors += 1;
                 }
             }
         }
 
-        crate::metrics::record_archive_restore(restored as u64);
-        Ok(Json(json!({
-            "restored": restored,
-            "errors": errors,
-            "key": body.key,
+        let restored = inserted + updated;
+        let status = if body.dry_run {
+            ArchiveRestoreStatus::DryRun
+        } else if errors > 0 {
+            ArchiveRestoreStatus::CompletedWithErrors
+        } else {
+            ArchiveRestoreStatus::Completed
+        };
+
+        let report = ArchiveRestoreReport {
+            restore_id: restore_id.clone(),
+            idempotency_key,
+            key: body.key.clone(),
+            upsert: body.upsert,
+            dry_run: body.dry_run,
+            idempotent_replay: false,
+            status,
+            restored,
+            inserted,
+            updated,
+            skipped,
+            errors,
+            total_lines,
+            archive_sha256,
+            started_at,
+            completed_at: Some(chrono::Utc::now()),
+            duration_ms: started_instant.elapsed().as_millis() as u64,
+            tenant_id: body.tenant_id,
+            failure_reason: None,
+        };
+
+        tracker.complete(report.clone());
+        metrics::counter!(
+            "soroban_pulse_archive_restore_runs_total",
+            1,
+            "status" => status.as_str()
+        );
+        metrics::counter!(
+            "soroban_pulse_archive_restore_events_total",
+            restored as u64,
+            "outcome" => "restored"
+        );
+        metrics::counter!(
+            "soroban_pulse_archive_restore_events_total",
+            skipped as u64,
+            "outcome" => "skipped"
+        );
+        metrics::counter!(
+            "soroban_pulse_archive_restore_events_total",
+            errors as u64,
+            "outcome" => "error"
+        );
+
+        Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| {
+            json!({
+                "restore_id": restore_id,
+                "restored": restored,
+                "inserted": inserted,
+                "updated": updated,
+                "skipped": skipped,
+                "errors": errors,
+                "key": body.key,
+            })
         })))
     }
     #[cfg(not(feature = "archive"))]
     {
-        let _ = (state, body);
+        let _ = (state, body, idempotency_key);
         Err(AppError::Internal("archive feature not enabled".to_string()))
     }
 }
@@ -1368,14 +2051,19 @@ pub async fn restore_from_archive(
 pub async fn get_config(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let snap = state.config_reload.snapshot();
     Json(models::ConfigResponse {
-        log_level: std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
-        rate_limit_per_minute: state.config.rate_limit_per_minute,
-        sse_keepalive_secs: state.sse_keepalive_interval_ms / 1000,
+        config_version: snap.version,
+        last_reloaded_at: snap.last_reloaded_at,
+        log_level: snap.log_level,
+        rate_limit_per_minute: snap.rate_limit_per_minute,
+        sse_keepalive_secs: snap.sse_keepalive_secs,
         health_check_timeout_ms: state.health_check_timeout_ms,
         db_max_connections: state.config.db_max_connections,
         indexer_lag_warn_threshold: state.config.indexer_lag_warn_threshold,
-        slow_query_threshold_ms: state.config.slow_query_threshold_ms,
+        slow_query_threshold_ms: snap
+            .slow_query_threshold_ms
+            .unwrap_or(state.config.slow_query_threshold_ms),
         features: state.config.features.clone(),
     })
 }
@@ -1384,11 +2072,10 @@ pub async fn get_config(
 ///
 /// `POST /v1/admin/config/reload`
 ///
-/// Reloads supported configuration options at runtime:
-/// - Log level (RUST_LOG)
-/// - Rate limits
-/// - SSE keepalive interval
-/// - TTL settings
+/// Validates all requested updates atomically against the current operational
+/// configuration version before applying any changes. Rejected updates leave
+/// the active configuration and version untouched and are returned in
+/// `rejected_updates`. Secret values are never logged or echoed.
 ///
 /// Requires ADMIN_API_KEY.
 #[utoipa::path(
@@ -1398,33 +2085,79 @@ pub async fn get_config(
     request_body = ConfigReloadRequest,
     responses(
         (status = 200, description = "Configuration reloaded successfully", body = ConfigReloadResponse),
-        (status = 400, description = "Invalid configuration"),
+        (status = 400, description = "Configuration reload rejected with rejected_updates", body = ConfigReloadResponse),
         (status = 401, description = "Unauthorized"),
+        (status = 409, description = "Configuration version conflict"),
     )
 )]
 pub async fn reload_config(
     State(state): State<AppState>,
     Json(req): Json<models::ConfigReloadRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    use tracing::info;
-    
-    // Track which settings were updated for audit logging
-    let mut updated_settings = Vec::new();
-    
-    // Validate new config before applying
-    if let Some(ref rate_limit) = req.rate_limit_per_minute {
-        if *rate_limit == 0 {
-            return Err(AppError::Validation(
-                "rate_limit_per_minute must be > 0".to_string(),
-            ));
+) -> Result<(StatusCode, Json<models::ConfigReloadResponse>), AppError> {
+    use tracing::{info, warn};
+
+    let patch = crate::config::OperationalConfigPatch {
+        expected_version: req.expected_version,
+        log_level: req.log_level.clone(),
+        rate_limit_per_minute: req.rate_limit_per_minute,
+        rate_limit_key_per_minute: req.rate_limit_key_per_minute,
+        rate_limit_key_per_hour: req.rate_limit_key_per_hour,
+        rate_limit_key_per_day: req.rate_limit_key_per_day,
+        sse_keepalive_secs: req.sse_keepalive_secs,
+        slow_query_threshold_ms: req.slow_query_threshold_ms,
+        unknown_fields: req.extra.keys().cloned().collect(),
+    };
+
+    let outcome = state.config_reload.apply(&patch).map_err(|err| match err {
+        crate::config::ConfigReloadError::VersionConflict { expected, current } => {
+            AppError::conflict(format!(
+                "configuration version conflict: expected {expected}, current {current}"
+            ))
         }
-        updated_settings.push(format!("rate_limit_per_minute: {}", rate_limit));
+    })?;
+
+    if !outcome.applied {
+        let rejected_names: Vec<&str> = outcome
+            .rejected_updates
+            .iter()
+            .map(|r| r.field.as_str())
+            .collect();
+        crate::audit_logging::log_event(
+            &state.pool,
+            "CONFIG_RELOAD_REJECTED",
+            Some(&format!(
+                "Version {}: rejected fields [{}]",
+                outcome.config_version,
+                rejected_names.join(", ")
+            )),
+        )
+        .await
+        .ok();
+
+        warn!(
+            config_version = outcome.config_version,
+            rejected_fields = ?rejected_names,
+            "operational configuration reload rejected"
+        );
+
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(models::ConfigReloadResponse {
+                success: false,
+                config_version: outcome.config_version,
+                previous_version: outcome.previous_version,
+                reloaded_at: outcome.reloaded_at,
+                message: format!(
+                    "Configuration reload rejected ({} invalid or unsupported update(s)).",
+                    outcome.rejected_updates.len()
+                ),
+                updated_fields: Vec::new(),
+                rejected_updates: outcome.rejected_updates,
+            }),
+        ));
     }
 
-    // Issue #669 / #666: per-key rate limit hot-reload
     if let Some(v) = req.rate_limit_key_per_minute {
-        updated_settings.push(format!("rate_limit_key_per_minute: {}", v));
-        // 0 means "disable" — set the env var so the next config load picks it up
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_MINUTE");
         } else {
@@ -1432,7 +2165,6 @@ pub async fn reload_config(
         }
     }
     if let Some(v) = req.rate_limit_key_per_hour {
-        updated_settings.push(format!("rate_limit_key_per_hour: {}", v));
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_HOUR");
         } else {
@@ -1440,93 +2172,57 @@ pub async fn reload_config(
         }
     }
     if let Some(v) = req.rate_limit_key_per_day {
-        updated_settings.push(format!("rate_limit_key_per_day: {}", v));
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_DAY");
         } else {
             std::env::set_var("RATE_LIMIT_KEY_PER_DAY", v.to_string());
         }
     }
-    
     if let Some(ref log_level) = req.log_level {
-        // Validate log level is one of: trace, debug, info, warn, error
-        if !matches!(log_level.to_lowercase().as_str(), "trace" | "debug" | "info" | "warn" | "error") {
-            return Err(AppError::Validation(
-                "log_level must be one of: trace, debug, info, warn, error".to_string(),
-            ));
-        }
-        updated_settings.push(format!("log_level: {}", log_level));
-        // Note: Setting RUST_LOG at runtime requires re-initializing the tracing subscriber,
-        // which we don't do in this implementation. In production, you might use
-        // a tracing-reload crate or similar.
-        std::env::set_var("RUST_LOG", log_level);
+        std::env::set_var("RUST_LOG", log_level.trim().to_ascii_lowercase());
     }
-    
-    if let Some(ref sse_keepalive) = req.sse_keepalive_secs {
-        if *sse_keepalive < 1 || *sse_keepalive > 60 {
-            return Err(AppError::Validation(
-                "sse_keepalive_secs must be between 1 and 60".to_string(),
-            ));
-        }
-        updated_settings.push(format!("sse_keepalive_secs: {}", sse_keepalive));
-    }
-    
-    // Audit log the configuration change
-    if !updated_settings.is_empty() {
+
+    if !outcome.updated_fields.is_empty() {
         crate::audit_logging::log_event(
             &state.pool,
             "CONFIG_RELOAD",
-            Some(&format!("Updated: {}", updated_settings.join(", "))),
+            Some(&format!(
+                "Version {} -> {}: Updated {}",
+                outcome.previous_version,
+                outcome.config_version,
+                outcome.updated_fields.join(", ")
+            )),
         )
         .await
         .ok();
-        
+
         info!(
-            updated_fields = ?updated_settings,
+            previous_version = outcome.previous_version,
+            config_version = outcome.config_version,
+            updated_fields = ?outcome.updated_fields,
             "configuration reloaded dynamically"
         );
     }
-    
-    Ok(Json(models::ConfigReloadResponse {
-        success: true,
-        message: format!("Configuration reloaded. Updated {} settings.", updated_settings.len()),
-        updated_fields: updated_settings,
-    }))
+
+    Ok((
+        StatusCode::OK,
+        Json(models::ConfigReloadResponse {
+            success: true,
+            config_version: outcome.config_version,
+            previous_version: outcome.previous_version,
+            reloaded_at: outcome.reloaded_at,
+            message: format!(
+                "Configuration reloaded to version {}. Updated {} settings.",
+                outcome.config_version,
+                outcome.updated_fields.len()
+            ),
+            updated_fields: outcome.updated_fields,
+            rejected_updates: Vec::new(),
+        }),
+    ))
 }
 
-#[derive(serde::Deserialize, utoipa::ToSchema)]
-pub struct ConfigReloadRequest {
-    /// New log level: trace, debug, info, warn, error
-    #[serde(default)]
-    pub log_level: Option<String>,
-    
-    /// New rate limit per minute per IP
-    #[serde(default)]
-    pub rate_limit_per_minute: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per minute (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_minute: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per hour (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_hour: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per day (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_day: Option<u32>,
-    
-    /// New SSE keepalive interval in seconds (1-60)
-    #[serde(default)]
-    pub sse_keepalive_secs: Option<u64>,
-    
-    /// New slow query threshold in milliseconds
-    #[serde(default)]
-    pub slow_query_threshold_ms: Option<u64>,
-}
+pub use crate::models::ConfigReloadRequest;
 
 // ── Issue #618: Anonymization pipeline API handlers ──────────────────────────
 
@@ -1661,11 +2357,13 @@ pub async fn get_audit_logs(
     State(state): State<AppState>,
     Query(params): Query<AuditLogQueryParams>,
 ) -> Result<Json<Value>, AppError> {
-    // Clamp limit
-    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = params.offset.unwrap_or(0).max(0);
+    let include_total = params.include_total.unwrap_or(false);
+    let cursor_key: Option<(DateTime<Utc>, Uuid)> = params
+        .cursor
+        .as_deref()
+        .map(decode_created_at_cursor)
+        .transpose()?;
 
-    // Parse optional datetime bounds
     let from_dt: Option<DateTime<Utc>> = params
         .from
         .as_deref()
@@ -1684,17 +2382,22 @@ pub async fn get_audit_logs(
         })
         .transpose()?;
 
-    if let (Some(f), Some(t)) = (from_dt, to_dt) {
-        if f >= t {
-            return Err(AppError::Validation(
-                "'from' must be before 'to'".to_string(),
-            ));
-        }
-    }
+    let bounds_cfg = crate::audit_logging::AuditQueryBoundsConfig::from_config(&state.config);
+    let bounds = crate::audit_logging::resolve_audit_query_bounds(
+        Utc::now(),
+        from_dt,
+        to_dt,
+        params.limit,
+        params.offset,
+        cursor_key.is_some(),
+        &bounds_cfg,
+    )?;
 
-    // Build WHERE conditions with positional bind params
-    let mut conditions: Vec<String> = Vec::new();
-    let mut idx: i32 = 1;
+    let mut conditions: Vec<String> = vec![
+        "(expires_at IS NULL OR expires_at > NOW())".to_string(),
+        "created_at >= $1".to_string(),
+    ];
+    let mut idx: i32 = 2;
 
     if params.event_type.is_some() {
         conditions.push(format!("event_type = ${idx}"));
@@ -1716,34 +2419,35 @@ pub async fn get_audit_logs(
         conditions.push(format!("success = ${idx}"));
         idx += 1;
     }
-    if from_dt.is_some() {
-        conditions.push(format!("created_at >= ${idx}"));
-        idx += 1;
-    }
-    if to_dt.is_some() {
+    if bounds.to.is_some() {
         conditions.push(format!("created_at <= ${idx}"));
         idx += 1;
     }
 
-    let where_clause = if conditions.is_empty() {
-        String::new()
+    let where_clause = format!("WHERE {}", conditions.join(" AND "));
+
+    let total: Option<i64> = if include_total {
+        let count_sql = format!("SELECT COUNT(*) FROM audit_logs {where_clause}");
+        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql).bind(bounds.effective_from);
+        if let Some(ref v) = params.event_type    { count_q = count_q.bind(v); }
+        if let Some(ref v) = params.resource_type { count_q = count_q.bind(v); }
+        if let Some(ref v) = params.user_email    { count_q = count_q.bind(v); }
+        if let Some(ref v) = params.severity      { count_q = count_q.bind(v); }
+        if let Some(v)     = params.success       { count_q = count_q.bind(v); }
+        if let Some(v)     = bounds.to            { count_q = count_q.bind(v); }
+        Some(count_q.fetch_one(&state.pool).await?)
     } else {
-        format!("WHERE {}", conditions.join(" AND "))
+        None
     };
 
-    // Count total matching rows
-    let count_sql = format!("SELECT COUNT(*) FROM audit_logs {where_clause}");
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
-    if let Some(ref v) = params.event_type    { count_q = count_q.bind(v); }
-    if let Some(ref v) = params.resource_type { count_q = count_q.bind(v); }
-    if let Some(ref v) = params.user_email    { count_q = count_q.bind(v); }
-    if let Some(ref v) = params.severity      { count_q = count_q.bind(v); }
-    if let Some(v)     = params.success       { count_q = count_q.bind(v); }
-    if let Some(v)     = from_dt              { count_q = count_q.bind(v); }
-    if let Some(v)     = to_dt               { count_q = count_q.bind(v); }
-    let total: i64 = count_q.fetch_one(&state.pool).await?;
+    let mut data_conditions: Vec<String> = conditions;
+    let mut data_idx: i32 = idx;
+    if cursor_key.is_some() {
+        data_conditions.push(format!("(created_at, id) < (${data_idx}, ${})", data_idx + 1));
+        data_idx += 2;
+    }
+    let data_where = format!("WHERE {}", data_conditions.join(" AND "));
 
-    // Fetch page
     let data_sql = format!(
         "SELECT id, event_type, action, resource_type, resource_id, \
          resource_description, request_path, request_method, \
@@ -1751,23 +2455,37 @@ pub async fn get_audit_logs(
          changes, old_value, new_value, \
          status_code, success, error_message, \
          created_by, severity, created_at, expires_at \
-         FROM audit_logs {where_clause} \
-         ORDER BY created_at DESC \
-         LIMIT ${idx} OFFSET ${}",
-        idx + 1
+         FROM audit_logs {data_where} \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT ${data_idx} OFFSET ${}",
+        data_idx + 1
     );
 
-    let mut data_q = sqlx::query(&data_sql);
+    let mut data_q = sqlx::query(&data_sql).bind(bounds.effective_from);
     if let Some(ref v) = params.event_type    { data_q = data_q.bind(v); }
     if let Some(ref v) = params.resource_type { data_q = data_q.bind(v); }
     if let Some(ref v) = params.user_email    { data_q = data_q.bind(v); }
     if let Some(ref v) = params.severity      { data_q = data_q.bind(v); }
     if let Some(v)     = params.success       { data_q = data_q.bind(v); }
-    if let Some(v)     = from_dt              { data_q = data_q.bind(v); }
-    if let Some(v)     = to_dt               { data_q = data_q.bind(v); }
-    data_q = data_q.bind(limit).bind(offset);
+    if let Some(v)     = bounds.to            { data_q = data_q.bind(v); }
+    if let Some((created_at, id)) = cursor_key { data_q = data_q.bind(created_at).bind(id); }
+    data_q = data_q.bind(bounds.limit + 1).bind(bounds.offset);
 
-    let rows = data_q.fetch_all(&state.pool).await?;
+    let mut rows = data_q.fetch_all(&state.pool).await?;
+    let has_more = rows.len() as i64 > bounds.limit;
+    if has_more {
+        rows.truncate(bounds.limit as usize);
+    }
+
+    let next_cursor: Option<String> = if has_more {
+        rows.last().and_then(|row| {
+            let created_at = row.try_get::<DateTime<Utc>, _>("created_at").ok()?;
+            let id = row.try_get::<Uuid, _>("id").ok()?;
+            Some(encode_created_at_cursor(created_at, id))
+        })
+    } else {
+        None
+    };
 
     let entries: Vec<Value> = rows
         .iter()
@@ -1801,10 +2519,15 @@ pub async fn get_audit_logs(
         .collect();
 
     Ok(Json(json!({
-        "data":   entries,
-        "total":  total,
-        "limit":  limit,
-        "offset": offset,
+        "data":              entries,
+        "total":             total,
+        "limit":             bounds.limit,
+        "offset":            bounds.offset,
+        "has_more":          has_more,
+        "next_cursor":       next_cursor,
+        "retention_days":    bounds.retention_days,
+        "retention_cutoff":  bounds.retention_cutoff,
+        "retention_clamped": bounds.retention_clamped,
     })))
 }
 
@@ -1820,6 +2543,8 @@ pub struct AuditLogQueryParams {
     pub to:            Option<String>,
     pub limit:         Option<i64>,
     pub offset:        Option<i64>,
+    pub cursor:        Option<String>,
+    pub include_total: Option<bool>,
 }
 
 // ── Issue #673: Dedicated /v1/export/* endpoints ─────────────────────────────
@@ -2056,6 +2781,9 @@ pub async fn update_adaptive_pool_config(
     State(state): State<AppState>,
     Json(new_config): Json<crate::db_pool::adaptive::AdaptivePoolConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(e) = new_config.validate() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
+    }
     state.adaptive_pool.apply_config(new_config).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
@@ -2301,991 +3029,138 @@ pub async fn get_feature_flag_status(
     })))
 }
 
-// ============================================================================
-// Issues #1750, #1752, #1754, #1756: Warehouse checkpoints, retention dry-run
-// previews, admin query-plan diagnostics, and per-tenant retention policies.
-// ============================================================================
+#[cfg(test)]
+mod archive_restore_tests {
+    use super::*;
 
-fn has_admin_credentials(headers: &HeaderMap, admin_api_keys: &[secrecy::SecretString]) -> bool {
-    if is_admin_request(headers, admin_api_keys) {
-        return true;
-    }
-    headers
-        .get("x-admin-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|provided| {
-            admin_api_keys
-                .iter()
-                .any(|expected| expected.expose_secret().as_str() == provided)
-        })
-        .unwrap_or(false)
-}
-
-fn enforce_admin_key_if_configured(
-    headers: &HeaderMap,
-    config: &crate::config::Config,
-    fail_closed_when_unset: bool,
-) -> Result<(), AppError> {
-    if config.admin_api_keys.is_empty() {
-        if fail_closed_when_unset {
-            return Err(AppError::Forbidden(
-                "admin privileges required; ADMIN_API_KEY is not configured".to_string(),
-            ));
-        }
-        return Ok(());
-    }
-    if !has_admin_credentials(headers, &config.admin_api_keys) {
-        return Err(AppError::Forbidden(
-            "admin privileges required for this operation".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn resolve_scoped_tenant(
-    caller_tenant: Option<&str>,
-    requested_tenant: Option<&str>,
-) -> Result<Option<String>, AppError> {
-    if let Some(req_tid) = requested_tenant {
-        crate::warehouse::tenant_retention::validate_tenant_id(req_tid)
-            .map_err(AppError::Validation)?;
-    }
-    match (caller_tenant, requested_tenant) {
-        (Some(caller), Some(requested)) if caller != requested => Err(AppError::Forbidden(
-            "cross-tenant access is not permitted".to_string(),
-        )),
-        (Some(caller), _) => Ok(Some(caller.to_string())),
-        (None, Some(requested)) => Ok(Some(requested.to_string())),
-        (None, None) => Ok(None),
-    }
-}
-
-fn checkpoint_store_for_config(
-    config: &crate::config::Config,
-) -> Result<Box<dyn crate::warehouse::incremental::CheckpointStore>, AppError> {
-    if let Some(ref dir) = config.warehouse_checkpoint_dir {
-        let store = crate::warehouse::incremental::FileCheckpointStore::new(dir)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        Ok(Box::new(store))
-    } else {
-        Ok(Box::new(GlobalCheckpointStoreRef))
-    }
-}
-
-struct GlobalCheckpointStoreRef;
-
-impl crate::warehouse::incremental::CheckpointStore for GlobalCheckpointStoreRef {
-    fn get(
-        &self,
-        checkpoint_id: &str,
-    ) -> Result<Option<crate::warehouse::incremental::ExportCheckpoint>, crate::warehouse::WarehouseError>
-    {
-        crate::warehouse::incremental::global_checkpoint_store().get(checkpoint_id)
+    #[test]
+    fn validate_archive_key_rejects_traversal_and_prefix_escape() {
+        assert!(validate_archive_key("", "archives").is_err());
+        assert!(validate_archive_key("../secret.ndjson.gz", "archives").is_err());
+        assert!(validate_archive_key("archives/../other/file.gz", "archives").is_err());
+        assert!(validate_archive_key("/archives/2026/01/01/events.ndjson.gz", "archives").is_err());
+        assert!(validate_archive_key("other/2026/01/01/events.ndjson.gz", "archives").is_err());
+        assert!(validate_archive_key("archives/2026/01/01/events.ndjson.gz", "archives").is_ok());
+        assert!(validate_archive_key("2026/01/01/events.ndjson.gz", "").is_ok());
     }
 
-    fn save(
-        &self,
-        checkpoint: &crate::warehouse::incremental::ExportCheckpoint,
-    ) -> Result<(), crate::warehouse::WarehouseError> {
-        crate::warehouse::incremental::global_checkpoint_store().save(checkpoint)
-    }
-
-    fn delete(&self, checkpoint_id: &str) -> Result<bool, crate::warehouse::WarehouseError> {
-        crate::warehouse::incremental::global_checkpoint_store().delete(checkpoint_id)
-    }
-
-    fn list(
-        &self,
-        tenant_id: Option<&str>,
-    ) -> Result<Vec<crate::warehouse::incremental::ExportCheckpoint>, crate::warehouse::WarehouseError>
-    {
-        crate::warehouse::incremental::global_checkpoint_store().list(tenant_id)
-    }
-}
-
-/// Query parameters for listing warehouse incremental export checkpoints.
-#[derive(Debug, serde::Deserialize)]
-pub struct ListWarehouseCheckpointsParams {
-    pub tenant_id: Option<String>,
-}
-
-/// Request payload for resuming a warehouse incremental export from a checkpoint.
-#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
-pub struct ResumeWarehouseExportRequest {
-    /// Destination warehouse kind: `"bigquery"` or `"snowflake"`.
-    pub kind: String,
-    pub dataset_or_schema: String,
-    pub table: String,
-    #[serde(default)]
-    pub watermark_column: Option<String>,
-    #[serde(default)]
-    pub batch_size: Option<usize>,
-    #[serde(default)]
-    pub tenant_id: Option<String>,
-    #[serde(default)]
-    pub resume_token: Option<String>,
-    /// Maximum number of events to load from Postgres for this export batch (default 1000, max 10000).
-    #[serde(default)]
-    pub limit: Option<i64>,
-}
-
-struct NoopCheckpointExporter;
-
-impl crate::warehouse::WarehouseExporter for NoopCheckpointExporter {
-    fn ensure_schema(
-        &self,
-        _config: &crate::warehouse::WarehouseExportConfig,
-    ) -> Result<(), crate::warehouse::WarehouseError> {
-        Ok(())
-    }
-
-    fn export_rows(
-        &self,
-        _config: &crate::warehouse::WarehouseExportConfig,
-        rows: &[serde_json::Value],
-    ) -> Result<crate::warehouse::WarehouseExportResult, crate::warehouse::WarehouseError> {
-        Ok(crate::warehouse::WarehouseExportResult {
-            rows_exported: rows.len() as u64,
-            batches: if rows.is_empty() { 0 } else { 1 },
-            last_watermark: None,
-            errors: Vec::new(),
-        })
-    }
-}
-
-/// `GET /v1/admin/warehouse/checkpoints` — list resumable warehouse export checkpoints (Issue #1750).
-#[utoipa::path(
-    get,
-    path = "/v1/admin/warehouse/checkpoints",
-    tag = "admin",
-    params(
-        ("tenant_id" = Option<String>, Query, description = "Optional tenant filter (global admin only)"),
-    ),
-    responses(
-        (status = 200, description = "List of warehouse export checkpoints"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn list_warehouse_checkpoints(
-    State(state): State<AppState>,
-    Query(params): Query<ListWarehouseCheckpointsParams>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-) -> Result<Json<Value>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-    let scoped_tenant = resolve_scoped_tenant(caller_tenant, params.tenant_id.as_deref())?;
-
-    let store = checkpoint_store_for_config(&state.config)?;
-    let checkpoints = store
-        .list(scoped_tenant.as_deref())
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    Ok(Json(json!({
-        "checkpoints": checkpoints,
-        "count": checkpoints.len(),
-        "tenant_id": scoped_tenant,
-    })))
-}
-
-/// `GET /v1/admin/warehouse/checkpoints/{checkpoint_id}` — fetch a single checkpoint (Issue #1750).
-#[utoipa::path(
-    get,
-    path = "/v1/admin/warehouse/checkpoints/{checkpoint_id}",
-    tag = "admin",
-    params(
-        ("checkpoint_id" = String, Path, description = "Checkpoint identifier"),
-    ),
-    responses(
-        (status = 200, description = "Warehouse export checkpoint"),
-        (status = 403, description = "Forbidden"),
-        (status = 404, description = "Not found"),
-    )
-)]
-pub async fn get_warehouse_checkpoint(
-    State(state): State<AppState>,
-    Path(checkpoint_id): Path<String>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-) -> Result<Json<Value>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-
-    let store = checkpoint_store_for_config(&state.config)?;
-    let checkpoint = store
-        .get(&checkpoint_id)
-        .map_err(|e| match e {
-            crate::warehouse::WarehouseError::Validation(msg) => AppError::Validation(msg),
-            other => AppError::Internal(other.to_string()),
-        })?
-        .ok_or_else(|| AppError::NotFound(format!("checkpoint '{checkpoint_id}' not found")))?;
-
-    if let Some(caller) = caller_tenant {
-        if checkpoint.tenant_id.as_deref() != Some(caller) {
-            return Err(AppError::Forbidden(
-                "cross-tenant checkpoint access is not permitted".to_string(),
-            ));
-        }
-    }
-
-    Ok(Json(json!({ "checkpoint": checkpoint })))
-}
-
-/// `DELETE /v1/admin/warehouse/checkpoints/{checkpoint_id}` — reset a checkpoint (Issue #1750).
-#[utoipa::path(
-    delete,
-    path = "/v1/admin/warehouse/checkpoints/{checkpoint_id}",
-    tag = "admin",
-    params(
-        ("checkpoint_id" = String, Path, description = "Checkpoint identifier"),
-    ),
-    responses(
-        (status = 200, description = "Checkpoint deleted"),
-        (status = 403, description = "Forbidden"),
-        (status = 404, description = "Not found"),
-    )
-)]
-pub async fn delete_warehouse_checkpoint(
-    State(state): State<AppState>,
-    Path(checkpoint_id): Path<String>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-) -> Result<Json<Value>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-
-    let store = checkpoint_store_for_config(&state.config)?;
-    if let Some(caller) = caller_tenant {
-        if let Some(existing) = store
-            .get(&checkpoint_id)
-            .map_err(|e| AppError::Internal(e.to_string()))?
-        {
-            if existing.tenant_id.as_deref() != Some(caller) {
-                return Err(AppError::Forbidden(
-                    "cross-tenant checkpoint deletion is not permitted".to_string(),
-                ));
-            }
-        }
-    }
-
-    let deleted = store.delete(&checkpoint_id).map_err(|e| match e {
-        crate::warehouse::WarehouseError::Validation(msg) => AppError::Validation(msg),
-        other => AppError::Internal(other.to_string()),
-    })?;
-
-    if !deleted {
-        return Err(AppError::NotFound(format!(
-            "checkpoint '{checkpoint_id}' not found"
-        )));
-    }
-
-    tracing::info!(checkpoint_id = %checkpoint_id, "Warehouse export checkpoint deleted");
-    Ok(Json(json!({
-        "deleted": true,
-        "checkpoint_id": checkpoint_id,
-    })))
-}
-
-/// `POST /v1/admin/warehouse/exports/resume` — run or resume a checkpointed incremental warehouse export (Issue #1750).
-#[utoipa::path(
-    post,
-    path = "/v1/admin/warehouse/exports/resume",
-    tag = "admin",
-    request_body = ResumeWarehouseExportRequest,
-    responses(
-        (status = 200, description = "Incremental export completed with updated checkpoint"),
-        (status = 400, description = "Validation error"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn resume_warehouse_export(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    Json(req): Json<ResumeWarehouseExportRequest>,
-) -> Result<Json<Value>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-    let scoped_tenant = resolve_scoped_tenant(caller_tenant, req.tenant_id.as_deref())?;
-
-    let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
-        "bigquery" => crate::warehouse::WarehouseKind::BigQuery,
-        "snowflake" => crate::warehouse::WarehouseKind::Snowflake,
-        other => {
-            return Err(AppError::Validation(format!(
-                "unsupported warehouse kind '{other}'; expected 'bigquery' or 'snowflake'"
-            )))
-        }
-    };
-
-    let batch_size = req
-        .batch_size
-        .unwrap_or(state.config.warehouse_export_batch_size);
-    if batch_size == 0 || batch_size > 50_000 {
-        return Err(AppError::Validation(
-            "batch_size must be between 1 and 50000".to_string(),
-        ));
-    }
-
-    let export_config = crate::warehouse::WarehouseExportConfig {
-        kind,
-        dataset_or_schema: req.dataset_or_schema,
-        table: req.table,
-        incremental: true,
-        watermark_column: req
-            .watermark_column
-            .unwrap_or_else(|| "ingested_at".to_string()),
-        batch_size,
-    };
-
-    let limit = req.limit.unwrap_or(1_000).clamp(1, 10_000);
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
-        "SELECT id::text AS event_id, ledger AS ledger_sequence, contract_id, event_type, \
-         event_data, tx_hash, created_at AS ingested_at FROM events",
-    );
-    if let Some(ref tid) = scoped_tenant {
-        qb.push(" WHERE tenant_id = ");
-        qb.push_bind(tid.clone());
-    }
-    qb.push(" ORDER BY created_at ASC, id ASC LIMIT ");
-    qb.push_bind(limit);
-
-    let db_rows = qb
-        .build()
-        .fetch_all(&state.read_pool)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to query events for warehouse export: {e}")))?;
-
-    let mut json_rows = Vec::with_capacity(db_rows.len());
-    for row in db_rows {
-        let event_id: String = row.try_get("event_id")?;
-        let ledger_sequence: i64 = row.try_get("ledger_sequence")?;
-        let contract_id: String = row.try_get("contract_id")?;
-        let event_type: String = row.try_get("event_type")?;
-        let event_data: Value = row.try_get("event_data")?;
-        let tx_hash: String = row.try_get("tx_hash")?;
-        let ingested_at: DateTime<Utc> = row.try_get("ingested_at")?;
-        json_rows.push(json!({
-            "event_id": event_id,
-            "ledger_sequence": ledger_sequence,
-            "contract_id": contract_id,
-            "event_type": event_type,
-            "payload": event_data,
-            "tx_hash": tx_hash,
-            "ingested_at": ingested_at.to_rfc3339(),
-        }));
-    }
-
-    let store = checkpoint_store_for_config(&state.config)?;
-    let exporter = NoopCheckpointExporter;
-    let outcome = crate::warehouse::export_to_warehouse_resumable(
-        &exporter,
-        &export_config,
-        &json_rows,
-        store.as_ref(),
-        scoped_tenant.as_deref(),
-        req.resume_token.as_deref(),
-    )
-    .map_err(|err| match err.error {
-        crate::warehouse::WarehouseError::Validation(msg) => AppError::Validation(msg),
-        crate::warehouse::WarehouseError::Auth(msg) => AppError::Forbidden(msg),
-        other => AppError::Internal(other.to_string()),
-    })?;
-
-    tracing::info!(
-        checkpoint_id = %outcome.checkpoint.checkpoint_id,
-        rows_exported = outcome.export.rows_exported,
-        batches = outcome.export.batches,
-        "Completed resumable warehouse incremental export"
-    );
-
-    Ok(Json(json!({
-        "rows_exported": outcome.export.rows_exported,
-        "batches": outcome.export.batches,
-        "resumed_from_watermark": outcome.resumed_from_watermark,
-        "checkpoint": outcome.checkpoint,
-    })))
-}
-
-/// `POST /v1/admin/retention/dry-run` — non-destructive dry-run preview for retention and archival (Issue #1752).
-#[utoipa::path(
-    post,
-    path = "/v1/admin/retention/dry-run",
-    tag = "admin",
-    request_body = crate::warehouse::retention_preview::RetentionDryRunRequest,
-    responses(
-        (status = 200, description = "Non-destructive retention and archival preview", body = crate::warehouse::retention_preview::RetentionDryRunPreview),
-        (status = 400, description = "Validation error"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn preview_retention_and_archival(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    Json(req): Json<crate::warehouse::retention_preview::RetentionDryRunRequest>,
-) -> Result<Json<crate::warehouse::retention_preview::RetentionDryRunPreview>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    if !state.config.retention_dry_run_enabled {
-        return Err(AppError::Forbidden(
-            "retention dry-run previews are disabled by server configuration".to_string(),
-        ));
-    }
-
-    if let Some(ref cid) = req.contract_id {
-        validate_contract_id(cid)?;
-    }
-
-    let caller_tenant = extract_tenant_id(&extensions);
-    let scoped_tenant = resolve_scoped_tenant(caller_tenant, req.tenant_id.as_deref())?;
-
-    let effective_policy = crate::warehouse::tenant_retention::global_tenant_retention_store()
-        .resolve_effective(
-            scoped_tenant.as_deref(),
-            &state.config.tenant_retention_policies,
-            state.config.retention_days,
-            state.config.archive_after_days,
+    #[test]
+    fn resolve_idempotency_key_validates_and_derives_deterministically() {
+        assert!(resolve_archive_idempotency_key(Some(""), None, "k", false, false).is_err());
+        assert!(
+            resolve_archive_idempotency_key(Some("bad key/!"), None, "k", false, false).is_err()
         );
+        let explicit =
+            resolve_archive_idempotency_key(Some("req-123_abc:1"), None, "k", false, false)
+                .unwrap();
+        assert_eq!(explicit, "req-123_abc:1");
 
-    let now = Utc::now();
-    let params = crate::warehouse::retention_preview::validate_dry_run_request(
-        &req,
-        &effective_policy,
-        state.config.retention_preview_max_sample_rows,
-        state.config.max_tenant_retention_days,
-        now,
-    )
-    .map_err(AppError::Validation)?;
+        let auto1 = resolve_archive_idempotency_key(None, Some("t1"), "a/b.gz", false, false)
+            .unwrap();
+        let auto2 = resolve_archive_idempotency_key(None, Some("t1"), "a/b.gz", false, false)
+            .unwrap();
+        let auto_upsert =
+            resolve_archive_idempotency_key(None, Some("t1"), "a/b.gz", true, false).unwrap();
+        let auto_other_tenant =
+            resolve_archive_idempotency_key(None, Some("t2"), "a/b.gz", false, false).unwrap();
+        assert_eq!(auto1, auto2);
+        assert_ne!(auto1, auto_upsert);
+        assert_ne!(auto1, auto_other_tenant);
+    }
 
-    let include_prune = matches!(
-        params.operation,
-        crate::warehouse::retention_preview::RetentionOperationKind::Prune
-            | crate::warehouse::retention_preview::RetentionOperationKind::All
-    );
-    let include_archive = matches!(
-        params.operation,
-        crate::warehouse::retention_preview::RetentionOperationKind::Archive
-            | crate::warehouse::retention_preview::RetentionOperationKind::All
-    );
+    #[test]
+    fn tracker_enforces_idempotency_concurrency_and_tenant_isolation() {
+        let tracker = ArchiveRestoreTracker::new(3);
 
-    let mut events_eligible_for_prune: u64 = 0;
-    let mut estimated_bytes_to_reclaim: u64 = 0;
-    let mut sample_event_ids: Vec<String> = Vec::new();
-    let mut partitions_eligible_to_drop = Vec::new();
+        // First call proceeds.
+        let id = match tracker.begin_or_replay(
+            "idem-1",
+            "archives/2026/01/01/events.ndjson.gz",
+            false,
+            false,
+            Some("tenant-a".to_string()),
+        ) {
+            RestoreBeginOutcome::Proceed(id) => id,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
 
-    if include_prune && params.retention_days > 0 {
-        let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
-            "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(pg_column_size(event_data)), 0)::bigint AS bytes \
-             FROM events WHERE created_at < ",
-        );
-        qb.push_bind(params.retention_cutoff);
-        if let Some(ref tid) = params.tenant_id {
-            qb.push(" AND tenant_id = ");
-            qb.push_bind(tid.clone());
+        // Concurrent duplicate while in progress is rejected.
+        match tracker.begin_or_replay(
+            "idem-1",
+            "archives/2026/01/01/events.ndjson.gz",
+            false,
+            false,
+            Some("tenant-a".to_string()),
+        ) {
+            RestoreBeginOutcome::InProgress(active) => assert_eq!(active, id),
+            other => panic!("expected InProgress, got {other:?}"),
         }
-        if let Some(ref cid) = params.contract_id {
-            qb.push(" AND contract_id = ");
-            qb.push_bind(cid.clone());
-        }
 
-        let row = qb
-            .build()
-            .fetch_one(&state.read_pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("retention dry-run count query failed: {e}")))?;
-        events_eligible_for_prune = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
-        estimated_bytes_to_reclaim = row.try_get::<i64, _>("bytes").unwrap_or(0).max(0) as u64;
+        // Complete the restore.
+        tracker.complete(ArchiveRestoreReport {
+            restore_id: id.clone(),
+            idempotency_key: "idem-1".to_string(),
+            key: "archives/2026/01/01/events.ndjson.gz".to_string(),
+            upsert: false,
+            dry_run: false,
+            idempotent_replay: false,
+            status: ArchiveRestoreStatus::Completed,
+            restored: 42,
+            inserted: 42,
+            updated: 0,
+            skipped: 3,
+            errors: 0,
+            total_lines: 45,
+            archive_sha256: "deadbeef".to_string(),
+            started_at: chrono::Utc::now(),
+            completed_at: Some(chrono::Utc::now()),
+            duration_ms: 15,
+            tenant_id: Some("tenant-a".to_string()),
+            failure_reason: None,
+        });
 
-        if params.sample_limit > 0 && events_eligible_for_prune > 0 {
-            let mut sqb: QueryBuilder<sqlx::Postgres> =
-                QueryBuilder::new("SELECT id::text AS id FROM events WHERE created_at < ");
-            sqb.push_bind(params.retention_cutoff);
-            if let Some(ref tid) = params.tenant_id {
-                sqb.push(" AND tenant_id = ");
-                sqb.push_bind(tid.clone());
+        // Subsequent call replays the completed report without re-running.
+        match tracker.begin_or_replay(
+            "idem-1",
+            "archives/2026/01/01/events.ndjson.gz",
+            false,
+            false,
+            Some("tenant-a".to_string()),
+        ) {
+            RestoreBeginOutcome::Replay(report) => {
+                assert!(report.idempotent_replay);
+                assert_eq!(report.restored, 42);
+                assert_eq!(report.skipped, 3);
+                assert_eq!(report.restore_id, id);
             }
-            if let Some(ref cid) = params.contract_id {
-                sqb.push(" AND contract_id = ");
-                sqb.push_bind(cid.clone());
-            }
-            sqb.push(" ORDER BY created_at ASC LIMIT ");
-            sqb.push_bind(params.sample_limit as i64);
-
-            let sample_rows = sqb
-                .build()
-                .fetch_all(&state.read_pool)
-                .await
-                .map_err(|e| AppError::Internal(format!("retention dry-run sample query failed: {e}")))?;
-            sample_event_ids = sample_rows
-                .into_iter()
-                .filter_map(|r| r.try_get::<String, _>("id").ok())
-                .collect();
+            other => panic!("expected Replay, got {other:?}"),
         }
 
-        // Non-destructive partition preview (dry_run = true) for global scope.
-        if params.tenant_id.is_none() && params.contract_id.is_none() {
-            let retention_months = std::cmp::max(1, params.retention_days / 30) as i32;
-            if let Ok(part_rows) = sqlx::query(
-                "SELECT partition_name, dropped, reason FROM drop_old_partitions($1, true)",
-            )
-            .bind(retention_months)
-            .fetch_all(&state.read_pool)
-            .await
-            {
-                for r in part_rows {
-                    partitions_eligible_to_drop.push(
-                        crate::warehouse::retention_preview::PartitionPreview {
-                            partition_name: r.try_get("partition_name").unwrap_or_default(),
-                            would_drop: r.try_get("dropped").unwrap_or(false),
-                            reason: r.try_get("reason").unwrap_or_default(),
-                        },
-                    );
-                }
-            }
+        // Tenant isolation: tenant-b cannot view tenant-a's report.
+        assert!(tracker.get_report(&id, Some("tenant-b")).is_none());
+        assert!(tracker.get_report(&id, Some("tenant-a")).is_some());
+        assert!(tracker.list_reports(10, Some("tenant-b")).is_empty());
+        assert_eq!(tracker.list_reports(10, Some("tenant-a")).len(), 1);
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_when_bounded_history_exceeded() {
+        let tracker = ArchiveRestoreTracker::new(2);
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let RestoreBeginOutcome::Proceed(id) = tracker.begin_or_replay(
+                &format!("k-{i}"),
+                &format!("archives/file-{i}.gz"),
+                false,
+                false,
+                None,
+            ) else {
+                panic!("expected Proceed");
+            };
+            ids.push(id);
         }
+        assert!(tracker.get_report(&ids[0], None).is_none());
+        assert!(tracker.get_report(&ids[1], None).is_some());
+        assert!(tracker.get_report(&ids[2], None).is_some());
     }
-
-    let mut events_eligible_for_archive: u64 = 0;
-    let mut estimated_archive_bytes: u64 = 0;
-    let mut archive_dates: Vec<String> = Vec::new();
-
-    if include_archive {
-        let mut aqb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
-            "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(pg_column_size(event_data)), 0)::bigint AS bytes \
-             FROM events WHERE timestamp < ",
-        );
-        aqb.push_bind(params.archive_cutoff);
-        if let Some(ref tid) = params.tenant_id {
-            aqb.push(" AND tenant_id = ");
-            aqb.push_bind(tid.clone());
-        }
-        if let Some(ref cid) = params.contract_id {
-            aqb.push(" AND contract_id = ");
-            aqb.push_bind(cid.clone());
-        }
-
-        let row = aqb
-            .build()
-            .fetch_one(&state.read_pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("archive dry-run count query failed: {e}")))?;
-        events_eligible_for_archive = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
-        estimated_archive_bytes = row.try_get::<i64, _>("bytes").unwrap_or(0).max(0) as u64;
-
-        if events_eligible_for_archive > 0 {
-            let mut dqb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
-                "SELECT DISTINCT TO_CHAR(DATE(timestamp), 'YYYY-MM-DD') AS day \
-                 FROM events WHERE timestamp < ",
-            );
-            dqb.push_bind(params.archive_cutoff);
-            if let Some(ref tid) = params.tenant_id {
-                dqb.push(" AND tenant_id = ");
-                dqb.push_bind(tid.clone());
-            }
-            if let Some(ref cid) = params.contract_id {
-                dqb.push(" AND contract_id = ");
-                dqb.push_bind(cid.clone());
-            }
-            dqb.push(" ORDER BY 1 LIMIT 366");
-
-            let date_rows = dqb
-                .build()
-                .fetch_all(&state.read_pool)
-                .await
-                .map_err(|e| AppError::Internal(format!("archive dry-run date query failed: {e}")))?;
-            archive_dates = date_rows
-                .into_iter()
-                .filter_map(|r| r.try_get::<String, _>("day").ok())
-                .collect();
-        }
-    }
-
-    let warnings = crate::warehouse::retention_preview::build_preview_warnings(
-        &params,
-        state.config.archive_s3_bucket.is_some(),
-    );
-
-    tracing::info!(
-        operation = ?params.operation,
-        tenant_id = params.tenant_id.as_deref().unwrap_or("global"),
-        events_eligible_for_prune,
-        events_eligible_for_archive,
-        "Completed non-destructive retention/archival dry-run preview"
-    );
-
-    Ok(Json(
-        crate::warehouse::retention_preview::RetentionDryRunPreview {
-            dry_run: true,
-            mutated: false,
-            operation: params.operation,
-            tenant_id: params.tenant_id,
-            contract_id: params.contract_id,
-            policy_source: params.policy_source,
-            effective_retention_days: params.retention_days,
-            effective_archive_after_days: params.archive_after_days,
-            retention_cutoff: params.retention_cutoff,
-            archive_cutoff: params.archive_cutoff,
-            events_eligible_for_prune,
-            events_eligible_for_archive,
-            estimated_bytes_to_reclaim,
-            estimated_archive_bytes,
-            archive_dates,
-            partitions_eligible_to_drop,
-            tier_summary: None,
-            sample_event_ids,
-            warnings,
-        },
-    ))
-}
-
-/// Request payload for `POST /v1/admin/diagnostics/query-plan` (Issue #1754).
-#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
-pub struct AdminQueryPlanRequest {
-    #[serde(default)]
-    pub contract_id: Option<String>,
-    #[serde(default)]
-    pub event_type: Option<String>,
-    #[serde(default)]
-    pub from_ledger: Option<i64>,
-    #[serde(default)]
-    pub to_ledger: Option<i64>,
-    #[serde(default)]
-    pub tenant_id: Option<String>,
-    #[serde(default)]
-    pub limit: Option<i64>,
-    /// Run `EXPLAIN ANALYZE` (requires `QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE=true`).
-    #[serde(default)]
-    pub analyze: bool,
-    /// Include buffer statistics (requires `analyze = true`).
-    #[serde(default)]
-    pub buffers: bool,
-}
-
-/// `POST /v1/admin/diagnostics/query-plan` — request-scoped EXPLAIN diagnostics for admins (Issue #1754).
-#[utoipa::path(
-    post,
-    path = "/v1/admin/diagnostics/query-plan",
-    tag = "admin",
-    request_body = AdminQueryPlanRequest,
-    responses(
-        (status = 200, description = "Sanitized PostgreSQL query plan diagnostics", body = crate::warehouse::query_plan::QueryPlanDiagnostics),
-        (status = 400, description = "Validation error"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn admin_query_plan_diagnostics(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    Json(req): Json<AdminQueryPlanRequest>,
-) -> Result<Json<crate::warehouse::query_plan::QueryPlanDiagnostics>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, true)?;
-    if !state.config.query_plan_diagnostics_enabled {
-        return Err(AppError::Forbidden(
-            "query-plan diagnostics are disabled by server configuration".to_string(),
-        ));
-    }
-
-    if req.analyze && !state.config.query_plan_diagnostics_allow_analyze {
-        return Err(AppError::Validation(
-            "EXPLAIN ANALYZE is disabled by server configuration (QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE=false)"
-                .to_string(),
-        ));
-    }
-    if req.buffers && !req.analyze {
-        return Err(AppError::Validation(
-            "buffers=true requires analyze=true".to_string(),
-        ));
-    }
-    if let Some(ref cid) = req.contract_id {
-        validate_contract_id(cid)?;
-    }
-    if let (Some(from), Some(to)) = (req.from_ledger, req.to_ledger) {
-        if from > to {
-            return Err(AppError::Validation(
-                "from_ledger must be <= to_ledger".to_string(),
-            ));
-        }
-    }
-
-    let caller_tenant = extract_tenant_id(&extensions);
-    let scoped_tenant = resolve_scoped_tenant(caller_tenant, req.tenant_id.as_deref())?;
-
-    let opts = crate::warehouse::query_plan::QueryPlanOptions {
-        analyze: req.analyze,
-        buffers: req.buffers,
-    };
-    let prefix = crate::warehouse::query_plan::build_explain_prefix(opts);
-
-    let limit = req.limit.unwrap_or(50).clamp(1, 1_000);
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(prefix);
-    qb.push("SELECT id, contract_id, event_type, tx_hash, ledger, timestamp, created_at FROM events WHERE 1=1");
-    if let Some(ref tid) = scoped_tenant {
-        qb.push(" AND tenant_id = ");
-        qb.push_bind(tid.clone());
-    }
-    if let Some(ref cid) = req.contract_id {
-        qb.push(" AND contract_id = ");
-        qb.push_bind(cid.clone());
-    }
-    if let Some(ref et) = req.event_type {
-        qb.push(" AND event_type = ");
-        qb.push_bind(et.clone());
-    }
-    if let Some(from) = req.from_ledger {
-        qb.push(" AND ledger >= ");
-        qb.push_bind(from);
-    }
-    if let Some(to) = req.to_ledger {
-        qb.push(" AND ledger <= ");
-        qb.push_bind(to);
-    }
-    qb.push(" ORDER BY ledger DESC, id DESC LIMIT ");
-    qb.push_bind(limit);
-
-    let mut tx = state
-        .read_pool
-        .begin()
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to start diagnostic transaction: {e}")))?;
-    sqlx::query("SET TRANSACTION READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to set read-only transaction: {e}")))?;
-    let timeout_ms = state.config.query_plan_diagnostics_timeout_ms;
-    sqlx::query(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to set diagnostic timeout: {e}")))?;
-
-    let raw_plan: Value = qb
-        .build_query_scalar()
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| AppError::Internal(format!("EXPLAIN query failed: {e}")))?;
-
-    let _ = tx.rollback().await;
-
-    let redacted_plan = crate::warehouse::query_plan::redact_plan_sensitive_values(&raw_plan);
-    let summary = crate::warehouse::query_plan::summarize_pg_explain_json(&redacted_plan);
-
-    let request_id = headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    let mode = if opts.analyze {
-        "explain_analyze"
-    } else {
-        "explain"
-    }
-    .to_string();
-
-    tracing::info!(
-        request_id = %request_id,
-        tenant_id = scoped_tenant.as_deref().unwrap_or("global"),
-        mode = %mode,
-        uses_seq_scan = summary.uses_seq_scan,
-        "Executed admin query-plan diagnostics"
-    );
-
-    Ok(Json(
-        crate::warehouse::query_plan::QueryPlanDiagnostics {
-            request_id,
-            tenant_id: scoped_tenant,
-            query_kind: "events.list".to_string(),
-            mode,
-            summary,
-            plan: redacted_plan,
-        },
-    ))
-}
-
-/// Request payload for `PUT /v1/admin/retention/policies/{tenant_id}` (Issue #1756).
-#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
-pub struct UpsertTenantRetentionPolicyRequest {
-    pub retention_days: u64,
-    #[serde(default)]
-    pub archive_after_days: Option<u32>,
-    #[serde(default)]
-    pub hot_to_warm_days: Option<u32>,
-    #[serde(default)]
-    pub warm_to_cold_days: Option<u32>,
-    #[serde(default = "default_policy_enabled")]
-    pub enabled: bool,
-}
-
-fn default_policy_enabled() -> bool {
-    true
-}
-
-/// `GET /v1/admin/retention/policies` — list per-tenant event retention policies (Issue #1756).
-#[utoipa::path(
-    get,
-    path = "/v1/admin/retention/policies",
-    tag = "admin",
-    responses(
-        (status = 200, description = "Per-tenant retention policies and global defaults"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn list_tenant_retention_policies(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-) -> Result<Json<Value>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-    let store = crate::warehouse::tenant_retention::global_tenant_retention_store();
-
-    let policies = match caller_tenant {
-        Some(tid) => store
-            .list_merged(&state.config.tenant_retention_policies)
-            .into_iter()
-            .filter(|p| p.tenant_id == tid)
-            .collect(),
-        None => store.list_merged(&state.config.tenant_retention_policies),
-    };
-
-    Ok(Json(json!({
-        "global_defaults": {
-            "retention_days": state.config.retention_days,
-            "archive_after_days": state.config.archive_after_days,
-            "min_tenant_retention_days": state.config.min_tenant_retention_days,
-            "max_tenant_retention_days": state.config.max_tenant_retention_days,
-        },
-        "policies": policies,
-        "count": policies.len(),
-    })))
-}
-
-/// `GET /v1/admin/retention/policies/{tenant_id}` — get effective retention policy for a tenant (Issue #1756).
-#[utoipa::path(
-    get,
-    path = "/v1/admin/retention/policies/{tenant_id}",
-    tag = "admin",
-    params(
-        ("tenant_id" = String, Path, description = "Tenant identifier"),
-    ),
-    responses(
-        (status = 200, description = "Effective retention policy for the tenant", body = crate::warehouse::tenant_retention::EffectiveRetentionPolicy),
-        (status = 400, description = "Invalid tenant_id"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn get_tenant_retention_policy(
-    State(state): State<AppState>,
-    Path(tenant_id): Path<String>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-) -> Result<Json<crate::warehouse::tenant_retention::EffectiveRetentionPolicy>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-    let scoped = resolve_scoped_tenant(caller_tenant, Some(&tenant_id))?;
-
-    let effective = crate::warehouse::tenant_retention::global_tenant_retention_store()
-        .resolve_effective(
-            scoped.as_deref(),
-            &state.config.tenant_retention_policies,
-            state.config.retention_days,
-            state.config.archive_after_days,
-        );
-
-    Ok(Json(effective))
-}
-
-/// `PUT /v1/admin/retention/policies/{tenant_id}` — create or update a per-tenant retention policy (Issue #1756).
-#[utoipa::path(
-    put,
-    path = "/v1/admin/retention/policies/{tenant_id}",
-    tag = "admin",
-    params(
-        ("tenant_id" = String, Path, description = "Tenant identifier"),
-    ),
-    request_body = UpsertTenantRetentionPolicyRequest,
-    responses(
-        (status = 200, description = "Updated per-tenant retention policy", body = crate::warehouse::tenant_retention::TenantRetentionPolicy),
-        (status = 400, description = "Validation error"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn upsert_tenant_retention_policy(
-    State(state): State<AppState>,
-    Path(tenant_id): Path<String>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    Json(req): Json<UpsertTenantRetentionPolicyRequest>,
-) -> Result<Json<crate::warehouse::tenant_retention::TenantRetentionPolicy>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-    let _ = resolve_scoped_tenant(caller_tenant, Some(&tenant_id))?;
-
-    let policy = crate::warehouse::tenant_retention::TenantRetentionPolicy {
-        tenant_id: tenant_id.clone(),
-        retention_days: req.retention_days,
-        archive_after_days: req.archive_after_days,
-        hot_to_warm_days: req.hot_to_warm_days,
-        warm_to_cold_days: req.warm_to_cold_days,
-        enabled: req.enabled,
-        updated_at: None,
-    };
-
-    let saved = crate::warehouse::tenant_retention::global_tenant_retention_store()
-        .upsert(
-            policy,
-            state.config.min_tenant_retention_days,
-            state.config.max_tenant_retention_days,
-        )
-        .map_err(AppError::Validation)?;
-
-    tracing::info!(
-        tenant_id = %saved.tenant_id,
-        retention_days = saved.retention_days,
-        archive_after_days = ?saved.archive_after_days,
-        enabled = saved.enabled,
-        "Updated per-tenant event retention policy"
-    );
-
-    Ok(Json(saved))
-}
-
-/// `DELETE /v1/admin/retention/policies/{tenant_id}` — remove a per-tenant override (Issue #1756).
-#[utoipa::path(
-    delete,
-    path = "/v1/admin/retention/policies/{tenant_id}",
-    tag = "admin",
-    params(
-        ("tenant_id" = String, Path, description = "Tenant identifier"),
-    ),
-    responses(
-        (status = 200, description = "Per-tenant override removed; tenant reverts to global defaults"),
-        (status = 400, description = "Invalid tenant_id"),
-        (status = 403, description = "Forbidden"),
-    )
-)]
-pub async fn delete_tenant_retention_policy(
-    State(state): State<AppState>,
-    Path(tenant_id): Path<String>,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-) -> Result<Json<Value>, AppError> {
-    enforce_admin_key_if_configured(&headers, &state.config, false)?;
-    let caller_tenant = extract_tenant_id(&extensions);
-    let _ = resolve_scoped_tenant(caller_tenant, Some(&tenant_id))?;
-
-    let removed = crate::warehouse::tenant_retention::global_tenant_retention_store()
-        .delete(&tenant_id);
-
-    tracing::info!(
-        tenant_id = %tenant_id,
-        removed,
-        "Removed per-tenant retention policy override"
-    );
-
-    Ok(Json(json!({
-        "tenant_id": tenant_id,
-        "removed": removed,
-        "reverted_to_global_defaults": true,
-    })))
 }

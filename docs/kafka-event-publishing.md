@@ -459,6 +459,26 @@ Check logs for errors:
 cargo build --features kafka
 ```
 
+## Schema Registry Validation Hooks
+
+When `KAFKA_SCHEMA_REGISTRY_URL` is configured, SorobanPulse wraps the Kafka producer in `ValidatingKafkaPublisher` and validates serialized events against the Confluent-compatible Schema Registry before publishing.
+
+### Configuration
+
+| Environment Variable | Default | Bounds | Description |
+|---|---|---|---|
+| `KAFKA_SCHEMA_REGISTRY_URL` | *(unset)* | `http://` or `https://` | Base URL of the Schema Registry (must not embed credentials in URL) |
+| `KAFKA_SCHEMA_REGISTRY_TIMEOUT_MS` | `3000` | `100..=30000` | Per-request HTTP timeout in milliseconds |
+| `KAFKA_SCHEMA_REGISTRY_MAX_RETRIES` | `2` | `0..=5` | Bounded retries for transient 5xx/timeout errors (4xx errors are never retried) |
+| `KAFKA_SCHEMA_REGISTRY_MAX_PAYLOAD_BYTES` | `1048576` | `1024..=10485760` | Maximum event payload size validated before publishing |
+| `KAFKA_SCHEMA_REGISTRY_FAIL_OPEN` | `false` | `true` / `false` | When `false` (default), validation failures block publishing; when `true`, failures are logged and events still publish |
+| `KAFKA_SCHEMA_REGISTRY_USERNAME` | *(unset)* | string | Optional HTTP Basic Auth username (never logged) |
+| `KAFKA_SCHEMA_REGISTRY_PASSWORD` | *(unset)* | secret | Optional HTTP Basic Auth password/API secret (redacted in logs and `Debug` output) |
+
+### Metrics
+
+- `soroban_pulse_kafka_schema_validation_total{outcome="valid|schema_mismatch|schema_not_found|payload_too_large|timeout|registry_error"}`
+
 ## Feature Flag
 
 Kafka support is optional and compiled only when enabled:

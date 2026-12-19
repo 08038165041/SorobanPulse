@@ -83,6 +83,7 @@ pub async fn get_indexer_gaps(State(state): State<AppState>) -> Json<Value> {
 
 pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     crate::metrics::update_db_pool_metrics(&state.pool);
+    crate::job_scheduler::global().publish_queue_metrics();
     state.prometheus_handle.render()
 }
 

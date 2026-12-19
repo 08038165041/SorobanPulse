@@ -24,8 +24,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/mask-events", axum::routing::post(handlers::start_mask_events))
         .route("/admin/mask-events/{job_id}", get(handlers::get_mask_job_status))
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
+        // Issue #1777: index contract upgrade events into versioned registry records
+        .route("/admin/contracts/{contract_id}/upgrades", axum::routing::post(handlers::index_contract_upgrade))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
+        .route("/admin/contracts/metadata/schema", axum::routing::get(handlers::get_contract_metadata_schema))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))
         .route("/admin/events/contract/{contract_id}", axum::routing::delete(handlers::delete_contract_events))
         .route("/admin/indexer/pause", axum::routing::post(handlers::pause_indexer))
@@ -50,25 +53,13 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/audit-logs", axum::routing::get(handlers::get_audit_logs))
         .route("/admin/dsl/compile", axum::routing::post(crate::filter_dsl::compile_dsl_filter))
         .route("/admin/dsl/filters", axum::routing::post(crate::filter_dsl::save_dsl_filter).get(crate::filter_dsl::list_dsl_filters))
-        // Issue #1750: Resumable warehouse incremental export checkpoints
-        .route("/admin/warehouse/checkpoints", axum::routing::get(handlers::list_warehouse_checkpoints))
+        // Issue #1757: Idempotent and reportable archive restore endpoints
+        .route("/archive/query", axum::routing::get(handlers::query_archive))
+        .route("/archive/restore", axum::routing::post(handlers::restore_from_archive))
+        .route("/archive/restores", axum::routing::get(handlers::list_archive_restores))
         .route(
-            "/admin/warehouse/checkpoints/{checkpoint_id}",
-            axum::routing::get(handlers::get_warehouse_checkpoint)
-                .delete(handlers::delete_warehouse_checkpoint),
-        )
-        .route("/admin/warehouse/exports/resume", axum::routing::post(handlers::resume_warehouse_export))
-        // Issue #1752: Dry-run previews for retention and archival operations
-        .route("/admin/retention/dry-run", axum::routing::post(handlers::preview_retention_and_archival))
-        // Issue #1754: Request-scoped query-plan diagnostics for administrators
-        .route("/admin/diagnostics/query-plan", axum::routing::post(handlers::admin_query_plan_diagnostics))
-        // Issue #1756: Configurable per-tenant event retention policies
-        .route("/admin/retention/policies", axum::routing::get(handlers::list_tenant_retention_policies))
-        .route(
-            "/admin/retention/policies/{tenant_id}",
-            axum::routing::get(handlers::get_tenant_retention_policy)
-                .put(handlers::upsert_tenant_retention_policy)
-                .delete(handlers::delete_tenant_retention_policy),
+            "/archive/restores/{restore_id}",
+            axum::routing::get(handlers::get_archive_restore_report),
         )
 }
 

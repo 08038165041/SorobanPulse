@@ -29,6 +29,7 @@ __all__ = [
     "ApiKeyError",
     "ApiAttributeError",
     "ApiException",
+    "ContractIdentity",
     "ContractSummary",
     "Event",
     "EventType",
@@ -63,6 +64,7 @@ from openapi_client.exceptions import ApiAttributeError as ApiAttributeError
 from openapi_client.exceptions import ApiException as ApiException
 
 # import models into sdk package
+from openapi_client.models.contract_identity import ContractIdentity as ContractIdentity
 from openapi_client.models.contract_summary import ContractSummary as ContractSummary
 from openapi_client.models.event import Event as Event
 from openapi_client.models.event_type import EventType as EventType

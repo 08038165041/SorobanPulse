@@ -32,17 +32,20 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use stellar_xdr::curr::{
     ContractDataDurability, ContractExecutable, ContractId, Hash, LedgerEntryData, LedgerKey,
     LedgerKeyContractCode, LedgerKeyContractData, Limited, Limits, ReadXdr, ScAddress, ScSpecEntry,
-    ScSpecEventParamLocationV0, ScSpecTypeDef, ScSpecUdtUnionCaseV0, ScVal, WriteXdr,
+    ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventParamV0, ScSpecEventV0,
+    ScSpecTypeDef, ScSpecUdtUnionCaseV0, ScSymbol, ScVal, WriteXdr,
 };
 
 use crate::error::AppError;
@@ -274,6 +277,530 @@ pub fn apply_upgrade_boundary(specs: &mut Vec<VersionedSpec>, boundary_ledger: i
     });
 }
 
+/// Maximum ledger span allowed on a bounded contract activity summary query
+/// (Issue #1780). Prevents untrusted callers from requesting unbounded scans.
+pub const MAX_SUMMARY_LEDGER_SPAN: i64 = 1_000_000;
+
+/// Maximum length of a validated network identifier.
+const MAX_NETWORK_ID_LEN: usize = 64;
+
+/// Validate an untrusted 32-byte hex-encoded WASM hash (64 hex chars).
+/// Returns the canonical lower-case hex string; never echoes raw input.
+pub fn validate_wasm_hash(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::BadRequest(
+            "invalid wasm_hash: expected 64 hex characters".into(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate an untrusted transaction hash (64 hex chars).
+pub fn validate_tx_hash(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::BadRequest(
+            "invalid tx_hash: expected 64 hex characters".into(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate an untrusted network identifier (e.g. `mainnet`, `testnet`,
+/// `futurenet`, or custom network slug) to preserve strict network boundaries.
+pub fn validate_network_id(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NETWORK_ID_LEN {
+        return Err(AppError::BadRequest("invalid network identifier".into()));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(AppError::BadRequest("invalid network identifier".into()));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate an untrusted upgrade ledger sequence number (must be >= 1).
+pub fn validate_upgrade_ledger(ledger: i64) -> Result<i64, AppError> {
+    if ledger <= 0 {
+        return Err(AppError::BadRequest(
+            "invalid upgrade ledger: must be a positive integer".into(),
+        ));
+    }
+    Ok(ledger)
+}
+
+/// Untrusted on-chain / RPC contract upgrade event payload (Issue #1777).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractUpgradeEvent {
+    pub contract_id: String,
+    pub network: String,
+    pub ledger: i64,
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    #[serde(default)]
+    pub previous_wasm_hash: Option<String>,
+    pub new_wasm_hash: String,
+    #[serde(default)]
+    pub schema_version: Option<String>,
+    #[serde(default)]
+    pub spec: Option<Value>,
+}
+
+/// Versioned registry record produced when indexing a contract upgrade event
+/// (Issue #1777).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct VersionedRegistryRecord {
+    pub contract_id: String,
+    pub network: String,
+    pub version: String,
+    pub wasm_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_wasm_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    pub valid_from_ledger: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to_ledger: Option<i64>,
+    /// Explicit spec availability status: `"indexed"`, `"unknown_spec"`, or `"no_wasm_spec"`.
+    pub spec_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<Value>,
+    pub indexed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Deterministic outcome of indexing a contract upgrade event (Issue #1777).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeIndexOutcome {
+    /// A new versioned registry record was created (and any prior open record closed).
+    Indexed(VersionedRegistryRecord),
+    /// An identical `(network, contract_id, ledger, wasm_hash)` record already exists.
+    Duplicate(VersionedRegistryRecord),
+    /// The contract is a Stellar Asset Contract with no WASM executable.
+    NoWasmSpec {
+        contract_id: String,
+        network: String,
+        ledger: i64,
+    },
+}
+
+/// In-memory versioned registry scoped by `(network, contract_id)` (Issue #1777).
+///
+/// Preserves strict network isolation and monotonic `[valid_from_ledger, valid_to_ledger)`
+/// upgrade boundaries so events before and after an upgrade always resolve to
+/// their exact versioned record.
+#[derive(Debug, Default, Clone)]
+pub struct VersionedContractRegistry {
+    records: HashMap<(String, String), Vec<VersionedRegistryRecord>>,
+}
+
+impl VersionedContractRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate and index an untrusted contract upgrade event into a versioned
+    /// registry record.
+    pub fn index_upgrade_event(
+        &mut self,
+        event: ContractUpgradeEvent,
+    ) -> Result<UpgradeIndexOutcome, AppError> {
+        let contract_id = canonical_contract_id(&event.contract_id)?;
+        let network = validate_network_id(&event.network)?;
+        let ledger = validate_upgrade_ledger(event.ledger)?;
+
+        // SACs have no WASM and never produce versioned WASM upgrade records.
+        if is_sac_address(&contract_id) {
+            return Ok(UpgradeIndexOutcome::NoWasmSpec {
+                contract_id,
+                network,
+                ledger,
+            });
+        }
+
+        let new_wasm_hash = validate_wasm_hash(&event.new_wasm_hash)?;
+        let previous_wasm_hash = match event.previous_wasm_hash.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_wasm_hash(raw)?),
+            _ => None,
+        };
+        let tx_hash = match event.tx_hash.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_tx_hash(raw)?),
+            _ => None,
+        };
+        let declared_version = match event.schema_version.as_deref() {
+            Some(raw) => Some(validate_schema_version(raw)?),
+            None => None,
+        };
+
+        // Explicit handling for unknown or malformed spec payloads:
+        // only JSON arrays/objects are accepted as structured specs; `None` or
+        // `Value::Null` is recorded explicitly as `"unknown_spec"`.
+        let (spec, spec_status) = match event.spec {
+            None | Some(Value::Null) => (None, "unknown_spec".to_string()),
+            Some(val) if val.is_array() || val.is_object() => (Some(val), "indexed".to_string()),
+            Some(_) => {
+                return Err(AppError::BadRequest(
+                    "invalid contract spec payload: expected JSON array or object".into(),
+                ));
+            }
+        };
+
+        let key = (network.clone(), contract_id.clone());
+        let entry = self.records.entry(key).or_default();
+
+        // Idempotency: exact replay of the same (network, contract_id, ledger, wasm_hash).
+        if let Some(existing) = entry
+            .iter()
+            .find(|r| r.valid_from_ledger == ledger && r.wasm_hash == new_wasm_hash)
+        {
+            return Ok(UpgradeIndexOutcome::Duplicate(existing.clone()));
+        }
+
+        // Enforce monotonic ledger ordering and prevent silent rewrites.
+        if let Some(latest) = entry.last() {
+            if ledger < latest.valid_from_ledger {
+                return Err(AppError::BadRequest(
+                    "upgrade ledger precedes latest indexed version".into(),
+                ));
+            }
+            if ledger == latest.valid_from_ledger && latest.wasm_hash != new_wasm_hash {
+                return Err(AppError::BadRequest(
+                    "conflicting upgrade wasm_hash at already-indexed ledger".into(),
+                ));
+            }
+        }
+
+        let version = match declared_version {
+            Some(v) => {
+                if let Some(conflict) = entry.iter().find(|r| r.version == v && r.wasm_hash != new_wasm_hash) {
+                    let _ = conflict;
+                    return Err(AppError::BadRequest(
+                        "schema version already bound to a different wasm_hash".into(),
+                    ));
+                }
+                v
+            }
+            None => format!("v{}", entry.len() + 1),
+        };
+
+        // Close any open record whose validity starts before this upgrade boundary.
+        for rec in entry.iter_mut() {
+            if rec.valid_to_ledger.is_none() && rec.valid_from_ledger < ledger {
+                rec.valid_to_ledger = Some(ledger);
+            }
+        }
+
+        let record = VersionedRegistryRecord {
+            contract_id,
+            network,
+            version,
+            wasm_hash: new_wasm_hash,
+            previous_wasm_hash,
+            tx_hash,
+            valid_from_ledger: ledger,
+            valid_to_ledger: None,
+            spec_status,
+            spec,
+            indexed_at: chrono::Utc::now(),
+        };
+        entry.push(record.clone());
+        Ok(UpgradeIndexOutcome::Indexed(record))
+    }
+
+    /// Return all versioned registry records for `(network, contract_id)` in
+    /// ascending ledger order.
+    pub fn records_for(
+        &self,
+        network: &str,
+        contract_id: &str,
+    ) -> Result<Vec<VersionedRegistryRecord>, AppError> {
+        let contract_id = canonical_contract_id(contract_id)?;
+        let network = validate_network_id(network)?;
+        let mut out = self
+            .records
+            .get(&(network, contract_id))
+            .cloned()
+            .unwrap_or_default();
+        out.sort_by_key(|r| r.valid_from_ledger);
+        Ok(out)
+    }
+
+    /// Resolve the versioned registry record active at `ledger` for
+    /// `(network, contract_id)`. Respects `[valid_from_ledger, valid_to_ledger)`.
+    pub fn resolve_at_ledger(
+        &self,
+        network: &str,
+        contract_id: &str,
+        ledger: i64,
+    ) -> Result<Option<VersionedRegistryRecord>, AppError> {
+        let contract_id = canonical_contract_id(contract_id)?;
+        let network = validate_network_id(network)?;
+        let ledger = validate_upgrade_ledger(ledger)?;
+        let found = self
+            .records
+            .get(&(network, contract_id))
+            .and_then(|list| {
+                list.iter()
+                    .filter(|r| ledger >= r.valid_from_ledger)
+                    .filter(|r| r.valid_to_ledger.map_or(true, |to| ledger < to))
+                    .max_by_key(|r| r.valid_from_ledger)
+                    .cloned()
+            });
+        Ok(found)
+    }
+
+    /// Resolve a specific declared schema version within `(network, contract_id)`.
+    pub fn resolve_by_version(
+        &self,
+        network: &str,
+        contract_id: &str,
+        version: &str,
+    ) -> Result<Option<VersionedRegistryRecord>, AppError> {
+        let contract_id = canonical_contract_id(contract_id)?;
+        let network = validate_network_id(network)?;
+        let version = validate_schema_version(version)?;
+        let found = self
+            .records
+            .get(&(network, contract_id))
+            .and_then(|list| {
+                list.iter()
+                    .filter(|r| r.version == version)
+                    .max_by_key(|r| r.valid_from_ledger)
+                    .cloned()
+            });
+        Ok(found)
+    }
+}
+
+/// Persist a validated contract upgrade event into `contract_versions` (and
+/// refresh `contract_abis` when a valid on-chain spec is supplied, never
+/// overwriting manual ABIs) (Issue #1777).
+pub async fn index_contract_upgrade_event(
+    pool: &PgPool,
+    event: &ContractUpgradeEvent,
+) -> Result<UpgradeIndexOutcome, AppError> {
+    let mut registry = VersionedContractRegistry::new();
+    let outcome = registry.index_upgrade_event(event.clone())?;
+    let UpgradeIndexOutcome::Indexed(ref record) = outcome else {
+        return Ok(outcome);
+    };
+
+    // Check if an identical upgrade record is already persisted (idempotent).
+    let existing: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT wasm_hash, first_seen_ledger FROM contract_versions
+         WHERE contract_id = $1 AND wasm_hash = $2 AND first_seen_ledger = $3
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&record.contract_id)
+    .bind(&record.wasm_hash)
+    .bind(record.valid_from_ledger)
+    .fetch_optional(pool)
+    .await?;
+
+    if existing.is_some() {
+        return Ok(UpgradeIndexOutcome::Duplicate(record.clone()));
+    }
+
+    let prior_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM contract_versions WHERE contract_id = $1",
+    )
+    .bind(&record.contract_id)
+    .fetch_one(pool)
+    .await?;
+
+    let is_upgrade = prior_count > 0 || record.previous_wasm_hash.is_some();
+
+    sqlx::query(
+        "INSERT INTO contract_versions (contract_id, wasm_hash, first_seen_ledger, is_upgrade)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&record.contract_id)
+    .bind(&record.wasm_hash)
+    .bind(record.valid_from_ledger)
+    .bind(is_upgrade)
+    .execute(pool)
+    .await?;
+
+    if let Some(ref spec) = record.spec {
+        let cache_key = spec_cache_key(&record.network, &record.wasm_hash);
+        let _ = sqlx::query(
+            "INSERT INTO contract_spec_cache (wasm_hash, spec) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(&cache_key)
+        .bind(spec)
+        .execute(pool)
+        .await;
+
+        let abi_hash = hex::encode(Sha256::digest(spec.to_string()));
+        let _ = sqlx::query(
+            "INSERT INTO contract_abis (contract_id, abi, abi_hash, fetched_at, is_valid, source, wasm_hash)
+             VALUES ($1, $2, $3, NOW(), true, 'onchain', $4)
+             ON CONFLICT (contract_id) DO UPDATE SET abi = EXCLUDED.abi, abi_hash = EXCLUDED.abi_hash,
+                 wasm_hash = EXCLUDED.wasm_hash, updated_at = NOW(), fetched_at = NOW()
+             WHERE contract_abis.source = 'onchain'",
+        )
+        .bind(&record.contract_id)
+        .bind(spec)
+        .bind(abi_hash)
+        .bind(&record.wasm_hash)
+        .execute(pool)
+        .await;
+    }
+
+    Ok(outcome)
+}
+
+/// Validated inclusive ledger-range filter for contract activity summaries
+/// (Issue #1780).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct LedgerRangeFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_ledger: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ledger: Option<i64>,
+}
+
+impl LedgerRangeFilter {
+    /// Returns `true` when neither bound is set (unfiltered default behavior).
+    pub fn is_unbounded(&self) -> bool {
+        self.start_ledger.is_none() && self.end_ledger.is_none()
+    }
+
+    /// Returns `true` when `ledger` falls inside the inclusive `[start_ledger, end_ledger]` bounds.
+    pub fn contains(&self, ledger: i64) -> bool {
+        if let Some(start) = self.start_ledger {
+            if ledger < start {
+                return false;
+            }
+        }
+        if let Some(end) = self.end_ledger {
+            if ledger > end {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "start_ledger": self.start_ledger,
+            "end_ledger": self.end_ledger,
+        })
+    }
+}
+
+/// Validate untrusted `start_ledger` / `end_ledger` query parameters for
+/// contract activity summaries (Issue #1780).
+///
+/// * Rejects non-positive ledger numbers (`<= 0`).
+/// * Rejects inverted ranges (`start_ledger > end_ledger`).
+/// * Bounds closed spans to [`MAX_SUMMARY_LEDGER_SPAN`] to protect the database.
+pub fn validate_ledger_range_filter(
+    start_ledger: Option<i64>,
+    end_ledger: Option<i64>,
+) -> Result<LedgerRangeFilter, AppError> {
+    if let Some(start) = start_ledger {
+        if start <= 0 {
+            return Err(AppError::BadRequest(
+                "invalid start_ledger: must be a positive integer".into(),
+            ));
+        }
+    }
+    if let Some(end) = end_ledger {
+        if end <= 0 {
+            return Err(AppError::BadRequest(
+                "invalid end_ledger: must be a positive integer".into(),
+            ));
+        }
+    }
+    if let (Some(start), Some(end)) = (start_ledger, end_ledger) {
+        if start > end {
+            return Err(AppError::BadRequest(
+                "invalid ledger range: start_ledger must be <= end_ledger".into(),
+            ));
+        }
+        if end.saturating_sub(start) > MAX_SUMMARY_LEDGER_SPAN {
+            return Err(AppError::BadRequest(format!(
+                "invalid ledger range: span exceeds maximum of {MAX_SUMMARY_LEDGER_SPAN} ledgers"
+            )));
+        }
+    }
+    Ok(LedgerRangeFilter {
+        start_ledger,
+        end_ledger,
+    })
+}
+
+/// Single event sample used for fixture-backed ledger-range summary computation
+/// (Issue #1780).
+#[derive(Debug, Clone)]
+pub struct ContractActivitySample {
+    pub ledger: i64,
+    pub event_type: String,
+    pub tx_hash: String,
+}
+
+/// Computed activity summary for a validated ledger range (Issue #1780).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredActivitySummary {
+    pub contract_id: String,
+    pub total_events: i64,
+    pub unique_tx_count: i64,
+    pub min_ledger: Option<i64>,
+    pub max_ledger: Option<i64>,
+    pub contract_events: i64,
+    pub diagnostic_events: i64,
+    pub system_events: i64,
+    pub applied_filter: LedgerRangeFilter,
+}
+
+/// Aggregate contract activity samples within a validated [`LedgerRangeFilter`].
+pub fn summarize_activity_in_ledger_range(
+    contract_id: &str,
+    samples: &[ContractActivitySample],
+    filter: LedgerRangeFilter,
+) -> Result<FilteredActivitySummary, AppError> {
+    let contract_id = canonical_contract_id(contract_id)?;
+    let mut total_events = 0i64;
+    let mut tx_hashes = HashSet::new();
+    let mut min_ledger: Option<i64> = None;
+    let mut max_ledger: Option<i64> = None;
+    let mut contract_events = 0i64;
+    let mut diagnostic_events = 0i64;
+    let mut system_events = 0i64;
+
+    for sample in samples {
+        if !filter.contains(sample.ledger) {
+            continue;
+        }
+        total_events += 1;
+        tx_hashes.insert(sample.tx_hash.as_str());
+        min_ledger = Some(min_ledger.map_or(sample.ledger, |m| m.min(sample.ledger)));
+        max_ledger = Some(max_ledger.map_or(sample.ledger, |m| m.max(sample.ledger)));
+        match sample.event_type.as_str() {
+            "contract" => contract_events += 1,
+            "diagnostic" => diagnostic_events += 1,
+            "system" => system_events += 1,
+            _ => {}
+        }
+    }
+
+    Ok(FilteredActivitySummary {
+        contract_id,
+        total_events,
+        unique_tx_count: tx_hashes.len() as i64,
+        min_ledger,
+        max_ledger,
+        contract_events,
+        diagnostic_events,
+        system_events,
+        applied_filter: filter,
+    })
+}
+
 fn instance_key(contract_id: &str) -> Option<LedgerKey> {
     let contract_id = canonical_contract_id(contract_id).ok()?;
     Some(LedgerKey::ContractData(LedgerKeyContractData {
@@ -484,6 +1011,514 @@ async fn fetch_spec(client: &reqwest::Client, url: &str, wasm_hash: &str) -> Opt
         Err(e) => {
             tracing::warn!(wasm_hash, error = %e, "invalid contractspecv0 section");
             None
+        }
+    }
+}
+
+/// Maximum accepted length for a normalized Stellar network identifier.
+const MAX_NETWORK_ID_LEN: usize = 64;
+
+/// Normalize and validate an untrusted Stellar network identifier (#1782).
+///
+/// Maps common aliases (`public`/`pubnet` -> `mainnet`, `test` -> `testnet`,
+/// `future` -> `futurenet`, `local` -> `standalone`) and accepts custom
+/// lowercase network slugs (`[a-z0-9][a-z0-9._-]{0,63}`). Rejects empty,
+/// overly long, or unsafe inputs without echoing raw untrusted values.
+pub fn normalize_network_id(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_NETWORK_ID_LEN {
+        return Err(AppError::Validation(
+            "invalid network identifier".to_string(),
+        ));
+    }
+    let canonical = match trimmed.as_str() {
+        "mainnet" | "public" | "pubnet" => "mainnet".to_string(),
+        "testnet" | "test" => "testnet".to_string(),
+        "futurenet" | "future" => "futurenet".to_string(),
+        "standalone" | "local" => "standalone".to_string(),
+        other => {
+            let mut chars = other.chars();
+            let first_ok = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            let rest_ok = chars.all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+            });
+            if !first_ok || !rest_ok {
+                return Err(AppError::Validation(
+                    "invalid network identifier".to_string(),
+                ));
+            }
+            other.to_string()
+        }
+    };
+    Ok(canonical)
+}
+
+/// Resolve the active normalized network identifier from `STELLAR_NETWORK` or
+/// well-known RPC URL hints, falling back explicitly to `"unknown"` when
+/// neither provides a valid network name (#1782).
+pub fn current_network_id(rpc_url: Option<&str>) -> String {
+    if let Ok(env_net) = std::env::var("STELLAR_NETWORK") {
+        if let Ok(norm) = normalize_network_id(&env_net) {
+            return norm;
+        }
+    }
+    if let Some(url) = rpc_url {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("testnet") {
+            return "testnet".to_string();
+        }
+        if lower.contains("futurenet") {
+            return "futurenet".to_string();
+        }
+        if lower.contains("mainnet") || lower.contains("pubnet") {
+            return "mainnet".to_string();
+        }
+        if lower.contains("localhost") || lower.contains("127.0.0.1") {
+            return "standalone".to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Canonical network-aware contract identity surfaced in API responses,
+/// client models, and generated SDKs (#1782).
+///
+/// Prevents cross-network collisions when the same 56-character `C...`
+/// contract strkey or WASM hash is observed across distinct Stellar networks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractIdentity {
+    /// Canonical 56-character Stellar contract strkey (`C...`).
+    pub contract_id: String,
+    /// Normalized Stellar network identifier (e.g. `mainnet`, `testnet`, `futurenet`, or `unknown`).
+    pub network: String,
+    /// Canonical composite identifier formatted as `<network>:<contract_id>`.
+    pub qualified_id: String,
+    /// Optional hex-encoded SHA-256 hash of the Stellar network passphrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_passphrase_hash: Option<String>,
+}
+
+impl ContractIdentity {
+    /// Construct a validated, canonical network-aware contract identity.
+    pub fn new(contract_id: &str, network: &str) -> Result<Self, AppError> {
+        let canonical_id = canonical_contract_id(contract_id)?;
+        let canonical_net = normalize_network_id(network)?;
+        let qualified_id = format!("{canonical_net}:{canonical_id}");
+        Ok(Self {
+            contract_id: canonical_id,
+            network: canonical_net,
+            qualified_id,
+            network_passphrase_hash: None,
+        })
+    }
+
+    /// Construct a contract identity scoped to the server's active network.
+    pub fn for_current_network(contract_id: &str, rpc_url: Option<&str>) -> Result<Self, AppError> {
+        let net = current_network_id(rpc_url);
+        Self::new(contract_id, &net)
+    }
+
+    /// Parse an untrusted `<network>:<contract_id>` qualified identifier.
+    pub fn parse_qualified(raw: &str) -> Result<Self, AppError> {
+        let trimmed = raw.trim();
+        let (net, id) = trimmed.split_once(':').ok_or_else(|| {
+            AppError::Validation(
+                "invalid qualified contract identity: expected '<network>:<contract_id>'"
+                    .to_string(),
+            )
+        })?;
+        if id.contains(':') {
+            return Err(AppError::Validation(
+                "invalid qualified contract identity: unexpected ':' separator".to_string(),
+            ));
+        }
+        Self::new(id, net)
+    }
+
+    /// Attach a validated 64-character lowercase hex network passphrase hash.
+    pub fn with_passphrase_hash(mut self, hash: &str) -> Result<Self, AppError> {
+        let trimmed = hash.trim().to_ascii_lowercase();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AppError::Validation(
+                "invalid network_passphrase_hash: expected 64 hex characters".to_string(),
+            ));
+        }
+        self.network_passphrase_hash = Some(trimmed);
+        Ok(self)
+    }
+
+    /// Returns `true` iff both identities refer to the same contract on the same network.
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.network == other.network && self.contract_id == other.contract_id
+    }
+}
+
+/// Validate a network-scoped optimistic concurrency revision update for
+/// contract metadata (#1781, #1782).
+///
+/// Reconciles `expected_revision` from the request body and `If-Match` header,
+/// then verifies the revision against `current_revision` and returns the next
+/// monotonic revision number or a `409 Conflict` / `400 Validation` error.
+pub fn validate_metadata_revision_update(
+    identity: &ContractIdentity,
+    current_revision: Option<i64>,
+    body_expected_revision: Option<i64>,
+    if_match_header: Option<&str>,
+) -> Result<i64, AppError> {
+    let expected = crate::contract_metadata::resolve_expected_revision(
+        body_expected_revision,
+        if_match_header,
+    )
+    .map_err(AppError::Validation)?;
+
+    crate::contract_metadata::check_optimistic_concurrency(
+        &identity.qualified_id,
+        current_revision,
+        expected,
+    )
+    .map_err(|conflict| {
+        AppError::DatabaseDomain(crate::error::DatabaseError::UniqueViolation(
+            conflict.to_string(),
+        ))
+    })
+}
+
+/// Structured result of spec-aware human-readable rendering for a Soroban
+/// `ScVal` composite value (#1772).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct RenderedCompositeScVal {
+    /// Structured human-readable JSON representation of the value.
+    pub rendered: Value,
+    /// Concise single-line human-readable summary string.
+    pub display: String,
+    /// Resolved Soroban spec type name when type information was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_type: Option<String>,
+    /// Declared schema version boundary used during rendering, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    /// Normalized network scope for this rendering.
+    pub network: String,
+    /// `true` if any composite branch was truncated due to depth/element/byte limits.
+    pub truncated: bool,
+}
+
+fn contains_truncation(node: &Value) -> bool {
+    let mut stack = vec![node];
+    while let Some(v) = stack.pop() {
+        if let Some(obj) = v.as_object() {
+            if obj.get("truncated").and_then(Value::as_bool) == Some(true)
+                || obj.get("kind").and_then(Value::as_str) == Some("truncated")
+            {
+                return true;
+            }
+            stack.extend(obj.values());
+        } else if let Some(arr) = v.as_array() {
+            stack.extend(arr.iter());
+        }
+    }
+    false
+}
+
+fn find_udt_entry<'a>(udt_entries: &'a [ScSpecEntry], name: &str) -> Option<&'a ScSpecEntry> {
+    udt_entries.iter().find(|entry| match entry {
+        ScSpecEntry::UdtStructV0(s) => s.name.to_utf8_string_lossy() == name,
+        ScSpecEntry::UdtUnionV0(u) => u.name.to_utf8_string_lossy() == name,
+        ScSpecEntry::UdtEnumV0(e) => e.name.to_utf8_string_lossy() == name,
+        ScSpecEntry::UdtErrorEnumV0(e) => e.name.to_utf8_string_lossy() == name,
+        _ => false,
+    })
+}
+
+/// Render a Soroban `ScVal` into an expanded, human-readable composite
+/// structure, enriching `Tuple`, `Option`, `UdtStruct`, `UdtUnion`, and
+/// `UdtEnum` values when contract spec type information is provided (#1772).
+pub fn render_composite_scval_with_spec(
+    val: &ScVal,
+    spec_type: Option<&ScSpecTypeDef>,
+    udt_entries: &[ScSpecEntry],
+    limits: &crate::scval_format::CompositeRenderLimits,
+    network: &str,
+    schema_version: Option<&str>,
+) -> RenderedCompositeScVal {
+    let clamped = limits.clamped();
+    let base = crate::scval_format::render_human_readable_scval(val, &clamped);
+    let mut rendered = base.clone();
+
+    if let Some(ty) = spec_type {
+        match (ty, val) {
+            (ScSpecTypeDef::Option(_), ScVal::Void) => {
+                rendered = json!({
+                    "kind": "option",
+                    "variant": "None",
+                    "value": Value::Null,
+                    "display": "None",
+                });
+            }
+            (ScSpecTypeDef::Option(opt), other) => {
+                let inner = render_composite_scval_with_spec(
+                    other,
+                    Some(&opt.value_type),
+                    udt_entries,
+                    &clamped,
+                    network,
+                    schema_version,
+                );
+                let disp = format!("Some({})", inner.display);
+                rendered = json!({
+                    "kind": "option",
+                    "variant": "Some",
+                    "value": inner.rendered,
+                    "display": disp,
+                });
+            }
+            (ScSpecTypeDef::Tuple(tuple), ScVal::Vec(Some(items))) => {
+                let slice = items.0.as_slice();
+                let take = slice.len().min(clamped.max_elements);
+                let mut elements = Vec::with_capacity(take);
+                let mut parts = Vec::with_capacity(take);
+                for (idx, item) in slice[..take].iter().enumerate() {
+                    let elem_ty = tuple.value_types.get(idx);
+                    let child = render_composite_scval_with_spec(
+                        item,
+                        elem_ty,
+                        udt_entries,
+                        &clamped,
+                        network,
+                        schema_version,
+                    );
+                    parts.push(child.display.clone());
+                    elements.push(json!({
+                        "index": idx,
+                        "spec_type": elem_ty.map(type_name),
+                        "value": child.rendered,
+                        "display": child.display,
+                    }));
+                }
+                let truncated = slice.len() > take;
+                if truncated {
+                    parts.push(format!("... (+{} more)", slice.len() - take));
+                }
+                let disp = format!("({})", parts.join(", "));
+                rendered = json!({
+                    "kind": "tuple",
+                    "expected_arity": tuple.value_types.len(),
+                    "actual_arity": slice.len(),
+                    "arity_mismatch": tuple.value_types.len() != slice.len(),
+                    "truncated": truncated,
+                    "elements": elements,
+                    "display": disp,
+                });
+            }
+            (ScSpecTypeDef::Udt(udt), ScVal::Map(Some(map))) => {
+                let udt_name = udt.name.to_utf8_string_lossy();
+                if let Some(ScSpecEntry::UdtStructV0(s)) = find_udt_entry(udt_entries, &udt_name) {
+                    let field_specs: HashMap<String, &ScSpecTypeDef> = s
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.to_utf8_string_lossy(), &f.type_))
+                        .collect();
+                    let slice = map.0.as_slice();
+                    let take = slice.len().min(clamped.max_elements);
+                    let mut fields = Vec::with_capacity(take);
+                    let mut parts = Vec::with_capacity(take);
+                    for entry in &slice[..take] {
+                        let key_name = match &entry.key {
+                            ScVal::Symbol(sym) => sym.to_string(),
+                            ScVal::String(st) => st.to_string(),
+                            other => crate::scval_format::render_human_readable_scval(other, &clamped)
+                                .get("display")
+                                .and_then(Value::as_str)
+                                .unwrap_or("<key>")
+                                .to_string(),
+                        };
+                        let declared_ty = field_specs.get(&key_name).copied();
+                        let val_rendered = render_composite_scval_with_spec(
+                            &entry.val,
+                            declared_ty,
+                            udt_entries,
+                            &clamped,
+                            network,
+                            schema_version,
+                        );
+                        parts.push(format!("{key_name}: {}", val_rendered.display));
+                        fields.push(json!({
+                            "name": key_name,
+                            "spec_type": declared_ty.map(type_name),
+                            "unknown_field": declared_ty.is_none(),
+                            "value": val_rendered.rendered,
+                            "display": val_rendered.display,
+                        }));
+                    }
+                    let truncated = slice.len() > take;
+                    if truncated {
+                        parts.push(format!("... (+{} more)", slice.len() - take));
+                    }
+                    let disp = format!("{udt_name} {{ {} }}", parts.join(", "));
+                    rendered = json!({
+                        "kind": "struct",
+                        "name": udt_name,
+                        "truncated": truncated,
+                        "fields": fields,
+                        "display": disp,
+                    });
+                }
+            }
+            (ScSpecTypeDef::Udt(udt), ScVal::Vec(Some(items))) => {
+                let udt_name = udt.name.to_utf8_string_lossy();
+                if let Some(ScSpecEntry::UdtUnionV0(u)) = find_udt_entry(udt_entries, &udt_name) {
+                    if let Some(ScVal::Symbol(tag_sym)) = items.0.first() {
+                        let tag = tag_sym.to_string();
+                        let matched_case = u.cases.iter().find(|c| match c {
+                            ScSpecUdtUnionCaseV0::VoidV0(v) => v.name.to_utf8_string_lossy() == tag,
+                            ScSpecUdtUnionCaseV0::TupleV0(t) => t.name.to_utf8_string_lossy() == tag,
+                        });
+                        let payload_slice = &items.0.as_slice()[1..];
+                        let take = payload_slice.len().min(clamped.max_elements);
+                        let mut payload_values = Vec::with_capacity(take);
+                        let mut parts = Vec::with_capacity(take);
+                        for (idx, item) in payload_slice[..take].iter().enumerate() {
+                            let item_ty = match matched_case {
+                                Some(ScSpecUdtUnionCaseV0::TupleV0(t)) => t.type_.get(idx),
+                                _ => None,
+                            };
+                            let child = render_composite_scval_with_spec(
+                                item,
+                                item_ty,
+                                udt_entries,
+                                &clamped,
+                                network,
+                                schema_version,
+                            );
+                            parts.push(child.display.clone());
+                            payload_values.push(child.rendered);
+                        }
+                        let disp = if parts.is_empty() {
+                            format!("{udt_name}::{tag}")
+                        } else {
+                            format!("{udt_name}::{tag}({})", parts.join(", "))
+                        };
+                        rendered = json!({
+                            "kind": "union",
+                            "name": udt_name,
+                            "variant": tag,
+                            "unknown_variant": matched_case.is_none(),
+                            "values": payload_values,
+                            "display": disp,
+                        });
+                    }
+                }
+            }
+            (ScSpecTypeDef::Udt(udt), ScVal::U32(code)) => {
+                let udt_name = udt.name.to_utf8_string_lossy();
+                match find_udt_entry(udt_entries, &udt_name) {
+                    Some(ScSpecEntry::UdtEnumV0(e)) => {
+                        let case = e.cases.iter().find(|c| c.value == *code);
+                        let variant = case
+                            .map(|c| c.name.to_utf8_string_lossy())
+                            .unwrap_or_else(|| format!("Unknown({code})"));
+                        let disp = format!("{udt_name}::{variant}");
+                        rendered = json!({
+                            "kind": "enum",
+                            "name": udt_name,
+                            "variant": variant,
+                            "discriminant": *code,
+                            "unknown_variant": case.is_none(),
+                            "display": disp,
+                        });
+                    }
+                    Some(ScSpecEntry::UdtErrorEnumV0(e)) => {
+                        let case = e.cases.iter().find(|c| c.value == *code);
+                        let variant = case
+                            .map(|c| c.name.to_utf8_string_lossy())
+                            .unwrap_or_else(|| format!("Unknown({code})"));
+                        let disp = format!("{udt_name}::{variant}({code})");
+                        rendered = json!({
+                            "kind": "error_enum",
+                            "name": udt_name,
+                            "variant": variant,
+                            "code": *code,
+                            "unknown_variant": case.is_none(),
+                            "display": disp,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let display = rendered
+        .get("display")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown scval>")
+        .to_string();
+    let truncated = contains_truncation(&rendered);
+
+    RenderedCompositeScVal {
+        rendered,
+        display,
+        spec_type: spec_type.map(type_name),
+        schema_version: schema_version.map(ToOwned::to_owned),
+        network: normalize_network_id(network).unwrap_or_else(|_| "unknown".to_string()),
+        truncated,
+    }
+}
+
+/// Render an untrusted stored JSON or base64 XDR `ScVal` with optional
+/// contract spec type context (#1772). Returns an explicit `"unknown"` or
+/// `"truncated"` descriptor when the input is unrecognized or exceeds limits.
+pub fn render_stored_composite_scval(
+    raw: &Value,
+    spec_type: Option<&ScSpecTypeDef>,
+    udt_entries: &[ScSpecEntry],
+    limits: &crate::scval_format::CompositeRenderLimits,
+    network: &str,
+    schema_version: Option<&str>,
+) -> RenderedCompositeScVal {
+    if crate::scval_format::exceeds_max_depth(raw) {
+        let rendered = json!({
+            "kind": "truncated",
+            "reason": "max_depth_exceeded",
+            "max_depth": crate::scval_format::MAX_SCVAL_JSON_DEPTH,
+            "display": "<truncated: max depth exceeded>",
+        });
+        return RenderedCompositeScVal {
+            rendered,
+            display: "<truncated: max depth exceeded>".to_string(),
+            spec_type: spec_type.map(type_name),
+            schema_version: schema_version.map(ToOwned::to_owned),
+            network: normalize_network_id(network).unwrap_or_else(|_| "unknown".to_string()),
+            truncated: true,
+        };
+    }
+
+    match crate::scval_format::parse_stored(raw) {
+        Some(scval) => render_composite_scval_with_spec(
+            &scval,
+            spec_type,
+            udt_entries,
+            limits,
+            network,
+            schema_version,
+        ),
+        None => {
+            let rendered = json!({
+                "kind": "unknown",
+                "reason": "unrecognized_scval",
+                "display": "<unknown scval>",
+            });
+            RenderedCompositeScVal {
+                rendered,
+                display: "<unknown scval>".to_string(),
+                spec_type: spec_type.map(type_name),
+                schema_version: schema_version.map(ToOwned::to_owned),
+                network: normalize_network_id(network).unwrap_or_else(|_| "unknown".to_string()),
+                truncated: false,
+            }
         }
     }
 }
@@ -722,15 +1757,460 @@ pub async fn run_worker(pool: PgPool, rpc_url: String) {
     }
 }
 
-type SpecRow = (Value, String, Option<String>, chrono::DateTime<chrono::Utc>);
+type SpecRow = (
+    Value,
+    String,
+    Option<String>,
+    chrono::DateTime<chrono::Utc>,
+    Option<String>,
+    bool,
+);
 
 async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, AppError> {
     let contract_id = canonical_contract_id(contract_id)?;
-    sqlx::query_as("SELECT abi, source, wasm_hash, fetched_at FROM contract_abis WHERE contract_id = $1")
-        .bind(&contract_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(AppError::from)
+    sqlx::query_as(
+        "SELECT abi, source, wasm_hash, fetched_at, abi_hash, is_valid \
+         FROM contract_abis WHERE contract_id = $1",
+    )
+    .bind(&contract_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)
+}
+
+// ============================================================================
+// Issue #1768: Contract upgrade history with ledger-bounded spec diffs
+// ============================================================================
+
+/// Inclusive ledger bounds used to scope contract upgrade history queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UpgradeHistoryBounds {
+    pub from_ledger: Option<i64>,
+    pub to_ledger: Option<i64>,
+}
+
+/// Validate untrusted `from_ledger` / `to_ledger` query parameters for upgrade history.
+pub fn validate_ledger_bounds(
+    from_ledger: Option<i64>,
+    to_ledger: Option<i64>,
+) -> Result<UpgradeHistoryBounds, AppError> {
+    if let Some(from) = from_ledger {
+        if from < 0 {
+            return Err(AppError::BadRequest(
+                "from_ledger must be non-negative".into(),
+            ));
+        }
+    }
+    if let Some(to) = to_ledger {
+        if to < 0 {
+            return Err(AppError::BadRequest(
+                "to_ledger must be non-negative".into(),
+            ));
+        }
+    }
+    if let (Some(from), Some(to)) = (from_ledger, to_ledger) {
+        if from > to {
+            return Err(AppError::BadRequest(
+                "from_ledger must be <= to_ledger".into(),
+            ));
+        }
+    }
+    Ok(UpgradeHistoryBounds {
+        from_ledger,
+        to_ledger,
+    })
+}
+
+/// A single modified entry between two consecutive contract specs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SpecEntryChange {
+    pub kind: String,
+    pub name: String,
+    pub change: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+/// Summary counts for a spec diff between two contract versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SpecDiffSummary {
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    /// True when any existing entry was removed or modified.
+    pub breaking: bool,
+}
+
+/// Structured diff between two contract ABI/spec JSON arrays.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SpecDiff {
+    pub added: Vec<Value>,
+    pub removed: Vec<Value>,
+    pub modified: Vec<SpecEntryChange>,
+    pub summary: SpecDiffSummary,
+}
+
+/// Index untrusted spec JSON into a deterministic map keyed by `(kind, name)`.
+/// Non-array inputs or entries missing valid string `kind`/`name` are ignored
+/// safely so malformed RPC/cache data never causes panics.
+fn index_spec_entries(spec: &Value) -> BTreeMap<(String, String), Value> {
+    let mut indexed = BTreeMap::new();
+    let Some(entries) = spec.as_array() else {
+        return indexed;
+    };
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(kind) = obj.get("kind").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if kind.is_empty() || name.is_empty() {
+            continue;
+        }
+        indexed.insert((kind.to_string(), name.to_string()), entry.clone());
+    }
+    indexed
+}
+
+/// Compute a deterministic diff between `before` and `after` contract specs.
+pub fn diff_specs(before: &Value, after: &Value) -> SpecDiff {
+    let before_map = index_spec_entries(before);
+    let after_map = index_spec_entries(after);
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+
+    for (key, after_val) in &after_map {
+        match before_map.get(key) {
+            None => added.push(after_val.clone()),
+            Some(before_val) if before_val != after_val => {
+                modified.push(SpecEntryChange {
+                    kind: key.0.clone(),
+                    name: key.1.clone(),
+                    change: "modified".to_string(),
+                    before: Some(before_val.clone()),
+                    after: Some(after_val.clone()),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    for (key, before_val) in &before_map {
+        if !after_map.contains_key(key) {
+            removed.push(before_val.clone());
+        }
+    }
+
+    let summary = SpecDiffSummary {
+        added_count: added.len(),
+        removed_count: removed.len(),
+        modified_count: modified.len(),
+        breaking: !removed.is_empty() || !modified.is_empty(),
+    };
+
+    SpecDiff {
+        added,
+        removed,
+        modified,
+        summary,
+    }
+}
+
+/// Chronological input record used to construct a contract's upgrade history.
+#[derive(Debug, Clone)]
+pub struct UpgradeVersionInput {
+    pub wasm_hash: String,
+    pub first_seen_ledger: Option<i64>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub is_upgrade: bool,
+    pub spec: Option<Value>,
+}
+
+/// One version in a contract's upgrade history, bounded by ledger validity
+/// windows and carrying a spec diff against the immediately preceding version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ContractUpgradeRecord {
+    pub wasm_hash: String,
+    pub previous_wasm_hash: Option<String>,
+    pub version: String,
+    pub valid_from_ledger: Option<i64>,
+    pub valid_to_ledger: Option<i64>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub is_upgrade: bool,
+    pub spec_status: String,
+    pub diff: Option<SpecDiff>,
+}
+
+fn version_overlaps_bounds(
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    bounds: UpgradeHistoryBounds,
+) -> bool {
+    if let Some(from_bound) = bounds.from_ledger {
+        if let Some(to) = valid_to {
+            if to <= from_bound {
+                return false;
+            }
+        }
+    }
+    if let Some(to_bound) = bounds.to_ledger {
+        if let Some(from) = valid_from {
+            if from > to_bound {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Build a ledger-bounded upgrade history with spec diffs from chronological
+/// contract version observations.
+///
+/// Diffs are always computed against the immediately preceding version even if
+/// that predecessor falls before `bounds.from_ledger`, so the first upgrade in
+/// a bounded window retains an accurate spec diff.
+pub fn build_upgrade_history(
+    versions: &[UpgradeVersionInput],
+    bounds: UpgradeHistoryBounds,
+) -> Vec<ContractUpgradeRecord> {
+    let mut records = Vec::new();
+    for (idx, current) in versions.iter().enumerate() {
+        let valid_from = current.first_seen_ledger;
+        let valid_to = versions.get(idx + 1).and_then(|next| next.first_seen_ledger);
+        let prev = idx.checked_sub(1).and_then(|i| versions.get(i));
+
+        let spec_status = match (&current.spec, prev.and_then(|p| p.spec.as_ref())) {
+            (Some(_), Some(_)) => "available",
+            (Some(_), None) if idx == 0 => "available",
+            (Some(_), None) => "previous_spec_unavailable",
+            (None, _) => "missing",
+        }
+        .to_string();
+
+        let diff = match (prev.and_then(|p| p.spec.as_ref()), current.spec.as_ref()) {
+            (Some(prev_spec), Some(curr_spec)) => Some(diff_specs(prev_spec, curr_spec)),
+            _ => None,
+        };
+
+        if version_overlaps_bounds(valid_from, valid_to, bounds) {
+            records.push(ContractUpgradeRecord {
+                wasm_hash: current.wasm_hash.clone(),
+                previous_wasm_hash: prev.map(|p| p.wasm_hash.clone()),
+                version: format!("v{}", idx + 1),
+                valid_from_ledger: valid_from,
+                valid_to_ledger: valid_to,
+                observed_at: current.observed_at,
+                is_upgrade: current.is_upgrade || idx > 0,
+                spec_status,
+                diff,
+            });
+        }
+    }
+    records
+}
+
+// ============================================================================
+// Issue #1769: ABI source provenance and verification status
+// ============================================================================
+
+/// Canonical origin of a stored contract ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AbiSourceKind {
+    Onchain,
+    Manual,
+    Unknown,
+}
+
+impl AbiSourceKind {
+    /// Normalize an untrusted or database `source` label into a canonical kind.
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("onchain" | "on_chain" | "wasm") => Self::Onchain,
+            Some("manual" | "registered" | "admin" | "uploaded") => Self::Manual,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Verification status of a contract ABI surfaced in API responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AbiVerificationStatus {
+    /// Fetched from on-chain WASM `contractspecv0` with matching hash & valid schema.
+    Verified,
+    /// Structurally valid ABI registered manually (not verified against on-chain WASM).
+    Unverified,
+    /// Failed structural validation, marked invalid, or failed ABI hash integrity check.
+    Invalid,
+    /// Provenance metadata is missing or unrecognized.
+    Unknown,
+}
+
+/// Provenance and verification metadata recorded in ABI and contract spec API responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AbiProvenance {
+    pub source: AbiSourceKind,
+    pub verification_status: AbiVerificationStatus,
+    pub verified: bool,
+    pub abi_hash: String,
+    pub wasm_hash: Option<String>,
+    pub network: String,
+    pub fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Compute canonical SHA-256 hex hash of an ABI JSON value.
+pub fn compute_abi_hash(abi: &Value) -> String {
+    hex::encode(Sha256::digest(abi.to_string()))
+}
+
+/// Build validated [`AbiProvenance`] from stored/untrusted ABI metadata.
+///
+/// Treats all inputs as untrusted:
+/// * Validates ABI structure via [`crate::abi::validate_abi`].
+/// * Verifies `stored_abi_hash` against the computed SHA-256 digest when present.
+/// * Preserves explicit `Unknown` behavior when source metadata is unrecognized.
+pub fn build_abi_provenance(
+    abi: &Value,
+    raw_source: Option<&str>,
+    stored_abi_hash: Option<&str>,
+    is_valid: Option<bool>,
+    wasm_hash: Option<String>,
+    network: &str,
+    fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> AbiProvenance {
+    let source = AbiSourceKind::from_raw(raw_source);
+    let computed_hash = compute_abi_hash(abi);
+    let clean_wasm_hash = wasm_hash
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    let structurally_valid = crate::abi::validate_abi(abi).is_ok();
+    let hash_matches = stored_abi_hash
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map_or(true, |expected| expected.eq_ignore_ascii_case(&computed_hash));
+
+    let verification_status = if is_valid == Some(false) || !structurally_valid || !hash_matches {
+        AbiVerificationStatus::Invalid
+    } else {
+        match source {
+            AbiSourceKind::Onchain if clean_wasm_hash.is_some() => AbiVerificationStatus::Verified,
+            AbiSourceKind::Onchain => AbiVerificationStatus::Unverified,
+            AbiSourceKind::Manual => AbiVerificationStatus::Unverified,
+            AbiSourceKind::Unknown => AbiVerificationStatus::Unknown,
+        }
+    };
+
+    AbiProvenance {
+        source,
+        verification_status,
+        verified: verification_status == AbiVerificationStatus::Verified,
+        abi_hash: computed_hash,
+        wasm_hash: clean_wasm_hash,
+        network: network.trim().to_string(),
+        fetched_at,
+    }
+}
+
+// ============================================================================
+// Issue #1779: Stable cursor pagination for contract summary searches
+// ============================================================================
+
+/// Maximum byte length accepted for an untrusted contract search cursor.
+const MAX_CONTRACT_SEARCH_CURSOR_LEN: usize = 512;
+
+/// Keyset cursor for `GET /v1/contracts/search` ordered by
+/// `(event_count DESC, contract_id ASC)`.
+///
+/// Bound to both the normalized search prefix (`query`) and the active
+/// `network` so cursors cannot be replayed across different queries or chains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractSearchCursor {
+    pub event_count: i64,
+    pub contract_id: String,
+    pub query: String,
+    pub network: String,
+}
+
+/// Encode a [`ContractSearchCursor`] into an opaque URL-safe base64 token.
+pub fn encode_contract_search_cursor(cursor: &ContractSearchCursor) -> String {
+    let bytes = serde_json::to_vec(cursor).unwrap_or_default();
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Decode and validate an untrusted cursor token for `GET /v1/contracts/search`.
+pub fn decode_contract_search_cursor(
+    raw: &str,
+    expected_query: &str,
+    expected_network: &str,
+) -> Result<ContractSearchCursor, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CONTRACT_SEARCH_CURSOR_LEN {
+        return Err(AppError::Validation("invalid search cursor".into()));
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| AppError::Validation("invalid search cursor".into()))?;
+    let cursor: ContractSearchCursor = serde_json::from_slice(&decoded)
+        .map_err(|_| AppError::Validation("invalid search cursor".into()))?;
+
+    if cursor.event_count < 0 {
+        return Err(AppError::Validation("invalid search cursor".into()));
+    }
+    let canonical_id = canonical_contract_id(&cursor.contract_id)
+        .map_err(|_| AppError::Validation("invalid search cursor".into()))?;
+    if cursor.query != expected_query {
+        return Err(AppError::Validation(
+            "search cursor does not match query".into(),
+        ));
+    }
+    if cursor.network != expected_network {
+        return Err(AppError::Validation(
+            "search cursor does not match network".into(),
+        ));
+    }
+
+    Ok(ContractSearchCursor {
+        event_count: cursor.event_count,
+        contract_id: canonical_id,
+        query: cursor.query,
+        network: cursor.network,
+    })
+}
+
+/// Slice a `limit + 1` keyset-fetched page into `(page_items, next_cursor, has_more)`.
+pub fn finalize_contract_search_page<T>(
+    mut rows: Vec<T>,
+    limit: usize,
+    extract_key: impl Fn(&T) -> (i64, &str),
+    query: &str,
+    network: &str,
+) -> (Vec<T>, Option<String>, bool) {
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| {
+            let (event_count, contract_id) = extract_key(last);
+            encode_contract_search_cursor(&ContractSearchCursor {
+                event_count,
+                contract_id: contract_id.to_string(),
+                query: query.to_string(),
+                network: network.to_string(),
+            })
+        })
+    } else {
+        None
+    };
+    (rows, next_cursor, has_more)
 }
 
 /// Validated server rate-limit reset metadata surfaced to SDK clients so
@@ -841,18 +2321,527 @@ pub async fn get_contract_spec(
             }
         }
     }
-    let (spec, source, wasm_hash, fetched_at) = row.ok_or(AppError::NotFound)?;
+    let (spec, source, wasm_hash, fetched_at, abi_hash, is_valid) = row.ok_or(AppError::NotFound)?;
+    let network = chain_identity(&state.config.stellar_rpc_url);
+    let provenance = build_abi_provenance(
+        &spec,
+        Some(&source),
+        abi_hash.as_deref(),
+        Some(is_valid),
+        wasm_hash.clone(),
+        &network,
+        Some(fetched_at),
+    );
     let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok());
     let reset_at = headers.get("x-ratelimit-reset").and_then(|v| v.to_str().ok());
     let rate_limit_reset = rate_limit_reset_from_headers(retry_after, reset_at).map(|r| r.to_json());
+    let network = current_network_id(Some(&state.config.stellar_rpc_url));
+    let contract_identity = ContractIdentity::new(&contract_id, &network).ok();
     Ok(Json(json!({
         "contract_id": contract_id,
+        "network": network,
+        "contract_identity": contract_identity,
         "source": source,
         "wasm_hash": wasm_hash,
         "fetched_at": fetched_at,
         "spec": spec,
+        "verification_status": provenance.verification_status,
+        "provenance": provenance,
         "rate_limit_reset": rate_limit_reset,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1770: Contract event schema compatibility validation
+// ---------------------------------------------------------------------------
+
+/// Parse an untrusted `compatibility_mode` string into [`crate::schema_validator::CompatibilityMode`].
+///
+/// Defaults to [`crate::schema_validator::CompatibilityMode::Backward`] when
+/// omitted so existing consumers are protected unless explicitly opted out.
+pub fn parse_compatibility_mode(
+    raw: Option<&str>,
+) -> Result<crate::schema_validator::CompatibilityMode, AppError> {
+    use crate::schema_validator::CompatibilityMode;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(CompatibilityMode::Backward),
+        Some(mode) => match mode.to_ascii_lowercase().as_str() {
+            "backward" => Ok(CompatibilityMode::Backward),
+            "forward" => Ok(CompatibilityMode::Forward),
+            "full" => Ok(CompatibilityMode::Full),
+            "none" => Ok(CompatibilityMode::None),
+            other => Err(AppError::Validation(format!(
+                "Invalid compatibility_mode '{other}': expected one of backward, forward, full, none"
+            ))),
+        },
+    }
+}
+
+/// Validate a candidate contract event JSON Schema (Draft 7) and verify
+/// compatibility against any previously registered schema before accepting it.
+///
+/// Treats the candidate schema as untrusted input: non-object values and
+/// invalid JSON Schemas are rejected with [`AppError::Validation`].
+pub fn validate_contract_event_schema_compatibility(
+    existing: Option<&Value>,
+    candidate: &Value,
+    mode: crate::schema_validator::CompatibilityMode,
+) -> Result<crate::schema_validator::CompatibilityReport, AppError> {
+    if !candidate.is_object() {
+        return Err(AppError::Validation(
+            "Contract event schema must be a JSON object".to_string(),
+        ));
+    }
+
+    jsonschema::JSONSchema::options()
+        .with_draft(jsonschema::Draft::Draft7)
+        .compile(candidate)
+        .map_err(|e| AppError::Validation(format!("Invalid JSON Schema (Draft 7): {e}")))?;
+
+    let report = match existing {
+        Some(old) => crate::schema_validator::check_compatibility(old, candidate, mode),
+        None => {
+            let mut deprecation_warnings = Vec::new();
+            if let Some(props) = candidate.get("properties").and_then(Value::as_object) {
+                for (name, def) in props {
+                    if def
+                        .get("deprecated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        deprecation_warnings.push(format!("field '{name}' is marked deprecated"));
+                    }
+                }
+            }
+            crate::schema_validator::CompatibilityReport {
+                compatible: true,
+                mode,
+                changes: Vec::new(),
+                breaking_changes: Vec::new(),
+                migration_guidance: Vec::new(),
+                deprecation_warnings,
+            }
+        }
+    };
+
+    if !report.compatible {
+        let guidance = if report.migration_guidance.is_empty() {
+            String::new()
+        } else {
+            format!(" | guidance: {}", report.migration_guidance.join("; "))
+        };
+        return Err(AppError::Validation(format!(
+            "Schema is not {:?}-compatible with the active contract schema: {}{}",
+            mode,
+            report.breaking_changes.join("; "),
+            guidance
+        )));
+    }
+
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1771: Reusable simulation fixtures for decoded Soroban event payloads
+// ---------------------------------------------------------------------------
+
+/// Supported Soroban network boundaries for deterministic simulation fixtures.
+const ALLOWED_SIMULATION_NETWORKS: &[&str] = &["testnet", "mainnet", "futurenet", "standalone"];
+
+/// Validate an untrusted network identifier for simulation fixtures.
+pub fn validate_simulation_network(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if ALLOWED_SIMULATION_NETWORKS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(AppError::Validation(format!(
+            "Unsupported network '{}': expected one of {}",
+            raw.trim(),
+            ALLOWED_SIMULATION_NETWORKS.join(", ")
+        )))
+    }
+}
+
+/// Built-in catalog of reusable Soroban event simulation fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulationFixtureKind {
+    /// Standard SEP-41 token transfer event (`transfer`).
+    Sep41Transfer,
+    /// Standard SEP-41 token mint event (`mint`).
+    Sep41Mint,
+    /// AMM/DEX token swap event (`swap`).
+    DexSwap,
+    /// DAO governance vote event (`vote`).
+    GovernanceVote,
+    /// Explicit unrecognized/unknown event payload to test fallback handling.
+    UnknownVariant,
+}
+
+impl SimulationFixtureKind {
+    /// Stable fixture identifier string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sep41Transfer => "sep41_transfer",
+            Self::Sep41Mint => "sep41_mint",
+            Self::DexSwap => "dex_swap",
+            Self::GovernanceVote => "governance_vote",
+            Self::UnknownVariant => "unknown_variant",
+        }
+    }
+
+    /// Look up a fixture kind by its stable string identifier.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "sep41_transfer" => Some(Self::Sep41Transfer),
+            "sep41_mint" => Some(Self::Sep41Mint),
+            "dex_swap" => Some(Self::DexSwap),
+            "governance_vote" => Some(Self::GovernanceVote),
+            "unknown_variant" => Some(Self::UnknownVariant),
+            _ => None,
+        }
+    }
+
+    /// All built-in simulation fixture kinds in deterministic order.
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Sep41Transfer,
+            Self::Sep41Mint,
+            Self::DexSwap,
+            Self::GovernanceVote,
+            Self::UnknownVariant,
+        ]
+    }
+}
+
+/// Deterministic, reusable simulation fixture pairing a contract spec ABI,
+/// raw Soroban event payload, decoded output, and Draft-7 event JSON Schema
+/// scoped to an explicit `(network, spec_version)` boundary.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecodedEventSimulationFixture {
+    pub fixture_id: String,
+    pub network: String,
+    pub spec_version: String,
+    pub contract_id: String,
+    pub event_name: String,
+    pub ledger: u64,
+    pub abi: Value,
+    pub raw_event_data: Value,
+    pub expected_decoded: Value,
+    pub event_schema: Value,
+}
+
+/// Decode a raw Soroban event payload against `abi`, returning an explicit
+/// structured fallback object when the event topic or payload is unknown.
+pub fn decode_event_with_fallback(abi: &Value, raw_event_data: &Value) -> Value {
+    match crate::abi::decode_event_data(abi, raw_event_data) {
+        Some(decoded) => decoded,
+        None => json!({
+            "status": "unknown_event",
+            "decoded": Value::Null,
+            "raw": raw_event_data,
+        }),
+    }
+}
+
+fn fixture_symbol(s: &str) -> ScSymbol {
+    ScSymbol::try_from(s).expect("static fixture symbol fits ScSymbol")
+}
+
+/// Build a single deterministic simulation fixture for `(kind, network, spec_version)`.
+pub fn build_simulation_fixture(
+    kind: SimulationFixtureKind,
+    network: &str,
+    spec_version: &str,
+) -> Result<DecodedEventSimulationFixture, AppError> {
+    let network = validate_simulation_network(network)?;
+    let spec_version = validate_schema_version(spec_version)?;
+
+    let (contract_id, event_name, ledger, entries, raw_event_data, event_schema) = match kind {
+        SimulationFixtureKind::Sep41Transfer => (
+            "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            "transfer",
+            51_200_001,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "SEP-41 token transfer".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Transfer"),
+                prefix_topics: vec![fixture_symbol("transfer")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "from".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "to".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::SingleValue,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "transfer"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"},
+                    {"address": "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H"}
+                ],
+                "value": {"i128": {"hi": 0, "lo": 1_000_000_000}}
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "amount"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "amount": {"type": "string"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::Sep41Mint => (
+            "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            "mint",
+            51_200_002,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "SEP-41 token mint".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Mint"),
+                prefix_topics: vec![fixture_symbol("mint")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "admin".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "to".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::SingleValue,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "mint"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"},
+                    {"address": "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H"}
+                ],
+                "value": {"i128": {"hi": 0, "lo": 5_000_000}}
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "amount"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "amount": {"type": "string"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::DexSwap => (
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            "swap",
+            51_200_003,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "DEX liquidity pool swap".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Swap"),
+                prefix_topics: vec![fixture_symbol("swap")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "caller".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount_in".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount_out".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::Vec,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "swap"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"}
+                ],
+                "value": {
+                    "vec": [
+                        {"i128": {"hi": 0, "lo": 250_000}},
+                        {"i128": {"hi": 0, "lo": 248_500}}
+                    ]
+                }
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "amount_in", "amount_out"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "amount_in": {"type": "string"},
+                    "amount_out": {"type": "string"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::GovernanceVote => (
+            "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "vote",
+            51_200_004,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "Governance proposal vote".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Vote"),
+                prefix_topics: vec![fixture_symbol("vote")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "voter".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "proposal_id".try_into().unwrap(),
+                        type_: ScSpecTypeDef::U64,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "support".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Bool,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::Vec,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "vote"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"}
+                ],
+                "value": {
+                    "vec": [
+                        {"u64": 42},
+                        {"bool": true}
+                    ]
+                }
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "proposal_id", "support"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "proposal_id": {"type": "integer"},
+                    "support": {"type": "boolean"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::UnknownVariant => (
+            "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            "unregistered_event",
+            51_200_005,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "Known transfer event (does not match raw topic)".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Transfer"),
+                prefix_topics: vec![fixture_symbol("transfer")].try_into().unwrap(),
+                params: vec![ScSpecEventParamV0 {
+                    doc: Default::default(),
+                    name: "amount".try_into().unwrap(),
+                    type_: ScSpecTypeDef::I128,
+                    location: ScSpecEventParamLocationV0::Data,
+                }]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::SingleValue,
+            })],
+            json!({
+                "topic": [{"symbol": "unregistered_event"}],
+                "value": {"bytes": "deadbeef"}
+            }),
+            json!({
+                "type": "object",
+                "required": ["status", "raw"],
+                "properties": {
+                    "status": {"type": "string"},
+                    "raw": {"type": "object"}
+                }
+            }),
+        ),
+    };
+
+    let abi = spec_to_abi(&entries);
+    let expected_decoded = decode_event_with_fallback(&abi, &raw_event_data);
+
+    Ok(DecodedEventSimulationFixture {
+        fixture_id: kind.as_str().to_string(),
+        network,
+        spec_version,
+        contract_id: contract_id.to_string(),
+        event_name: event_name.to_string(),
+        ledger,
+        abi,
+        raw_event_data,
+        expected_decoded,
+        event_schema,
+    })
+}
+
+/// Return all reusable simulation fixtures for the given `(network, spec_version)`.
+pub fn all_simulation_fixtures(
+    network: &str,
+    spec_version: &str,
+) -> Result<Vec<DecodedEventSimulationFixture>, AppError> {
+    SimulationFixtureKind::all()
+        .iter()
+        .map(|&kind| build_simulation_fixture(kind, network, spec_version))
+        .collect()
+}
+
+/// Look up a single simulation fixture by `fixture_id` within `(network, spec_version)`.
+pub fn simulation_fixture_by_id(
+    fixture_id: &str,
+    network: &str,
+    spec_version: &str,
+) -> Result<Option<DecodedEventSimulationFixture>, AppError> {
+    let network = validate_simulation_network(network)?;
+    let spec_version = validate_schema_version(spec_version)?;
+    match SimulationFixtureKind::from_id(fixture_id) {
+        Some(kind) => Ok(Some(build_simulation_fixture(kind, &network, &spec_version)?)),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -1020,5 +3009,172 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    #[test]
+    fn network_aware_contract_identity_enforces_boundaries() {
+        let id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let main_id = ContractIdentity::new(&id.to_lowercase(), "public").unwrap();
+        let test_id = ContractIdentity::new(id, "testnet").unwrap();
+
+        assert_eq!(main_id.network, "mainnet");
+        assert_eq!(main_id.contract_id, id);
+        assert_eq!(main_id.qualified_id, format!("mainnet:{id}"));
+        assert_eq!(test_id.network, "testnet");
+        assert!(!main_id.same_scope(&test_id));
+
+        let parsed = ContractIdentity::parse_qualified(&main_id.qualified_id).unwrap();
+        assert_eq!(parsed, main_id);
+
+        // Untrusted / malformed network or qualified strings are rejected
+        assert!(normalize_network_id("").is_err());
+        assert!(normalize_network_id("bad/network").is_err());
+        assert!(ContractIdentity::parse_qualified("no-separator").is_err());
+        assert!(ContractIdentity::parse_qualified("mainnet:bad:extra").is_err());
+    }
+
+    #[test]
+    fn metadata_revision_guard_detects_concurrent_conflicts() {
+        let id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let identity = ContractIdentity::new(id, "mainnet").unwrap();
+
+        // Create-only succeeds on missing row, fails when already exists
+        assert_eq!(validate_metadata_revision_update(&identity, None, Some(0), None).unwrap(), 1);
+        assert!(validate_metadata_revision_update(&identity, Some(1), Some(0), None).is_err());
+
+        // Matching If-Match advances revision; stale If-Match returns conflict
+        assert_eq!(
+            validate_metadata_revision_update(&identity, Some(3), None, Some("\"3\"")).unwrap(),
+            4
+        );
+        let err = validate_metadata_revision_update(&identity, Some(4), Some(3), None).unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::DatabaseDomain(crate::error::DatabaseError::UniqueViolation(_))
+        ));
+    }
+
+    #[test]
+    fn composite_scval_rendering_with_struct_union_and_enum_specs() {
+        use stellar_xdr::curr::{
+            ScMap, ScMapEntry, ScSpecTypeTuple, ScSpecTypeUdt, ScSpecUdtEnumCaseV0, ScSpecUdtEnumV0,
+            ScSpecUdtStructFieldV0, ScSpecUdtStructV0, ScSpecUdtUnionCaseTupleV0,
+            ScSpecUdtUnionCaseVoidV0, ScSpecUdtUnionV0, ScVec,
+        };
+
+        let udt_entries = vec![
+            ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+                doc: Default::default(),
+                lib: Default::default(),
+                name: "SwapOrder".try_into().unwrap(),
+                fields: vec![
+                    ScSpecUdtStructFieldV0 {
+                        doc: Default::default(),
+                        name: "amount".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                    },
+                    ScSpecUdtStructFieldV0 {
+                        doc: Default::default(),
+                        name: "slippage_bps".try_into().unwrap(),
+                        type_: ScSpecTypeDef::U32,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+            }),
+            ScSpecEntry::UdtUnionV0(ScSpecUdtUnionV0 {
+                doc: Default::default(),
+                lib: Default::default(),
+                name: "OrderEvent".try_into().unwrap(),
+                cases: vec![
+                    ScSpecUdtUnionCaseV0::VoidV0(ScSpecUdtUnionCaseVoidV0 {
+                        doc: Default::default(),
+                        name: "Cancelled".try_into().unwrap(),
+                    }),
+                    ScSpecUdtUnionCaseV0::TupleV0(ScSpecUdtUnionCaseTupleV0 {
+                        doc: Default::default(),
+                        name: "Filled".try_into().unwrap(),
+                        type_: vec![ScSpecTypeDef::U32].try_into().unwrap(),
+                    }),
+                ]
+                .try_into()
+                .unwrap(),
+            }),
+            ScSpecEntry::UdtEnumV0(ScSpecUdtEnumV0 {
+                doc: Default::default(),
+                lib: Default::default(),
+                name: "Side".try_into().unwrap(),
+                cases: vec![
+                    ScSpecUdtEnumCaseV0 {
+                        doc: Default::default(),
+                        name: "Buy".try_into().unwrap(),
+                        value: 0,
+                    },
+                    ScSpecUdtEnumCaseV0 {
+                        doc: Default::default(),
+                        name: "Sell".try_into().unwrap(),
+                        value: 1,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+            }),
+        ];
+
+        let limits = crate::scval_format::CompositeRenderLimits::default();
+
+        // Struct rendering with known + unknown extra field
+        let struct_val = ScVal::Map(Some(ScMap(vec![
+            ScMapEntry {
+                key: ScVal::Symbol(sym("amount")),
+                val: ScVal::I128(stellar_xdr::curr::Int128Parts { hi: 0, lo: 5000 }),
+            },
+            ScMapEntry {
+                key: ScVal::Symbol(sym("extra")),
+                val: ScVal::Bool(true),
+            },
+        ].try_into().unwrap())));
+        let struct_ty = ScSpecTypeDef::Udt(ScSpecTypeUdt { name: "SwapOrder".try_into().unwrap() });
+        let res = render_composite_scval_with_spec(&struct_val, Some(&struct_ty), &udt_entries, &limits, "testnet", Some("v1"));
+        assert_eq!(res.rendered["kind"], "struct");
+        assert_eq!(res.rendered["name"], "SwapOrder");
+        assert_eq!(res.rendered["fields"][0]["unknown_field"], false);
+        assert_eq!(res.rendered["fields"][1]["unknown_field"], true);
+        assert_eq!(res.network, "testnet");
+        assert_eq!(res.schema_version.as_deref(), Some("v1"));
+        assert!(!res.truncated);
+
+        // Union rendering
+        let union_val = ScVal::Vec(Some(ScVec(vec![ScVal::Symbol(sym("Filled")), ScVal::U32(42)].try_into().unwrap())));
+        let union_ty = ScSpecTypeDef::Udt(ScSpecTypeUdt { name: "OrderEvent".try_into().unwrap() });
+        let union_res = render_composite_scval_with_spec(&union_val, Some(&union_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(union_res.rendered["kind"], "union");
+        assert_eq!(union_res.display, "OrderEvent::Filled(42)");
+        assert_eq!(union_res.rendered["unknown_variant"], false);
+
+        // Enum rendering (known & unknown discriminant)
+        let enum_ty = ScSpecTypeDef::Udt(ScSpecTypeUdt { name: "Side".try_into().unwrap() });
+        let known_enum = render_composite_scval_with_spec(&ScVal::U32(1), Some(&enum_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(known_enum.display, "Side::Sell");
+        assert_eq!(known_enum.rendered["unknown_variant"], false);
+
+        let unknown_enum = render_composite_scval_with_spec(&ScVal::U32(99), Some(&enum_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(unknown_enum.display, "Side::Unknown(99)");
+        assert_eq!(unknown_enum.rendered["unknown_variant"], true);
+
+        // Tuple rendering
+        let tuple_ty = ScSpecTypeDef::Tuple(Box::new(ScSpecTypeTuple {
+            value_types: vec![ScSpecTypeDef::Symbol, ScSpecTypeDef::U32].try_into().unwrap(),
+        }));
+        let tuple_val = ScVal::Vec(Some(ScVec(vec![ScVal::Symbol(sym("ok")), ScVal::U32(7)].try_into().unwrap())));
+        let tuple_res = render_composite_scval_with_spec(&tuple_val, Some(&tuple_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(tuple_res.rendered["kind"], "tuple");
+        assert_eq!(tuple_res.display, "(ok, 7)");
+        assert_eq!(tuple_res.rendered["arity_mismatch"], false);
+
+        // Untrusted unknown JSON falls back explicitly
+        let unknown_res = render_stored_composite_scval(&json!({"bogus": true}), None, &[], &limits, "mainnet", None);
+        assert_eq!(unknown_res.rendered["kind"], "unknown");
+        assert_eq!(unknown_res.display, "<unknown scval>");
     }
 }

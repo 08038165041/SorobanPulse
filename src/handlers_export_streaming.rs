@@ -57,14 +57,18 @@ fn parse_field_map(field_map_str: Option<&str>) -> Result<Option<HashMap<String,
         Some(fm) => {
             match serde_json::from_str(fm) {
                 Ok(m) => {
-                    // Validate that all source fields are valid
+                    // Validate that all source fields are valid allowed fields
                     let map: HashMap<String, String> = m;
-                    for src in map.keys() {
-                        // Add validation if needed - for now we accept all
-                        if src.is_empty() {
+                    for (src, dst) in &map {
+                        if src.is_empty() || dst.is_empty() {
                             return Err(AppError::Validation(
-                                "field_map keys must not be empty".to_string(),
+                                "field_map keys and values must not be empty".to_string(),
                             ));
+                        }
+                        if !crate::models::PaginationParams::ALLOWED_FIELDS.contains(&src.as_str()) {
+                            return Err(AppError::Validation(format!(
+                                "unknown source field in field_map: {src}"
+                            )));
                         }
                     }
                     Ok(Some(map))
@@ -115,14 +119,36 @@ pub async fn export_events_streaming(
 
     let field_map = parse_field_map(params.field_map.as_deref())?;
 
-    // For now, keep parquet buffered (not streaming) since arrow/parquet requires
-    // full result set in memory for columnar encoding
+    // Issue #1751: Stream Parquet incrementally row-group by row-group with bounded memory.
     #[cfg(feature = "parquet")]
     if want_parquet {
-        // TODO: Implement streaming parquet export using arrow streaming format
-        return Err(AppError::Validation(
-            "parquet format not yet supported in streaming mode".to_string(),
-        ));
+        let row_group_size = crate::parquet_export::DEFAULT_STREAMING_ROW_GROUP_SIZE;
+        let channel_capacity = 16;
+        let (stream, total) = streaming_events_export::create_parquet_stream(
+            pool,
+            &params,
+            max_rows,
+            row_group_size,
+            channel_capacity,
+            field_map,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to create Parquet stream: {e}")))?;
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, crate::parquet_export::PARQUET_CONTENT_TYPE)
+            .header(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"events.parquet\"",
+            )
+            .header("X-Export-Streaming", "true")
+            .header("X-Total-Count", total.to_string())
+            .header("X-Parquet-Row-Group-Size", row_group_size.to_string())
+            .body(Body::from_stream(stream))
+            .map_err(|e| AppError::Internal(format!("Failed to build Parquet response: {e}")))?;
+
+        return Ok(response);
     }
 
     #[cfg(not(feature = "parquet"))]
