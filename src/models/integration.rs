@@ -4,6 +4,12 @@ pub struct ContractExistsResponse {
     pub exists: bool,
     /// "bloom_filter" or "database_query" indicating how the check was performed
     pub method: String,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 // ── Issue #631: Dynamic config reloading ────────────────────────────────────

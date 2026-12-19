@@ -294,7 +294,11 @@ pub async fn get_contract_abi(
     Ok(Json(json!({ "contract_id": contract_id, "abi": abi, "created_at": created_at, "updated_at": updated_at })))
 }
 
-/// Admin: create or update a contract's label/metadata (#1066).
+/// Admin: create or update a contract's label/metadata (#1066, #1781, #1782).
+///
+/// Supports optimistic concurrency via `expected_revision` in the JSON body or
+/// an `If-Match` HTTP header (e.g. `If-Match: "<contract_id>:3"`). When the
+/// stored revision does not match, responds with `409 Conflict`.
 #[utoipa::path(
     post,
     path = "/v1/admin/contracts/{contract_id}/metadata",
@@ -304,25 +308,50 @@ pub async fn get_contract_abi(
     ),
     request_body = crate::contract_metadata::UpsertContractMetadata,
     responses(
-        (status = 200, description = "Metadata upserted", body = crate::contract_metadata::ContractMetadata),
-        (status = 400, description = "Invalid contract_id", body = ErrorResponse),
+        (status = 200, description = "Metadata upserted with incremented revision and ETag header", body = crate::contract_metadata::ContractMetadata),
+        (status = 400, description = "Invalid contract_id, network, or revision header", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 409, description = "Optimistic concurrency revision conflict", body = ErrorResponse),
     )
 )]
 pub async fn upsert_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    headers: HeaderMap,
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
-) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
-    validate_contract_id(&contract_id)?;
-    // Issue #1713: uniqueness is validated against the full network scope
-    // (contract_id + network) so metadata cannot collide across networks.
-    let metadata =
-        crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
-            .await?;
+) -> Result<impl IntoResponse, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let network = match input.network.as_deref() {
+        Some(raw) => crate::contract_specs::normalize_network_id(raw)?,
+        None => crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url)),
+    };
+    let if_match = headers
+        .get(axum::http::header::IF_MATCH)
+        .and_then(|v| v.to_str().ok());
+    let expected_revision =
+        crate::contract_metadata::resolve_expected_revision(input.expected_revision, if_match)
+            .map_err(AppError::Validation)?;
+
+    // Issue #1713 / #1781: uniqueness is validated against the full network scope
+    // and revisions are checked with optimistic concurrency.
+    let metadata = crate::contract_metadata::upsert_contract_metadata_checked(
+        &state.pool,
+        &contract_id,
+        input,
+        expected_revision,
+        &network,
+    )
+    .await
+    .map_err(AppError::from)?;
+
     // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
     crate::contract_specs::invalidate_contract_specs(&contract_id).await;
-    Ok(Json(metadata))
+
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(etag_val) = axum::http::HeaderValue::from_str(&metadata.compute_etag()) {
+        resp_headers.insert(axum::http::header::ETAG, etag_val);
+    }
+    Ok((resp_headers, Json(metadata)))
 }
 
 /// Admin: delete a contract's label/metadata (#1066).
@@ -341,7 +370,10 @@ pub async fn delete_contract_metadata(
     Ok(Json(json!({ "contract_id": contract_id, "status": "deleted" })))
 }
 
-/// Public: read a contract's label/metadata (#1066).
+/// Public: read a contract's label/metadata (#1066, #1781, #1782).
+///
+/// Includes the current `revision` and strong `ETag` header for optimistic
+/// concurrency updates via `If-Match`.
 #[utoipa::path(
     get,
     path = "/v1/contracts/{contract_id}/metadata",
@@ -350,7 +382,7 @@ pub async fn delete_contract_metadata(
         ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
     ),
     responses(
-        (status = 200, description = "Contract metadata", body = crate::contract_metadata::ContractMetadata),
+        (status = 200, description = "Contract metadata with revision and ETag", body = crate::contract_metadata::ContractMetadata),
         (status = 400, description = "Invalid contract_id", body = ErrorResponse),
         (status = 404, description = "No metadata registered", body = ErrorResponse),
     )
@@ -358,13 +390,62 @@ pub async fn delete_contract_metadata(
 pub async fn get_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
-) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
     let metadata =
         crate::contract_metadata::get_contract_metadata(&state.read_pool, &contract_id)
             .await?
-            .ok_or(AppError::NotFound)?;
-    Ok(Json(metadata))
+            .ok_or(AppError::NotFound)?
+            .with_revision_metadata(Some(network));
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(etag_val) = axum::http::HeaderValue::from_str(&metadata.compute_etag()) {
+        resp_headers.insert(axum::http::header::ETAG, etag_val);
+    }
+    Ok((resp_headers, Json(metadata)))
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct MetadataRevisionsParams {
+    /// Maximum number of historical revisions to return (1-100, default 20).
+    pub limit: Option<i64>,
+}
+
+/// Public: read historical metadata revisions for a contract (#1781, #1782).
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/metadata/revisions",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+        ("limit" = Option<i64>, Query, description = "Maximum revisions to return (1-100, default 20)"),
+    ),
+    responses(
+        (status = 200, description = "Contract metadata revision history", body = serde_json::Value),
+        (status = 400, description = "Invalid contract_id", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_metadata_revisions(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(params): Query<MetadataRevisionsParams>,
+) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    let identity = crate::contract_specs::ContractIdentity::new(&contract_id, &network)?;
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let revisions = crate::contract_metadata::get_contract_metadata_revisions(
+        &state.read_pool,
+        &contract_id,
+        limit,
+    )
+    .await?;
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "network": network,
+        "contract_identity": identity,
+        "revisions": revisions,
+    })))
 }
 
 /// Admin: bulk import contract labels from a JSON array of
@@ -427,7 +508,7 @@ pub async fn get_contracts(
     };
 
     // Issue #1255: join the deployment registry and the labels registry.
-    let rows = crate::warehouse::execute_with_timeout(
+    let mut rows = crate::warehouse::execute_with_timeout(
         &state.read_pool,
         "contracts_list",
         sqlx::query_as::<_, ContractSummary>(&format!(
@@ -447,6 +528,12 @@ pub async fn get_contracts(
     )
     .await?;
 
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    for row in &mut rows {
+        row.network = Some(network.clone());
+        row.contract_identity = crate::contract_specs::ContractIdentity::new(&row.contract_id, &network).ok();
+    }
+
     let total: i64 = crate::warehouse::execute_with_timeout(
         &state.read_pool,
         "contracts_list_count",
@@ -456,6 +543,7 @@ pub async fn get_contracts(
 
     let mut result = json!({
         "data": rows,
+        "network": network,
         "total": total,
         "page": params.page.unwrap_or(1),
         "limit": limit,
@@ -518,13 +606,19 @@ pub async fn get_contract_summary(
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    let identity = crate::contract_specs::ContractIdentity::new(&contract_id, &network).ok();
+    let cache_key = identity
+        .as_ref()
+        .map(|id| id.qualified_id.clone())
+        .unwrap_or_else(|| format!("{network}:{contract_id}"));
 
     let ttl = summary_cache_ttl();
 
-    // Check in-process cache (Issue #1742: skip entries invalidated by dashboard mutations)
+    // Check in-process cache (Issue #1742 / #1782: network-scoped key, skip invalidated entries)
     {
         let cache = contract_summary_cache().lock().await;
-        if let Some((summary, inserted_at)) = cache.get(&contract_id) {
+        if let Some((summary, inserted_at)) = cache.get(&cache_key) {
             if inserted_at.elapsed() < ttl
                 && !crate::contract_specs::is_contract_specs_stale(&contract_id)
             {
@@ -564,6 +658,8 @@ pub async fn get_contract_summary(
                     system: row.try_get("system_events")?,
                 },
                 from_cache: true,
+                network: Some(network.clone()),
+                contract_identity: identity.clone(),
             }
         }
         // Materialized view missing or stale — fall back to direct query
@@ -609,6 +705,8 @@ pub async fn get_contract_summary(
                     system: row.try_get("system_events")?,
                 },
                 from_cache: false,
+                network: Some(network.clone()),
+                contract_identity: identity.clone(),
             }
         }
     };
@@ -618,10 +716,10 @@ pub async fn get_contract_summary(
         return Err(AppError::NotFound);
     }
 
-    // Store in cache
+    // Store in cache (scoped by network-qualified identity)
     {
         let mut cache = contract_summary_cache().lock().await;
-        cache.insert(contract_id.clone(), (summary.clone(), std::time::Instant::now()));
+        cache.insert(cache_key, (summary.clone(), std::time::Instant::now()));
     }
     // Issue #1742: the freshly computed summary supersedes any pending invalidation.
     crate::contract_specs::mark_contract_specs_fresh(&contract_id).await;
@@ -671,7 +769,7 @@ pub async fn get_contracts_search(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let like_pattern = format!("{}%", prefix);
 
-    let rows = crate::warehouse::execute_with_timeout(
+    let mut rows = crate::warehouse::execute_with_timeout(
         &state.read_pool,
         "contracts_search",
         sqlx::query_as::<_, ContractSearchResult>(
@@ -684,8 +782,15 @@ pub async fn get_contracts_search(
     )
     .await?;
 
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    for row in &mut rows {
+        row.network = Some(network.clone());
+        row.contract_identity = crate::contract_specs::ContractIdentity::new(&row.contract_id, &network).ok();
+    }
+
     Ok(Json(json!({
         "data": rows,
+        "network": network,
         "query": prefix,
         "limit": limit,
     })))
@@ -1074,6 +1179,8 @@ pub async fn check_contract_exists(
         count > 0
     };
     
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    let identity = crate::contract_specs::ContractIdentity::new(&contract_id, &network).ok();
     Ok(Json(models::ContractExistsResponse {
         contract_id: contract_id.to_string(),
         exists: exists_in_filter,
@@ -1082,7 +1189,90 @@ pub async fn check_contract_exists(
         } else {
             "database_query".to_string()
         },
+        network: Some(network),
+        contract_identity: identity,
     }))
+}
+
+// ============================================================================
+// Issue #1772: Human-readable composite Soroban ScVal rendering endpoint
+// ============================================================================
+
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct RenderScValRequest {
+    /// Raw Soroban ScVal encoded as base64 XDR string or stellar-xdr serde JSON.
+    pub value: Value,
+    /// Optional declared schema version boundary (e.g. `"v1"`).
+    pub schema_version: Option<String>,
+    /// Optional network identifier; defaults to the server's active network.
+    pub network: Option<String>,
+    /// Optional maximum composite nesting depth (clamped to safe bounds).
+    pub max_depth: Option<usize>,
+    /// Optional maximum elements per composite container (clamped to safe bounds).
+    pub max_elements: Option<usize>,
+    /// Optional maximum inline bytes preview length (clamped to safe bounds).
+    pub max_bytes_preview: Option<usize>,
+}
+
+/// Render an untrusted Soroban `ScVal` composite value into a predictable,
+/// bounded human-readable JSON structure (#1772, #1782).
+///
+/// `POST /v1/contracts/{contract_id}/scval/render`
+#[utoipa::path(
+    post,
+    path = "/v1/contracts/{contract_id}/scval/render",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased)"),
+    ),
+    request_body = RenderScValRequest,
+    responses(
+        (status = 200, description = "Human-readable composite ScVal rendering", body = serde_json::Value),
+        (status = 400, description = "Invalid contract_id, network, or schema_version", body = ErrorResponse),
+    )
+)]
+pub async fn render_contract_scval(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Json(req): Json<RenderScValRequest>,
+) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let network = match req.network.as_deref() {
+        Some(raw) => crate::contract_specs::normalize_network_id(raw)?,
+        None => crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url)),
+    };
+    let identity = crate::contract_specs::ContractIdentity::new(&contract_id, &network)?;
+    let schema_version = match req.schema_version.as_deref() {
+        Some(raw) => Some(
+            crate::contract_specs::validate_schema_version(raw)
+                .map_err(|e| AppError::Validation(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let defaults = crate::scval_format::CompositeRenderLimits::default();
+    let limits = crate::scval_format::CompositeRenderLimits {
+        max_depth: req.max_depth.unwrap_or(defaults.max_depth),
+        max_elements: req.max_elements.unwrap_or(defaults.max_elements),
+        max_bytes_preview: req.max_bytes_preview.unwrap_or(defaults.max_bytes_preview),
+    }
+    .clamped();
+
+    let rendered = crate::contract_specs::render_stored_composite_scval(
+        &req.value,
+        None,
+        &[],
+        &limits,
+        &network,
+        schema_version.as_deref(),
+    );
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "network": network,
+        "contract_identity": identity,
+        "result": rendered,
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -1123,5 +1313,63 @@ mod tests {
     async fn invalidate_contract_specs_ignores_blank_ids() {
         crate::contract_specs::invalidate_contract_specs("   ").await;
         assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
+
+    #[test]
+    fn render_composite_scval_handles_nested_and_unknown_values() {
+        let limits = crate::scval_format::CompositeRenderLimits::default();
+        let nested_json = json!({
+            "map": [
+                {"key": {"symbol": "k"}, "val": {"vec": [{"u32": 1}, {"u32": 2}]}}
+            ]
+        });
+        let ok_res = crate::contract_specs::render_stored_composite_scval(
+            &nested_json,
+            None,
+            &[],
+            &limits,
+            "testnet",
+            Some("v1"),
+        );
+        assert_eq!(ok_res.network, "testnet");
+        assert_eq!(ok_res.schema_version.as_deref(), Some("v1"));
+        assert_eq!(ok_res.display, "{k: [1, 2]}");
+        assert!(!ok_res.truncated);
+
+        let unknown_res = crate::contract_specs::render_stored_composite_scval(
+            &json!({"unrecognized": "payload"}),
+            None,
+            &[],
+            &limits,
+            "mainnet",
+            None,
+        );
+        assert_eq!(unknown_res.rendered["kind"], "unknown");
+        assert_eq!(unknown_res.display, "<unknown scval>");
+    }
+
+    #[test]
+    fn metadata_optimistic_concurrency_reconciles_if_match_and_body() {
+        let id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let identity = crate::contract_specs::ContractIdentity::new(id, "mainnet").unwrap();
+
+        let next = crate::contract_specs::validate_metadata_revision_update(
+            &identity,
+            Some(2),
+            Some(2),
+            Some(&format!("\"{id}:2\"")),
+        )
+        .unwrap();
+        assert_eq!(next, 3);
+
+        // Mismatched body vs If-Match is rejected as validation error
+        let mismatch = crate::contract_specs::validate_metadata_revision_update(
+            &identity,
+            Some(2),
+            Some(2),
+            Some("\"3\""),
+        )
+        .unwrap_err();
+        assert!(matches!(mismatch, AppError::Validation(_)));
     }
 }

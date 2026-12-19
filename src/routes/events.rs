@@ -73,6 +73,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/cross-chain/trace/{tx_hash}", get(handlers::get_cross_chain_trace))
         .route("/cross-chain/causality", get(handlers::analyze_causality))
         .route("/contracts/{contract_id}/metadata", get(handlers::get_contract_metadata))
+        .route("/contracts/{contract_id}/metadata/revisions", get(handlers::get_contract_metadata_revisions))
+        .route("/contracts/{contract_id}/scval/render", post(handlers::render_contract_scval))
         .route("/contracts/{contract_id}/summary", get(handlers::get_contract_summary))
         .route("/contracts/{contract_id}/event-counts", get(handlers::get_contract_event_counts))
         // Issue #609: Multi-chain networks

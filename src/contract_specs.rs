@@ -488,6 +488,514 @@ async fn fetch_spec(client: &reqwest::Client, url: &str, wasm_hash: &str) -> Opt
     }
 }
 
+/// Maximum accepted length for a normalized Stellar network identifier.
+const MAX_NETWORK_ID_LEN: usize = 64;
+
+/// Normalize and validate an untrusted Stellar network identifier (#1782).
+///
+/// Maps common aliases (`public`/`pubnet` -> `mainnet`, `test` -> `testnet`,
+/// `future` -> `futurenet`, `local` -> `standalone`) and accepts custom
+/// lowercase network slugs (`[a-z0-9][a-z0-9._-]{0,63}`). Rejects empty,
+/// overly long, or unsafe inputs without echoing raw untrusted values.
+pub fn normalize_network_id(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_NETWORK_ID_LEN {
+        return Err(AppError::Validation(
+            "invalid network identifier".to_string(),
+        ));
+    }
+    let canonical = match trimmed.as_str() {
+        "mainnet" | "public" | "pubnet" => "mainnet".to_string(),
+        "testnet" | "test" => "testnet".to_string(),
+        "futurenet" | "future" => "futurenet".to_string(),
+        "standalone" | "local" => "standalone".to_string(),
+        other => {
+            let mut chars = other.chars();
+            let first_ok = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            let rest_ok = chars.all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+            });
+            if !first_ok || !rest_ok {
+                return Err(AppError::Validation(
+                    "invalid network identifier".to_string(),
+                ));
+            }
+            other.to_string()
+        }
+    };
+    Ok(canonical)
+}
+
+/// Resolve the active normalized network identifier from `STELLAR_NETWORK` or
+/// well-known RPC URL hints, falling back explicitly to `"unknown"` when
+/// neither provides a valid network name (#1782).
+pub fn current_network_id(rpc_url: Option<&str>) -> String {
+    if let Ok(env_net) = std::env::var("STELLAR_NETWORK") {
+        if let Ok(norm) = normalize_network_id(&env_net) {
+            return norm;
+        }
+    }
+    if let Some(url) = rpc_url {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("testnet") {
+            return "testnet".to_string();
+        }
+        if lower.contains("futurenet") {
+            return "futurenet".to_string();
+        }
+        if lower.contains("mainnet") || lower.contains("pubnet") {
+            return "mainnet".to_string();
+        }
+        if lower.contains("localhost") || lower.contains("127.0.0.1") {
+            return "standalone".to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Canonical network-aware contract identity surfaced in API responses,
+/// client models, and generated SDKs (#1782).
+///
+/// Prevents cross-network collisions when the same 56-character `C...`
+/// contract strkey or WASM hash is observed across distinct Stellar networks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractIdentity {
+    /// Canonical 56-character Stellar contract strkey (`C...`).
+    pub contract_id: String,
+    /// Normalized Stellar network identifier (e.g. `mainnet`, `testnet`, `futurenet`, or `unknown`).
+    pub network: String,
+    /// Canonical composite identifier formatted as `<network>:<contract_id>`.
+    pub qualified_id: String,
+    /// Optional hex-encoded SHA-256 hash of the Stellar network passphrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_passphrase_hash: Option<String>,
+}
+
+impl ContractIdentity {
+    /// Construct a validated, canonical network-aware contract identity.
+    pub fn new(contract_id: &str, network: &str) -> Result<Self, AppError> {
+        let canonical_id = canonical_contract_id(contract_id)?;
+        let canonical_net = normalize_network_id(network)?;
+        let qualified_id = format!("{canonical_net}:{canonical_id}");
+        Ok(Self {
+            contract_id: canonical_id,
+            network: canonical_net,
+            qualified_id,
+            network_passphrase_hash: None,
+        })
+    }
+
+    /// Construct a contract identity scoped to the server's active network.
+    pub fn for_current_network(contract_id: &str, rpc_url: Option<&str>) -> Result<Self, AppError> {
+        let net = current_network_id(rpc_url);
+        Self::new(contract_id, &net)
+    }
+
+    /// Parse an untrusted `<network>:<contract_id>` qualified identifier.
+    pub fn parse_qualified(raw: &str) -> Result<Self, AppError> {
+        let trimmed = raw.trim();
+        let (net, id) = trimmed.split_once(':').ok_or_else(|| {
+            AppError::Validation(
+                "invalid qualified contract identity: expected '<network>:<contract_id>'"
+                    .to_string(),
+            )
+        })?;
+        if id.contains(':') {
+            return Err(AppError::Validation(
+                "invalid qualified contract identity: unexpected ':' separator".to_string(),
+            ));
+        }
+        Self::new(id, net)
+    }
+
+    /// Attach a validated 64-character lowercase hex network passphrase hash.
+    pub fn with_passphrase_hash(mut self, hash: &str) -> Result<Self, AppError> {
+        let trimmed = hash.trim().to_ascii_lowercase();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AppError::Validation(
+                "invalid network_passphrase_hash: expected 64 hex characters".to_string(),
+            ));
+        }
+        self.network_passphrase_hash = Some(trimmed);
+        Ok(self)
+    }
+
+    /// Returns `true` iff both identities refer to the same contract on the same network.
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.network == other.network && self.contract_id == other.contract_id
+    }
+}
+
+/// Validate a network-scoped optimistic concurrency revision update for
+/// contract metadata (#1781, #1782).
+///
+/// Reconciles `expected_revision` from the request body and `If-Match` header,
+/// then verifies the revision against `current_revision` and returns the next
+/// monotonic revision number or a `409 Conflict` / `400 Validation` error.
+pub fn validate_metadata_revision_update(
+    identity: &ContractIdentity,
+    current_revision: Option<i64>,
+    body_expected_revision: Option<i64>,
+    if_match_header: Option<&str>,
+) -> Result<i64, AppError> {
+    let expected = crate::contract_metadata::resolve_expected_revision(
+        body_expected_revision,
+        if_match_header,
+    )
+    .map_err(AppError::Validation)?;
+
+    crate::contract_metadata::check_optimistic_concurrency(
+        &identity.qualified_id,
+        current_revision,
+        expected,
+    )
+    .map_err(|conflict| {
+        AppError::DatabaseDomain(crate::error::DatabaseError::UniqueViolation(
+            conflict.to_string(),
+        ))
+    })
+}
+
+/// Structured result of spec-aware human-readable rendering for a Soroban
+/// `ScVal` composite value (#1772).
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct RenderedCompositeScVal {
+    /// Structured human-readable JSON representation of the value.
+    pub rendered: Value,
+    /// Concise single-line human-readable summary string.
+    pub display: String,
+    /// Resolved Soroban spec type name when type information was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_type: Option<String>,
+    /// Declared schema version boundary used during rendering, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    /// Normalized network scope for this rendering.
+    pub network: String,
+    /// `true` if any composite branch was truncated due to depth/element/byte limits.
+    pub truncated: bool,
+}
+
+fn contains_truncation(node: &Value) -> bool {
+    let mut stack = vec![node];
+    while let Some(v) = stack.pop() {
+        if let Some(obj) = v.as_object() {
+            if obj.get("truncated").and_then(Value::as_bool) == Some(true)
+                || obj.get("kind").and_then(Value::as_str) == Some("truncated")
+            {
+                return true;
+            }
+            stack.extend(obj.values());
+        } else if let Some(arr) = v.as_array() {
+            stack.extend(arr.iter());
+        }
+    }
+    false
+}
+
+fn find_udt_entry<'a>(udt_entries: &'a [ScSpecEntry], name: &str) -> Option<&'a ScSpecEntry> {
+    udt_entries.iter().find(|entry| match entry {
+        ScSpecEntry::UdtStructV0(s) => s.name.to_utf8_string_lossy() == name,
+        ScSpecEntry::UdtUnionV0(u) => u.name.to_utf8_string_lossy() == name,
+        ScSpecEntry::UdtEnumV0(e) => e.name.to_utf8_string_lossy() == name,
+        ScSpecEntry::UdtErrorEnumV0(e) => e.name.to_utf8_string_lossy() == name,
+        _ => false,
+    })
+}
+
+/// Render a Soroban `ScVal` into an expanded, human-readable composite
+/// structure, enriching `Tuple`, `Option`, `UdtStruct`, `UdtUnion`, and
+/// `UdtEnum` values when contract spec type information is provided (#1772).
+pub fn render_composite_scval_with_spec(
+    val: &ScVal,
+    spec_type: Option<&ScSpecTypeDef>,
+    udt_entries: &[ScSpecEntry],
+    limits: &crate::scval_format::CompositeRenderLimits,
+    network: &str,
+    schema_version: Option<&str>,
+) -> RenderedCompositeScVal {
+    let clamped = limits.clamped();
+    let base = crate::scval_format::render_human_readable_scval(val, &clamped);
+    let mut rendered = base.clone();
+
+    if let Some(ty) = spec_type {
+        match (ty, val) {
+            (ScSpecTypeDef::Option(_), ScVal::Void) => {
+                rendered = json!({
+                    "kind": "option",
+                    "variant": "None",
+                    "value": Value::Null,
+                    "display": "None",
+                });
+            }
+            (ScSpecTypeDef::Option(opt), other) => {
+                let inner = render_composite_scval_with_spec(
+                    other,
+                    Some(&opt.value_type),
+                    udt_entries,
+                    &clamped,
+                    network,
+                    schema_version,
+                );
+                let disp = format!("Some({})", inner.display);
+                rendered = json!({
+                    "kind": "option",
+                    "variant": "Some",
+                    "value": inner.rendered,
+                    "display": disp,
+                });
+            }
+            (ScSpecTypeDef::Tuple(tuple), ScVal::Vec(Some(items))) => {
+                let slice = items.0.as_slice();
+                let take = slice.len().min(clamped.max_elements);
+                let mut elements = Vec::with_capacity(take);
+                let mut parts = Vec::with_capacity(take);
+                for (idx, item) in slice[..take].iter().enumerate() {
+                    let elem_ty = tuple.value_types.get(idx);
+                    let child = render_composite_scval_with_spec(
+                        item,
+                        elem_ty,
+                        udt_entries,
+                        &clamped,
+                        network,
+                        schema_version,
+                    );
+                    parts.push(child.display.clone());
+                    elements.push(json!({
+                        "index": idx,
+                        "spec_type": elem_ty.map(type_name),
+                        "value": child.rendered,
+                        "display": child.display,
+                    }));
+                }
+                let truncated = slice.len() > take;
+                if truncated {
+                    parts.push(format!("... (+{} more)", slice.len() - take));
+                }
+                let disp = format!("({})", parts.join(", "));
+                rendered = json!({
+                    "kind": "tuple",
+                    "expected_arity": tuple.value_types.len(),
+                    "actual_arity": slice.len(),
+                    "arity_mismatch": tuple.value_types.len() != slice.len(),
+                    "truncated": truncated,
+                    "elements": elements,
+                    "display": disp,
+                });
+            }
+            (ScSpecTypeDef::Udt(udt), ScVal::Map(Some(map))) => {
+                let udt_name = udt.name.to_utf8_string_lossy();
+                if let Some(ScSpecEntry::UdtStructV0(s)) = find_udt_entry(udt_entries, &udt_name) {
+                    let field_specs: HashMap<String, &ScSpecTypeDef> = s
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.to_utf8_string_lossy(), &f.type_))
+                        .collect();
+                    let slice = map.0.as_slice();
+                    let take = slice.len().min(clamped.max_elements);
+                    let mut fields = Vec::with_capacity(take);
+                    let mut parts = Vec::with_capacity(take);
+                    for entry in &slice[..take] {
+                        let key_name = match &entry.key {
+                            ScVal::Symbol(sym) => sym.to_string(),
+                            ScVal::String(st) => st.to_string(),
+                            other => crate::scval_format::render_human_readable_scval(other, &clamped)
+                                .get("display")
+                                .and_then(Value::as_str)
+                                .unwrap_or("<key>")
+                                .to_string(),
+                        };
+                        let declared_ty = field_specs.get(&key_name).copied();
+                        let val_rendered = render_composite_scval_with_spec(
+                            &entry.val,
+                            declared_ty,
+                            udt_entries,
+                            &clamped,
+                            network,
+                            schema_version,
+                        );
+                        parts.push(format!("{key_name}: {}", val_rendered.display));
+                        fields.push(json!({
+                            "name": key_name,
+                            "spec_type": declared_ty.map(type_name),
+                            "unknown_field": declared_ty.is_none(),
+                            "value": val_rendered.rendered,
+                            "display": val_rendered.display,
+                        }));
+                    }
+                    let truncated = slice.len() > take;
+                    if truncated {
+                        parts.push(format!("... (+{} more)", slice.len() - take));
+                    }
+                    let disp = format!("{udt_name} {{ {} }}", parts.join(", "));
+                    rendered = json!({
+                        "kind": "struct",
+                        "name": udt_name,
+                        "truncated": truncated,
+                        "fields": fields,
+                        "display": disp,
+                    });
+                }
+            }
+            (ScSpecTypeDef::Udt(udt), ScVal::Vec(Some(items))) => {
+                let udt_name = udt.name.to_utf8_string_lossy();
+                if let Some(ScSpecEntry::UdtUnionV0(u)) = find_udt_entry(udt_entries, &udt_name) {
+                    if let Some(ScVal::Symbol(tag_sym)) = items.0.first() {
+                        let tag = tag_sym.to_string();
+                        let matched_case = u.cases.iter().find(|c| match c {
+                            ScSpecUdtUnionCaseV0::VoidV0(v) => v.name.to_utf8_string_lossy() == tag,
+                            ScSpecUdtUnionCaseV0::TupleV0(t) => t.name.to_utf8_string_lossy() == tag,
+                        });
+                        let payload_slice = &items.0.as_slice()[1..];
+                        let take = payload_slice.len().min(clamped.max_elements);
+                        let mut payload_values = Vec::with_capacity(take);
+                        let mut parts = Vec::with_capacity(take);
+                        for (idx, item) in payload_slice[..take].iter().enumerate() {
+                            let item_ty = match matched_case {
+                                Some(ScSpecUdtUnionCaseV0::TupleV0(t)) => t.type_.get(idx),
+                                _ => None,
+                            };
+                            let child = render_composite_scval_with_spec(
+                                item,
+                                item_ty,
+                                udt_entries,
+                                &clamped,
+                                network,
+                                schema_version,
+                            );
+                            parts.push(child.display.clone());
+                            payload_values.push(child.rendered);
+                        }
+                        let disp = if parts.is_empty() {
+                            format!("{udt_name}::{tag}")
+                        } else {
+                            format!("{udt_name}::{tag}({})", parts.join(", "))
+                        };
+                        rendered = json!({
+                            "kind": "union",
+                            "name": udt_name,
+                            "variant": tag,
+                            "unknown_variant": matched_case.is_none(),
+                            "values": payload_values,
+                            "display": disp,
+                        });
+                    }
+                }
+            }
+            (ScSpecTypeDef::Udt(udt), ScVal::U32(code)) => {
+                let udt_name = udt.name.to_utf8_string_lossy();
+                match find_udt_entry(udt_entries, &udt_name) {
+                    Some(ScSpecEntry::UdtEnumV0(e)) => {
+                        let case = e.cases.iter().find(|c| c.value == *code);
+                        let variant = case
+                            .map(|c| c.name.to_utf8_string_lossy())
+                            .unwrap_or_else(|| format!("Unknown({code})"));
+                        let disp = format!("{udt_name}::{variant}");
+                        rendered = json!({
+                            "kind": "enum",
+                            "name": udt_name,
+                            "variant": variant,
+                            "discriminant": *code,
+                            "unknown_variant": case.is_none(),
+                            "display": disp,
+                        });
+                    }
+                    Some(ScSpecEntry::UdtErrorEnumV0(e)) => {
+                        let case = e.cases.iter().find(|c| c.value == *code);
+                        let variant = case
+                            .map(|c| c.name.to_utf8_string_lossy())
+                            .unwrap_or_else(|| format!("Unknown({code})"));
+                        let disp = format!("{udt_name}::{variant}({code})");
+                        rendered = json!({
+                            "kind": "error_enum",
+                            "name": udt_name,
+                            "variant": variant,
+                            "code": *code,
+                            "unknown_variant": case.is_none(),
+                            "display": disp,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let display = rendered
+        .get("display")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown scval>")
+        .to_string();
+    let truncated = contains_truncation(&rendered);
+
+    RenderedCompositeScVal {
+        rendered,
+        display,
+        spec_type: spec_type.map(type_name),
+        schema_version: schema_version.map(ToOwned::to_owned),
+        network: normalize_network_id(network).unwrap_or_else(|_| "unknown".to_string()),
+        truncated,
+    }
+}
+
+/// Render an untrusted stored JSON or base64 XDR `ScVal` with optional
+/// contract spec type context (#1772). Returns an explicit `"unknown"` or
+/// `"truncated"` descriptor when the input is unrecognized or exceeds limits.
+pub fn render_stored_composite_scval(
+    raw: &Value,
+    spec_type: Option<&ScSpecTypeDef>,
+    udt_entries: &[ScSpecEntry],
+    limits: &crate::scval_format::CompositeRenderLimits,
+    network: &str,
+    schema_version: Option<&str>,
+) -> RenderedCompositeScVal {
+    if crate::scval_format::exceeds_max_depth(raw) {
+        let rendered = json!({
+            "kind": "truncated",
+            "reason": "max_depth_exceeded",
+            "max_depth": crate::scval_format::MAX_SCVAL_JSON_DEPTH,
+            "display": "<truncated: max depth exceeded>",
+        });
+        return RenderedCompositeScVal {
+            rendered,
+            display: "<truncated: max depth exceeded>".to_string(),
+            spec_type: spec_type.map(type_name),
+            schema_version: schema_version.map(ToOwned::to_owned),
+            network: normalize_network_id(network).unwrap_or_else(|_| "unknown".to_string()),
+            truncated: true,
+        };
+    }
+
+    match crate::scval_format::parse_stored(raw) {
+        Some(scval) => render_composite_scval_with_spec(
+            &scval,
+            spec_type,
+            udt_entries,
+            limits,
+            network,
+            schema_version,
+        ),
+        None => {
+            let rendered = json!({
+                "kind": "unknown",
+                "reason": "unrecognized_scval",
+                "display": "<unknown scval>",
+            });
+            RenderedCompositeScVal {
+                rendered,
+                display: "<unknown scval>".to_string(),
+                spec_type: spec_type.map(type_name),
+                schema_version: schema_version.map(ToOwned::to_owned),
+                network: normalize_network_id(network).unwrap_or_else(|_| "unknown".to_string()),
+                truncated: false,
+            }
+        }
+    }
+}
+
 /// Chain identity used to scope contract spec cache keys. Distinct chains
 /// (networks) must never share a cache entry even for the same WASM hash.
 pub fn chain_identity(rpc_url: &str) -> String {
@@ -845,8 +1353,12 @@ pub async fn get_contract_spec(
     let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok());
     let reset_at = headers.get("x-ratelimit-reset").and_then(|v| v.to_str().ok());
     let rate_limit_reset = rate_limit_reset_from_headers(retry_after, reset_at).map(|r| r.to_json());
+    let network = current_network_id(Some(&state.config.stellar_rpc_url));
+    let contract_identity = ContractIdentity::new(&contract_id, &network).ok();
     Ok(Json(json!({
         "contract_id": contract_id,
+        "network": network,
+        "contract_identity": contract_identity,
         "source": source,
         "wasm_hash": wasm_hash,
         "fetched_at": fetched_at,
@@ -1020,5 +1532,172 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    #[test]
+    fn network_aware_contract_identity_enforces_boundaries() {
+        let id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let main_id = ContractIdentity::new(&id.to_lowercase(), "public").unwrap();
+        let test_id = ContractIdentity::new(id, "testnet").unwrap();
+
+        assert_eq!(main_id.network, "mainnet");
+        assert_eq!(main_id.contract_id, id);
+        assert_eq!(main_id.qualified_id, format!("mainnet:{id}"));
+        assert_eq!(test_id.network, "testnet");
+        assert!(!main_id.same_scope(&test_id));
+
+        let parsed = ContractIdentity::parse_qualified(&main_id.qualified_id).unwrap();
+        assert_eq!(parsed, main_id);
+
+        // Untrusted / malformed network or qualified strings are rejected
+        assert!(normalize_network_id("").is_err());
+        assert!(normalize_network_id("bad/network").is_err());
+        assert!(ContractIdentity::parse_qualified("no-separator").is_err());
+        assert!(ContractIdentity::parse_qualified("mainnet:bad:extra").is_err());
+    }
+
+    #[test]
+    fn metadata_revision_guard_detects_concurrent_conflicts() {
+        let id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let identity = ContractIdentity::new(id, "mainnet").unwrap();
+
+        // Create-only succeeds on missing row, fails when already exists
+        assert_eq!(validate_metadata_revision_update(&identity, None, Some(0), None).unwrap(), 1);
+        assert!(validate_metadata_revision_update(&identity, Some(1), Some(0), None).is_err());
+
+        // Matching If-Match advances revision; stale If-Match returns conflict
+        assert_eq!(
+            validate_metadata_revision_update(&identity, Some(3), None, Some("\"3\"")).unwrap(),
+            4
+        );
+        let err = validate_metadata_revision_update(&identity, Some(4), Some(3), None).unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::DatabaseDomain(crate::error::DatabaseError::UniqueViolation(_))
+        ));
+    }
+
+    #[test]
+    fn composite_scval_rendering_with_struct_union_and_enum_specs() {
+        use stellar_xdr::curr::{
+            ScMap, ScMapEntry, ScSpecTypeTuple, ScSpecTypeUdt, ScSpecUdtEnumCaseV0, ScSpecUdtEnumV0,
+            ScSpecUdtStructFieldV0, ScSpecUdtStructV0, ScSpecUdtUnionCaseTupleV0,
+            ScSpecUdtUnionCaseVoidV0, ScSpecUdtUnionV0, ScVec,
+        };
+
+        let udt_entries = vec![
+            ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+                doc: Default::default(),
+                lib: Default::default(),
+                name: "SwapOrder".try_into().unwrap(),
+                fields: vec![
+                    ScSpecUdtStructFieldV0 {
+                        doc: Default::default(),
+                        name: "amount".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                    },
+                    ScSpecUdtStructFieldV0 {
+                        doc: Default::default(),
+                        name: "slippage_bps".try_into().unwrap(),
+                        type_: ScSpecTypeDef::U32,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+            }),
+            ScSpecEntry::UdtUnionV0(ScSpecUdtUnionV0 {
+                doc: Default::default(),
+                lib: Default::default(),
+                name: "OrderEvent".try_into().unwrap(),
+                cases: vec![
+                    ScSpecUdtUnionCaseV0::VoidV0(ScSpecUdtUnionCaseVoidV0 {
+                        doc: Default::default(),
+                        name: "Cancelled".try_into().unwrap(),
+                    }),
+                    ScSpecUdtUnionCaseV0::TupleV0(ScSpecUdtUnionCaseTupleV0 {
+                        doc: Default::default(),
+                        name: "Filled".try_into().unwrap(),
+                        type_: vec![ScSpecTypeDef::U32].try_into().unwrap(),
+                    }),
+                ]
+                .try_into()
+                .unwrap(),
+            }),
+            ScSpecEntry::UdtEnumV0(ScSpecUdtEnumV0 {
+                doc: Default::default(),
+                lib: Default::default(),
+                name: "Side".try_into().unwrap(),
+                cases: vec![
+                    ScSpecUdtEnumCaseV0 {
+                        doc: Default::default(),
+                        name: "Buy".try_into().unwrap(),
+                        value: 0,
+                    },
+                    ScSpecUdtEnumCaseV0 {
+                        doc: Default::default(),
+                        name: "Sell".try_into().unwrap(),
+                        value: 1,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+            }),
+        ];
+
+        let limits = crate::scval_format::CompositeRenderLimits::default();
+
+        // Struct rendering with known + unknown extra field
+        let struct_val = ScVal::Map(Some(ScMap(vec![
+            ScMapEntry {
+                key: ScVal::Symbol(sym("amount")),
+                val: ScVal::I128(stellar_xdr::curr::Int128Parts { hi: 0, lo: 5000 }),
+            },
+            ScMapEntry {
+                key: ScVal::Symbol(sym("extra")),
+                val: ScVal::Bool(true),
+            },
+        ].try_into().unwrap())));
+        let struct_ty = ScSpecTypeDef::Udt(ScSpecTypeUdt { name: "SwapOrder".try_into().unwrap() });
+        let res = render_composite_scval_with_spec(&struct_val, Some(&struct_ty), &udt_entries, &limits, "testnet", Some("v1"));
+        assert_eq!(res.rendered["kind"], "struct");
+        assert_eq!(res.rendered["name"], "SwapOrder");
+        assert_eq!(res.rendered["fields"][0]["unknown_field"], false);
+        assert_eq!(res.rendered["fields"][1]["unknown_field"], true);
+        assert_eq!(res.network, "testnet");
+        assert_eq!(res.schema_version.as_deref(), Some("v1"));
+        assert!(!res.truncated);
+
+        // Union rendering
+        let union_val = ScVal::Vec(Some(ScVec(vec![ScVal::Symbol(sym("Filled")), ScVal::U32(42)].try_into().unwrap())));
+        let union_ty = ScSpecTypeDef::Udt(ScSpecTypeUdt { name: "OrderEvent".try_into().unwrap() });
+        let union_res = render_composite_scval_with_spec(&union_val, Some(&union_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(union_res.rendered["kind"], "union");
+        assert_eq!(union_res.display, "OrderEvent::Filled(42)");
+        assert_eq!(union_res.rendered["unknown_variant"], false);
+
+        // Enum rendering (known & unknown discriminant)
+        let enum_ty = ScSpecTypeDef::Udt(ScSpecTypeUdt { name: "Side".try_into().unwrap() });
+        let known_enum = render_composite_scval_with_spec(&ScVal::U32(1), Some(&enum_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(known_enum.display, "Side::Sell");
+        assert_eq!(known_enum.rendered["unknown_variant"], false);
+
+        let unknown_enum = render_composite_scval_with_spec(&ScVal::U32(99), Some(&enum_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(unknown_enum.display, "Side::Unknown(99)");
+        assert_eq!(unknown_enum.rendered["unknown_variant"], true);
+
+        // Tuple rendering
+        let tuple_ty = ScSpecTypeDef::Tuple(Box::new(ScSpecTypeTuple {
+            value_types: vec![ScSpecTypeDef::Symbol, ScSpecTypeDef::U32].try_into().unwrap(),
+        }));
+        let tuple_val = ScVal::Vec(Some(ScVec(vec![ScVal::Symbol(sym("ok")), ScVal::U32(7)].try_into().unwrap())));
+        let tuple_res = render_composite_scval_with_spec(&tuple_val, Some(&tuple_ty), &udt_entries, &limits, "mainnet", None);
+        assert_eq!(tuple_res.rendered["kind"], "tuple");
+        assert_eq!(tuple_res.display, "(ok, 7)");
+        assert_eq!(tuple_res.rendered["arity_mismatch"], false);
+
+        // Untrusted unknown JSON falls back explicitly
+        let unknown_res = render_stored_composite_scval(&json!({"bogus": true}), None, &[], &limits, "mainnet", None);
+        assert_eq!(unknown_res.rendered["kind"], "unknown");
+        assert_eq!(unknown_res.display, "<unknown scval>");
     }
 }
