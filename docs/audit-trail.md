@@ -253,3 +253,19 @@ cargo test audit_trail
 - [GDPR Compliance](gdpr-compliance.md) — data subject rights
 - [SOC 2 Compliance](soc2-compliance.md) — control framework
 - [Data Retention Policy](data-retention.md) — retention periods
+
+
+## Bounded Retention and Pagination (#1760)
+
+Admin audit-log endpoints (`GET /v1/admin/audit-logs` and
+`GET /v1/admin/feature-flags/audit`) enforce bounded retention and pagination:
+
+- **Retention window**: Controlled by `AUDIT_LOG_RETENTION_DAYS` (default `90`).
+  Queries omit expired records (`expires_at <= NOW()`) and default `from` to the
+  retention cutoff. Requests with `from` older than the cutoff are clamped with
+  `retention_clamped: true`; requests with `to` older than the cutoff return `400`.
+- **Pagination bounds**: `limit` must be `>= 1` and is capped at
+  `AUDIT_LOG_MAX_PAGE_SIZE` (default `500`). Legacy `offset` is bounded by
+  `AUDIT_LOG_MAX_OFFSET` (default `10000`) and cannot be combined with a keyset
+  `cursor`. Responses include `has_more`, `next_cursor`, `retention_days`,
+  `retention_cutoff`, and `retention_clamped`.

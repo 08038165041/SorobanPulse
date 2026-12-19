@@ -135,6 +135,8 @@ pub struct AppState {
     pub role: crate::config::Role,
     /// Issue #959: Serialization cache for hot events (5-second TTL, versioned invalidation).
     pub serialization_cache: std::sync::Arc<crate::serialization_cache::SerializedEventCache>,
+    /// Issue #1753: Versioned runtime operational configuration reload manager.
+    pub config_reload: Arc<crate::config::ConfigReloadManager>,
 }
 
 mod admin;
@@ -338,6 +340,12 @@ pub fn create_router_with_tx_and_tenant_map(
         )
     );
 
+    let config_reload = Arc::new(crate::config::ConfigReloadManager::new(
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
+        config.rate_limit_per_minute,
+        (sse_keepalive_interval_ms / 1000).max(1),
+    ));
+
     let app_state = AppState {
         db: pool.clone(),
         pool,
@@ -370,6 +378,7 @@ pub fn create_router_with_tx_and_tenant_map(
         bulk_export_manager,
         role: config.role.clone(),
         serialization_cache: serialization_cache.clone(),
+        config_reload,
     };
 
     // Spawn cache invalidation task: subscribe to the broadcast channel and
@@ -1455,6 +1464,12 @@ pub fn create_minimal_router(
         )
     );
 
+    let config_reload = Arc::new(crate::config::ConfigReloadManager::new(
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
+        config.rate_limit_per_minute,
+        (config.sse_keepalive_interval_ms / 1000).max(1),
+    ));
+
     let app_state = AppState {
         pool: pool.clone(),
         read_pool,
@@ -1487,6 +1502,7 @@ pub fn create_minimal_router(
         bulk_export_manager: crate::bulk_export::BulkExportManager::new(),
         role: config.role.clone(),
         serialization_cache,
+        config_reload,
     };
 
     Router::new()
