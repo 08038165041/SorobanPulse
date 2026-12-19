@@ -1255,6 +1255,88 @@ pub async fn test_subscription_integrations(
     Ok((StatusCode::OK, Json(json!({ "subscription_id": subscription_id, "results": results }))))
 }
 
+// ── Issue #1784: Kafka Schema Registry validation hook integration helpers ───
+
+/// Request payload to validate or test a Kafka Schema Registry hook configuration.
+#[derive(Deserialize)]
+pub struct KafkaSchemaRegistryHookRequest {
+    /// Base URL of the Confluent-compatible Schema Registry (http or https, no embedded credentials).
+    pub registry_url: String,
+    /// Kafka topic whose subject (`<topic>-value`) will be validated.
+    pub topic: String,
+    /// Optional Basic Auth username (never logged).
+    #[serde(default)]
+    pub auth_username: Option<String>,
+    /// Optional Basic Auth password/API secret (never logged or echoed).
+    #[serde(default)]
+    pub auth_password: Option<String>,
+    /// Per-request timeout in milliseconds (clamped 100..=30000, default 3000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Bounded retry count (clamped 0..=5, default 2).
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    /// Maximum payload size in bytes (clamped 1024..=10485760, default 1048576).
+    #[serde(default)]
+    pub max_payload_bytes: Option<usize>,
+    /// Fail-open toggle (default false = fail-closed).
+    #[serde(default)]
+    pub fail_open: bool,
+}
+
+impl std::fmt::Debug for KafkaSchemaRegistryHookRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KafkaSchemaRegistryHookRequest")
+            .field("registry_url", &self.registry_url)
+            .field("topic", &self.topic)
+            .field("auth_username", &self.auth_username.as_ref().map(|_| "[SET]"))
+            .field(
+                "auth_password",
+                &self.auth_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .field("max_payload_bytes", &self.max_payload_bytes)
+            .field("fail_open", &self.fail_open)
+            .finish()
+    }
+}
+
+/// Validate a Kafka Schema Registry hook request and build a bounded
+/// [`crate::kafka::SchemaRegistryConfig`] without leaking credentials.
+pub fn build_validated_schema_registry_config(
+    req: &KafkaSchemaRegistryHookRequest,
+) -> Result<crate::kafka::SchemaRegistryConfig, (StatusCode, String)> {
+    let topic = req.topic.trim();
+    if topic.is_empty()
+        || topic.len() > 249
+        || !topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid Kafka topic name: must be 1..=249 ASCII alphanumeric, '.', '_' or '-' characters"
+                .to_string(),
+        ));
+    }
+
+    let mut cfg = crate::kafka::SchemaRegistryConfig::new(req.registry_url.trim());
+    cfg.timeout_ms = req.timeout_ms.unwrap_or(3_000).clamp(100, 30_000);
+    cfg.max_retries = req.max_retries.unwrap_or(2).clamp(0, 5);
+    cfg.max_payload_bytes = req
+        .max_payload_bytes
+        .unwrap_or(1_048_576)
+        .clamp(1_024, 10_485_760);
+    cfg.fail_open = req.fail_open;
+    cfg.auth_username = req.auth_username.clone();
+    cfg.auth_password = req.auth_password.clone();
+
+    cfg.validate()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod teams_tests {
     use super::*;
@@ -1264,5 +1346,34 @@ mod teams_tests {
         assert!(validate_teams_webhook_url("https://example.webhook.office.com/webhookb2/x").is_ok());
         assert!(validate_teams_webhook_url("http://example.webhook.office.com/x").is_err());
         assert!(validate_teams_webhook_url("not a url").is_err());
+    }
+
+    #[test]
+    fn kafka_schema_registry_request_validates_and_redacts_secrets() {
+        let req = KafkaSchemaRegistryHookRequest {
+            registry_url: "https://registry.example.com:8081".to_string(),
+            topic: "soroban.events".to_string(),
+            auth_username: Some("svc-user".to_string()),
+            auth_password: Some("top-secret-password".to_string()),
+            timeout_ms: Some(999_999),
+            max_retries: Some(99),
+            max_payload_bytes: Some(50),
+            fail_open: false,
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("top-secret-password"));
+        assert!(!dbg.contains("svc-user"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let cfg = build_validated_schema_registry_config(&req).unwrap();
+        assert_eq!(cfg.timeout_ms, 30_000);
+        assert_eq!(cfg.max_retries, 5);
+        assert_eq!(cfg.max_payload_bytes, 1_024);
+
+        let bad_topic = KafkaSchemaRegistryHookRequest {
+            topic: "../bad topic".to_string(),
+            ..req
+        };
+        assert!(build_validated_schema_registry_config(&bad_topic).is_err());
     }
 }

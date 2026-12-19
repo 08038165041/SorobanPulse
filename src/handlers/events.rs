@@ -2247,8 +2247,6 @@ pub async fn export_events(
     }
     q = q.bind(max_rows);
 
-    let rows = q.fetch_all(&state.pool).await?;
-
     // Parse optional field_map parameter (JSON object string) which maps
     // source field names -> target output field names.
     let field_map: Option<std::collections::HashMap<String, String>> = if let Some(ref fm) = params.field_map {
@@ -2264,12 +2262,50 @@ pub async fn export_events(
 
     // Validate that all source fields in the map are valid allowed fields.
     if let Some(ref fm) = field_map {
-        for src in fm.keys() {
+        for (src, dst) in fm {
+            if dst.trim().is_empty() {
+                return Err(AppError::Validation(format!(
+                    "target field name in field_map must not be empty for source field: {}",
+                    src
+                )));
+            }
             if !models::PaginationParams::ALLOWED_FIELDS.contains(&src.as_str()) {
                 return Err(AppError::Validation(format!("unknown source field in field_map: {}", src)));
             }
         }
     }
+
+    // Issue #1751: Stream Parquet incrementally row-group by row-group with bounded
+    // memory when external HTTP compression (gzip/br) is not requested. Parquet
+    // already applies internal Snappy compression per row group.
+    #[cfg(feature = "parquet")]
+    if want_parquet && !use_gzip && !use_br {
+        let row_group_size = state.config.parquet_streaming_row_group_size;
+        let channel_capacity = state.config.parquet_streaming_channel_capacity;
+        let (stream, total) = crate::streaming_events_export::create_parquet_stream(
+            &state.pool,
+            &params,
+            max_rows,
+            row_group_size,
+            channel_capacity,
+            field_map,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to create streaming Parquet export: {e}")))?;
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, crate::parquet_export::PARQUET_CONTENT_TYPE)
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"events.parquet\"")
+            .header("X-Export-Streaming", "true")
+            .header("X-Total-Count", total.to_string())
+            .header("X-Parquet-Row-Group-Size", row_group_size.to_string())
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|e| response_build_error(e));
+        return Ok(response);
+    }
+
+    let rows = q.fetch_all(&state.pool).await?;
 
     // Get total count of available rows (for Content-Range header)
     let total_count: i64 = {

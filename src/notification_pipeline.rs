@@ -30,6 +30,7 @@ pub enum NotificationChannel {
     Webhook,
     EventBridge,
     Sqs,
+    Kafka,
 }
 
 /// Retry policy with unified exponential backoff
@@ -247,6 +248,95 @@ pub trait NotificationChannelHandler: Send + Sync {
     ) -> Result<DeliveryResult, String>;
 }
 
+/// Bounded pre-publish validation hook for outbound streaming/messaging channels
+/// such as Kafka Schema Registry validation (issue #1784).
+#[async_trait::async_trait]
+pub trait PrePublishValidationHook: Send + Sync {
+    /// Validate an outbound serialized payload before delivery.
+    async fn validate_payload(
+        &self,
+        channel: NotificationChannel,
+        destination: &str,
+        payload: &[u8],
+    ) -> Result<(), String>;
+}
+
+/// Guard enforcing bounded provider payload sizes across pipeline channels (issue #1784).
+#[derive(Debug, Clone, Copy)]
+pub struct PayloadSizeGuard {
+    max_bytes: usize,
+}
+
+impl PayloadSizeGuard {
+    /// Create a payload size guard with `max_bytes` clamped to `[1024, 10_485_760]`.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.clamp(1_024, 10_485_760),
+        }
+    }
+
+    /// Verify `payload.len() <= self.max_bytes`.
+    pub fn check(&self, payload: &[u8]) -> Result<(), String> {
+        if payload.len() > self.max_bytes {
+            return Err(format!(
+                "outbound payload size {} exceeds maximum allowed {} bytes",
+                payload.len(),
+                self.max_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    /// Configured maximum payload size in bytes.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
+/// Adapter that bridges [`crate::kafka::SchemaRegistryValidator`] into the
+/// unified notification pipeline's [`PrePublishValidationHook`] (issue #1784).
+pub struct KafkaSchemaRegistryHook {
+    validator: Arc<dyn crate::kafka::SchemaRegistryValidator>,
+    payload_guard: PayloadSizeGuard,
+}
+
+impl KafkaSchemaRegistryHook {
+    #[must_use]
+    pub fn new(
+        validator: Arc<dyn crate::kafka::SchemaRegistryValidator>,
+        max_payload_bytes: usize,
+    ) -> Self {
+        Self {
+            validator,
+            payload_guard: PayloadSizeGuard::new(max_payload_bytes),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PrePublishValidationHook for KafkaSchemaRegistryHook {
+    async fn validate_payload(
+        &self,
+        channel: NotificationChannel,
+        destination: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        if channel != NotificationChannel::Kafka {
+            return Ok(());
+        }
+        self.payload_guard.check(payload)?;
+        let event: crate::models::SorobanEvent = serde_json::from_slice(payload)
+            .map_err(|e| format!("failed to decode Kafka event payload: {e}"))?;
+        self.validator
+            .validate(destination, &event, payload)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +370,20 @@ mod tests {
         let (limit, window) = limiter.get_limit(NotificationChannel::Email);
         assert_eq!(limit, 100);
         assert_eq!(window, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn test_payload_size_guard_enforces_bounds() {
+        let guard = PayloadSizeGuard::new(1_024);
+        assert!(guard.check(&vec![b'a'; 1_024]).is_ok());
+        assert!(guard.check(&vec![b'a'; 1_025]).is_err());
+        assert_eq!(PayloadSizeGuard::new(10).max_bytes(), 1_024);
+    }
+
+    #[test]
+    fn test_kafka_channel_has_bounded_retry_policy() {
+        let policy = RetryPolicy::for_channel(NotificationChannel::Kafka);
+        assert!(policy.backoff_for_attempt(1) >= Duration::from_secs(1));
+        assert!(policy.backoff_for_attempt(10) <= Duration::from_secs(60));
     }
 }

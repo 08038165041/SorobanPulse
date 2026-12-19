@@ -799,8 +799,44 @@ impl AppBuilder {
                 config.kafka_linger_ms,
             ) {
                 Ok(producer) => {
-                    info!(brokers = %brokers, topic = %topic, "Kafka publishing enabled");
-                    indexer.set_kafka_publisher(std::sync::Arc::new(producer), topic.clone());
+                    let publisher: std::sync::Arc<dyn crate::kafka::KafkaPublisher> =
+                        if let Some(ref registry_url) = config.kafka_schema_registry_url {
+                            let mut sr_cfg =
+                                crate::kafka::SchemaRegistryConfig::new(registry_url.clone());
+                            sr_cfg.timeout_ms = config.kafka_schema_registry_timeout_ms;
+                            sr_cfg.max_retries = config.kafka_schema_registry_max_retries;
+                            sr_cfg.max_payload_bytes =
+                                config.kafka_schema_registry_max_payload_bytes;
+                            sr_cfg.fail_open = config.kafka_schema_registry_fail_open;
+                            sr_cfg.auth_username = config.kafka_schema_registry_username.clone();
+                            sr_cfg.auth_password = config.kafka_schema_registry_password.clone();
+                            match crate::kafka::HttpSchemaRegistryValidator::new(sr_cfg) {
+                                Ok(validator) => {
+                                    info!(
+                                        brokers = %brokers,
+                                        topic = %topic,
+                                        fail_open = config.kafka_schema_registry_fail_open,
+                                        "Kafka publishing enabled with Schema Registry validation hook"
+                                    );
+                                    std::sync::Arc::new(crate::kafka::ValidatingKafkaPublisher::new(
+                                        producer,
+                                        std::sync::Arc::new(validator),
+                                        config.kafka_schema_registry_fail_open,
+                                    ))
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        error = %e,
+                                        "Invalid Kafka Schema Registry configuration; falling back to unvalidated publisher"
+                                    );
+                                    std::sync::Arc::new(producer)
+                                }
+                            }
+                        } else {
+                            info!(brokers = %brokers, topic = %topic, "Kafka publishing enabled");
+                            std::sync::Arc::new(producer)
+                        };
+                    indexer.set_kafka_publisher(publisher, topic.clone());
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to create Kafka producer — Kafka publishing disabled");

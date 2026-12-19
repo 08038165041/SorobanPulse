@@ -284,3 +284,16 @@ let batch_size = 1000;
 See `examples/streaming_client.rs` for complete working examples in Rust.
 
 Additional examples available for JavaScript, Python, and Go in the `examples/` directory.
+
+## Streaming Parquet Exports
+
+When built with `--features parquet`, `GET /v1/events/export?format=parquet` and `GET /v1/export/parquet` stream Parquet row groups incrementally with bounded memory instead of buffering the entire export in RAM.
+
+### Configuration
+
+| Environment Variable | Default | Bounds | Description |
+|---|---|---|---|
+| `PARQUET_STREAMING_ROW_GROUP_SIZE` | `4096` | `1..=100000` | Rows accumulated per flushed Parquet row group |
+| `PARQUET_STREAMING_CHANNEL_CAPACITY` | `16` | `1..=256` | Bounded async chunk channel capacity between DB cursor and HTTP response |
+
+Response headers include `Content-Type: application/vnd.apache.parquet`, `X-Export-Streaming: true`, `X-Total-Count`, and `X-Parquet-Row-Group-Size`. Client disconnects cancel the background producer and release the database cursor immediately.
