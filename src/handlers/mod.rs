@@ -2229,6 +2229,8 @@ pub async fn get_contract_summary(
                     system: row.try_get("system_events")?,
                 },
                 from_cache: true,
+                network: Some(crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url))),
+                contract_identity: crate::contract_specs::ContractIdentity::for_current_network(&contract_id, Some(&state.config.stellar_rpc_url)).ok(),
             }
         }
         // Materialized view missing or stale — fall back to direct query
@@ -2271,6 +2273,8 @@ pub async fn get_contract_summary(
                     system: row.try_get("system_events")?,
                 },
                 from_cache: false,
+                network: Some(crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url))),
+                contract_identity: crate::contract_specs::ContractIdentity::for_current_network(&contract_id, Some(&state.config.stellar_rpc_url)).ok(),
             }
         }
     };
@@ -3277,6 +3281,8 @@ pub async fn check_contract_exists(
         count > 0
     };
     
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    let identity = crate::contract_specs::ContractIdentity::new(&contract_id, &network).ok();
     Ok(Json(models::ContractExistsResponse {
         contract_id: contract_id.to_string(),
         exists: exists_in_filter,
@@ -3285,6 +3291,8 @@ pub async fn check_contract_exists(
         } else {
             "database_query".to_string()
         },
+        network: Some(network),
+        contract_identity: identity,
     }))
 }
 
