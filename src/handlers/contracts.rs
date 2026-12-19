@@ -487,6 +487,21 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Optional query parameters for `GET /v1/contracts/{contract_id}/summary`
+/// (Issue #1780). When omitted, the endpoint preserves its exact existing
+/// cached / materialized-view behavior.
+#[derive(Debug, Default, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractSummaryQuery {
+    /// Inclusive lower bound on ledger sequence number (positive integer).
+    pub start_ledger: Option<i64>,
+    /// Inclusive upper bound on ledger sequence number (positive integer, >= start_ledger).
+    pub end_ledger: Option<i64>,
+    /// Optional network identifier to preserve network-boundary validation.
+    pub network: Option<String>,
+    /// Optional declared contract schema version (e.g. `v1`).
+    pub schema_version: Option<String>,
+}
+
 /// GET /v1/contracts/:contract_id/summary
 ///
 /// Returns a per-contract summary: total events, first/last event timestamp,
@@ -496,19 +511,26 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
 /// any cache or registry lookup, so case/whitespace variants resolve to the same
 /// entry and malformed identifiers return a `400` validation error.
 ///
-/// Uses the `mv_contract_summary` materialized view as the primary data source.
-/// Falls back to a direct query if the view is stale or unavailable.
-/// Results are cached in-process with a configurable TTL.
+/// When `start_ledger` and/or `end_ledger` query parameters are supplied
+/// (Issue #1780), the summary is computed directly over the bounded inclusive
+/// ledger range without reading or polluting the unfiltered summary cache.
+/// When no filters are supplied, uses the `mv_contract_summary` materialized
+/// view as the primary data source and falls back to a direct query if stale
+/// or unavailable.
 #[utoipa::path(
     get,
     path = "/v1/contracts/{contract_id}/summary",
     tag = "events",
     params(
         ("contract_id" = String, Path, description = "Stellar contract ID (56-char, starts with C; normalized: trimmed and upper-cased before lookup)"),
+        ("start_ledger" = Option<i64>, Query, description = "Inclusive minimum ledger sequence number"),
+        ("end_ledger" = Option<i64>, Query, description = "Inclusive maximum ledger sequence number"),
+        ("network" = Option<String>, Query, description = "Optional network scope identifier"),
+        ("schema_version" = Option<String>, Query, description = "Optional contract schema version (e.g. v1)"),
     ),
     responses(
         (status = 200, description = "Contract summary", body = crate::models::ContractDetailSummary),
-        (status = 400, description = "Invalid contract_id format", body = ErrorResponse),
+        (status = 400, description = "Invalid contract_id or ledger range filter", body = ErrorResponse),
         (status = 404, description = "Contract not found", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
@@ -516,8 +538,80 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
 pub async fn get_contract_summary(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    Query(params): Query<ContractSummaryQuery>,
 ) -> Result<Json<Value>, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
+
+    // Issue #1780: validate untrusted ledger-range, network, and schema-version filters.
+    let ledger_filter = crate::contract_specs::validate_ledger_range_filter(
+        params.start_ledger,
+        params.end_ledger,
+    )?;
+    let validated_network = match params.network.as_deref() {
+        Some(raw) => Some(crate::contract_specs::validate_network_id(raw)?),
+        None => None,
+    };
+    let validated_schema_version = match params.schema_version.as_deref() {
+        Some(raw) => Some(crate::contract_specs::validate_schema_version(raw)?),
+        None => None,
+    };
+
+    // Bounded ledger-range query path: bypasses unfiltered cache and MV so
+    // filtered responses are exact and never pollute the unfiltered cache.
+    if !ledger_filter.is_unbounded() {
+        let row = crate::warehouse::execute_with_timeout(
+            &state.read_pool,
+            "contract_summary_ledger_range",
+            sqlx::query(
+                "SELECT \
+                    COUNT(*)                                                        AS total_events, \
+                    MIN(timestamp)                                                  AS first_event_at, \
+                    MAX(timestamp)                                                  AS last_event_at, \
+                    MIN(ledger)                                                     AS min_ledger, \
+                    MAX(ledger)                                                     AS max_ledger, \
+                    COUNT(DISTINCT tx_hash)                                         AS unique_tx_count, \
+                    COUNT(*) FILTER (WHERE event_type = 'contract')                 AS contract_events, \
+                    COUNT(*) FILTER (WHERE event_type = 'diagnostic')               AS diagnostic_events, \
+                    COUNT(*) FILTER (WHERE event_type = 'system')                   AS system_events \
+                 FROM events \
+                 WHERE contract_id = $1 \
+                   AND ($2::bigint IS NULL OR ledger >= $2) \
+                   AND ($3::bigint IS NULL OR ledger <= $3)",
+            )
+            .bind(&contract_id)
+            .bind(ledger_filter.start_ledger)
+            .bind(ledger_filter.end_ledger),
+        )
+        .await?;
+
+        let summary = ContractDetailSummary {
+            contract_id: contract_id.clone(),
+            total_events: row.try_get("total_events")?,
+            first_event_at: row.try_get("first_event_at")?,
+            last_event_at: row.try_get("last_event_at")?,
+            unique_tx_count: row.try_get("unique_tx_count")?,
+            ledger_range: LedgerRange {
+                min: row.try_get("min_ledger")?,
+                max: row.try_get("max_ledger")?,
+            },
+            event_type_breakdown: EventTypeBreakdown {
+                contract: row.try_get("contract_events")?,
+                diagnostic: row.try_get("diagnostic_events")?,
+                system: row.try_get("system_events")?,
+            },
+            from_cache: false,
+        };
+
+        let mut payload = serde_json::to_value(&summary)?;
+        payload["applied_ledger_filter"] = ledger_filter.to_json();
+        if let Some(net) = validated_network {
+            payload["network"] = json!(net);
+        }
+        if let Some(ver) = validated_schema_version {
+            payload["schema_version"] = json!(ver);
+        }
+        return Ok(Json(payload));
+    }
 
     let ttl = summary_cache_ttl();
 
@@ -1090,6 +1184,225 @@ pub struct ContractExistsParams {
     pub id: String,
 }
 
+// ============================================================================
+// Issue #1777: Versioned contract upgrade registry endpoints
+// ============================================================================
+
+/// Request body for `POST /v1/admin/contracts/{contract_id}/upgrades`.
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct IndexContractUpgradeRequest {
+    /// Network identifier (defaults to configured `STELLAR_NETWORK` / RPC identity).
+    pub network: Option<String>,
+    /// Ledger sequence number where the upgrade occurred (>= 1).
+    pub ledger: i64,
+    /// Optional 64-char hex transaction hash that emitted the upgrade event.
+    pub tx_hash: Option<String>,
+    /// Optional 64-char hex previous WASM hash.
+    pub previous_wasm_hash: Option<String>,
+    /// 64-char hex new WASM hash activated at `ledger`.
+    pub new_wasm_hash: String,
+    /// Optional declared schema version (e.g. `v2`).
+    pub schema_version: Option<String>,
+    /// Optional contract spec JSON payload.
+    pub spec: Option<Value>,
+}
+
+/// Optional query parameters for `GET /v1/contracts/{contract_id}/upgrades`.
+#[derive(Debug, Default, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractUpgradeRegistryQuery {
+    /// Optional network scope filter.
+    pub network: Option<String>,
+    /// Optional point-in-time ledger to resolve the active versioned record.
+    pub ledger: Option<i64>,
+    /// Optional declared schema version (e.g. `v1`) to resolve directly.
+    pub schema_version: Option<String>,
+}
+
+/// Admin: index an on-chain / RPC contract upgrade event into a versioned
+/// registry record (Issue #1777).
+///
+/// Treats all inputs as untrusted, enforces network and spec-version boundaries,
+/// short-circuits Stellar Asset Contracts with `"no_wasm_spec"`, and handles
+/// duplicate replays idempotently.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/contracts/{contract_id}/upgrades",
+    tag = "admin",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased)"),
+    ),
+    request_body = IndexContractUpgradeRequest,
+    responses(
+        (status = 200, description = "Upgrade event indexed (or idempotent duplicate / SAC no_wasm_spec)"),
+        (status = 400, description = "Invalid contract ID, wasm hash, ledger, network, or schema version", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub async fn index_contract_upgrade(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Json(req): Json<IndexContractUpgradeRequest>,
+) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let network = match req.network.as_deref() {
+        Some(raw) => crate::contract_specs::validate_network_id(raw)?,
+        None => crate::contract_specs::validate_network_id(
+            &crate::contract_specs::chain_identity(&state.config.stellar_rpc_url),
+        )
+        .unwrap_or_else(|_| "default".to_string()),
+    };
+
+    let event = crate::contract_specs::ContractUpgradeEvent {
+        contract_id: contract_id.clone(),
+        network: network.clone(),
+        ledger: req.ledger,
+        tx_hash: req.tx_hash,
+        previous_wasm_hash: req.previous_wasm_hash,
+        new_wasm_hash: req.new_wasm_hash,
+        schema_version: req.schema_version,
+        spec: req.spec,
+    };
+
+    let outcome = crate::contract_specs::index_contract_upgrade_event(&state.pool, &event).await?;
+
+    match outcome {
+        crate::contract_specs::UpgradeIndexOutcome::Indexed(record) => {
+            crate::contract_specs::invalidate_contract_specs(&contract_id).await;
+            Ok(Json(json!({
+                "status": "indexed",
+                "record": record,
+            })))
+        }
+        crate::contract_specs::UpgradeIndexOutcome::Duplicate(record) => Ok(Json(json!({
+            "status": "duplicate",
+            "record": record,
+        }))),
+        crate::contract_specs::UpgradeIndexOutcome::NoWasmSpec {
+            contract_id,
+            network,
+            ledger,
+        } => Ok(Json(json!({
+            "status": "no_wasm_spec",
+            "contract_id": contract_id,
+            "network": network,
+            "ledger": ledger,
+        }))),
+    }
+}
+
+/// Public: read versioned contract upgrade registry records (Issue #1777).
+///
+/// Reconstructs `[valid_from_ledger, valid_to_ledger)` boundaries in ascending
+/// ledger order. Supports optional point-in-time `ledger` or `schema_version`
+/// resolution. Stellar Asset Contracts return `"no_wasm_spec"` explicitly.
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/upgrades",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased)"),
+        ("network" = Option<String>, Query, description = "Optional network scope"),
+        ("ledger" = Option<i64>, Query, description = "Optional point-in-time ledger to resolve active version"),
+        ("schema_version" = Option<String>, Query, description = "Optional schema version (e.g. v1) to resolve"),
+    ),
+    responses(
+        (status = 200, description = "Versioned contract upgrade registry records"),
+        (status = 400, description = "Invalid contract ID, network, ledger, or schema version", body = ErrorResponse),
+        (status = 404, description = "Requested version or ledger record not found", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_upgrade_registry(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(params): Query<ContractUpgradeRegistryQuery>,
+) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let network = match params.network.as_deref() {
+        Some(raw) => crate::contract_specs::validate_network_id(raw)?,
+        None => crate::contract_specs::validate_network_id(
+            &crate::contract_specs::chain_identity(&state.config.stellar_rpc_url),
+        )
+        .unwrap_or_else(|_| "default".to_string()),
+    };
+    let requested_ledger = match params.ledger {
+        Some(l) => Some(crate::contract_specs::validate_upgrade_ledger(l)?),
+        None => None,
+    };
+    let requested_version = match params.schema_version.as_deref() {
+        Some(v) => Some(crate::contract_specs::validate_schema_version(v)?),
+        None => None,
+    };
+
+    if crate::contract_specs::is_sac_address(&contract_id) {
+        return Ok(Json(json!({
+            "contract_id": contract_id,
+            "network": network,
+            "spec_status": "no_wasm_spec",
+            "records": [],
+        })));
+    }
+
+    let rows = sqlx::query(
+        "SELECT wasm_hash, first_seen_ledger, observed_at, is_upgrade
+         FROM contract_versions
+         WHERE contract_id = $1
+         ORDER BY COALESCE(first_seen_ledger, 0) ASC, id ASC",
+    )
+    .bind(&contract_id)
+    .fetch_all(&state.read_pool)
+    .await?;
+
+    let mut registry = crate::contract_specs::VersionedContractRegistry::new();
+    let mut prev_hash: Option<String> = None;
+    for (idx, row) in rows.into_iter().enumerate() {
+        let wasm_hash: String = row.try_get("wasm_hash")?;
+        let first_seen_ledger: Option<i64> = row.try_get("first_seen_ledger")?;
+        let ledger = first_seen_ledger.unwrap_or((idx as i64) + 1).max(1);
+        let event = crate::contract_specs::ContractUpgradeEvent {
+            contract_id: contract_id.clone(),
+            network: network.clone(),
+            ledger,
+            tx_hash: None,
+            previous_wasm_hash: prev_hash.clone(),
+            new_wasm_hash: wasm_hash.clone(),
+            schema_version: Some(format!("v{}", idx + 1)),
+            spec: None,
+        };
+        let _ = registry.index_upgrade_event(event);
+        prev_hash = Some(wasm_hash);
+    }
+
+    if let Some(version) = requested_version {
+        let record = registry
+            .resolve_by_version(&network, &contract_id, &version)?
+            .ok_or(AppError::NotFound)?;
+        return Ok(Json(json!({
+            "contract_id": contract_id,
+            "network": network,
+            "resolved": record,
+        })));
+    }
+
+    if let Some(ledger) = requested_ledger {
+        let record = registry
+            .resolve_at_ledger(&network, &contract_id, ledger)?
+            .ok_or(AppError::NotFound)?;
+        return Ok(Json(json!({
+            "contract_id": contract_id,
+            "network": network,
+            "ledger": ledger,
+            "resolved": record,
+        })));
+    }
+
+    let records = registry.records_for(&network, &contract_id)?;
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "network": network,
+        "records": records,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,5 +1436,42 @@ mod tests {
     async fn invalidate_contract_specs_ignores_blank_ids() {
         crate::contract_specs::invalidate_contract_specs("   ").await;
         assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
+
+    #[test]
+    fn contract_summary_query_defaults_to_unbounded() {
+        let q = ContractSummaryQuery::default();
+        let filter = crate::contract_specs::validate_ledger_range_filter(
+            q.start_ledger,
+            q.end_ledger,
+        )
+        .unwrap();
+        assert!(filter.is_unbounded());
+    }
+
+    #[test]
+    fn contract_summary_query_rejects_inverted_and_oversized_ledger_ranges() {
+        assert!(crate::contract_specs::validate_ledger_range_filter(Some(500), Some(400)).is_err());
+        assert!(crate::contract_specs::validate_ledger_range_filter(
+            Some(1),
+            Some(crate::contract_specs::MAX_SUMMARY_LEDGER_SPAN + 2),
+        )
+        .is_err());
+        let ok = crate::contract_specs::validate_ledger_range_filter(Some(100), Some(200)).unwrap();
+        assert!(!ok.is_unbounded());
+        assert!(ok.contains(100));
+        assert!(ok.contains(200));
+        assert!(!ok.contains(99));
+        assert!(!ok.contains(201));
+    }
+
+    #[test]
+    fn upgrade_registry_query_validates_untrusted_inputs() {
+        assert!(crate::contract_specs::validate_network_id("mainnet").is_ok());
+        assert!(crate::contract_specs::validate_network_id("   ").is_err());
+        assert!(crate::contract_specs::validate_network_id("bad network!").is_err());
+        assert!(crate::contract_specs::validate_upgrade_ledger(0).is_err());
+        assert!(crate::contract_specs::validate_upgrade_ledger(-10).is_err());
+        assert_eq!(crate::contract_specs::validate_upgrade_ledger(42).unwrap(), 42);
     }
 }

@@ -41,4 +41,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/subscriptions/{id}/integrations/pagerduty/incidents", axum::routing::get(crate::integration_handlers::list_pagerduty_incidents))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/acknowledge", axum::routing::post(crate::integration_handlers::acknowledge_pagerduty_incident))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/resolve", axum::routing::post(crate::integration_handlers::resolve_pagerduty_incident))
+        // Issue #1787: Kinesis per-shard checkpoints & bounded failover recovery
+        .route("/subscriptions/{id}/integrations/kinesis/checkpoints", axum::routing::post(crate::integration_handlers::upsert_kinesis_checkpoint).get(crate::integration_handlers::get_kinesis_checkpoints))
+        .route("/subscriptions/{id}/integrations/kinesis/failover", axum::routing::post(crate::integration_handlers::trigger_kinesis_shard_failover))
+        // Issue #1788: Redis Cluster event publisher & topology refresh
+        .route("/subscriptions/{id}/integrations/redis-cluster", axum::routing::post(crate::integration_handlers::setup_redis_cluster_integration).get(crate::integration_handlers::get_redis_cluster_integration))
+        .route("/subscriptions/{id}/integrations/redis-cluster/topology/refresh", axum::routing::post(crate::integration_handlers::refresh_redis_cluster_topology))
 }

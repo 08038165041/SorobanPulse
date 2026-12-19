@@ -24,6 +24,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/mask-events", axum::routing::post(handlers::start_mask_events))
         .route("/admin/mask-events/{job_id}", get(handlers::get_mask_job_status))
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
+        // Issue #1777: index contract upgrade events into versioned registry records
+        .route("/admin/contracts/{contract_id}/upgrades", axum::routing::post(handlers::index_contract_upgrade))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))

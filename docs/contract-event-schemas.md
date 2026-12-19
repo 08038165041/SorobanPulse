@@ -221,3 +221,26 @@ The event schema is tied to the Soroban protocol version. Breaking changes are a
 `next_cursor`) and `limit`. Amounts are decimal strings. Unknown events are not
 decoded and remain unchanged in `events`. `POST /v1/admin/token-transfers/backfill`
 decodes already-indexed events.
+
+## Versioned Contract Upgrade Registry
+
+Contract WASM upgrade events are indexed into versioned registry records scoped strictly by `(network, contract_id)` with half-open ledger validity bounds `[valid_from_ledger, valid_to_ledger)`:
+
+- `POST /v1/admin/contracts/{contract_id}/upgrades`: validates untrusted RPC/on-chain upgrade payloads (`new_wasm_hash`, optional `previous_wasm_hash`, `tx_hash`, `ledger >= 1`, `network`, `schema_version`, and `spec`).
+  - Closes the prior open record at `ledger` and opens the new versioned record.
+  - Replaying the exact same `(network, contract_id, ledger, new_wasm_hash)` is idempotent (`status: "duplicate"`).
+  - Out-of-order ledgers or conflicting hashes at an already-indexed ledger return `400 Bad Request`.
+  - Stellar Asset Contracts (SACs) short-circuit with `status: "no_wasm_spec"`.
+  - Upgrades without a structured spec payload are explicitly tagged `spec_status: "unknown_spec"`.
+- `GET /v1/contracts/{contract_id}/upgrades`: returns all versioned registry records in ascending ledger order, or resolves a specific record via `?ledger=<n>` or `?schema_version=v<n>` (scoped by `?network=<net>`).
+
+## Ledger-Range Filters on Contract Activity Summaries
+
+`GET /v1/contracts/{contract_id}/summary` supports optional inclusive ledger-range query parameters:
+
+- `start_ledger` (positive integer, inclusive lower bound)
+- `end_ledger` (positive integer, inclusive upper bound, `>= start_ledger`)
+- `network` (optional validated network identifier)
+- `schema_version` (optional validated schema version such as `v1`)
+
+When neither `start_ledger` nor `end_ledger` is provided, the endpoint preserves its existing cached / materialized-view (`mv_contract_summary`) behavior. When bounded, the summary bypasses the unfiltered cache, enforces a maximum closed span of `1,000,000` ledgers, and returns `applied_ledger_filter` alongside the activity counts.

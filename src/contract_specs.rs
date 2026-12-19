@@ -274,6 +274,530 @@ pub fn apply_upgrade_boundary(specs: &mut Vec<VersionedSpec>, boundary_ledger: i
     });
 }
 
+/// Maximum ledger span allowed on a bounded contract activity summary query
+/// (Issue #1780). Prevents untrusted callers from requesting unbounded scans.
+pub const MAX_SUMMARY_LEDGER_SPAN: i64 = 1_000_000;
+
+/// Maximum length of a validated network identifier.
+const MAX_NETWORK_ID_LEN: usize = 64;
+
+/// Validate an untrusted 32-byte hex-encoded WASM hash (64 hex chars).
+/// Returns the canonical lower-case hex string; never echoes raw input.
+pub fn validate_wasm_hash(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::BadRequest(
+            "invalid wasm_hash: expected 64 hex characters".into(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate an untrusted transaction hash (64 hex chars).
+pub fn validate_tx_hash(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::BadRequest(
+            "invalid tx_hash: expected 64 hex characters".into(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate an untrusted network identifier (e.g. `mainnet`, `testnet`,
+/// `futurenet`, or custom network slug) to preserve strict network boundaries.
+pub fn validate_network_id(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NETWORK_ID_LEN {
+        return Err(AppError::BadRequest("invalid network identifier".into()));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(AppError::BadRequest("invalid network identifier".into()));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate an untrusted upgrade ledger sequence number (must be >= 1).
+pub fn validate_upgrade_ledger(ledger: i64) -> Result<i64, AppError> {
+    if ledger <= 0 {
+        return Err(AppError::BadRequest(
+            "invalid upgrade ledger: must be a positive integer".into(),
+        ));
+    }
+    Ok(ledger)
+}
+
+/// Untrusted on-chain / RPC contract upgrade event payload (Issue #1777).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractUpgradeEvent {
+    pub contract_id: String,
+    pub network: String,
+    pub ledger: i64,
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    #[serde(default)]
+    pub previous_wasm_hash: Option<String>,
+    pub new_wasm_hash: String,
+    #[serde(default)]
+    pub schema_version: Option<String>,
+    #[serde(default)]
+    pub spec: Option<Value>,
+}
+
+/// Versioned registry record produced when indexing a contract upgrade event
+/// (Issue #1777).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct VersionedRegistryRecord {
+    pub contract_id: String,
+    pub network: String,
+    pub version: String,
+    pub wasm_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_wasm_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    pub valid_from_ledger: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to_ledger: Option<i64>,
+    /// Explicit spec availability status: `"indexed"`, `"unknown_spec"`, or `"no_wasm_spec"`.
+    pub spec_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<Value>,
+    pub indexed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Deterministic outcome of indexing a contract upgrade event (Issue #1777).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeIndexOutcome {
+    /// A new versioned registry record was created (and any prior open record closed).
+    Indexed(VersionedRegistryRecord),
+    /// An identical `(network, contract_id, ledger, wasm_hash)` record already exists.
+    Duplicate(VersionedRegistryRecord),
+    /// The contract is a Stellar Asset Contract with no WASM executable.
+    NoWasmSpec {
+        contract_id: String,
+        network: String,
+        ledger: i64,
+    },
+}
+
+/// In-memory versioned registry scoped by `(network, contract_id)` (Issue #1777).
+///
+/// Preserves strict network isolation and monotonic `[valid_from_ledger, valid_to_ledger)`
+/// upgrade boundaries so events before and after an upgrade always resolve to
+/// their exact versioned record.
+#[derive(Debug, Default, Clone)]
+pub struct VersionedContractRegistry {
+    records: HashMap<(String, String), Vec<VersionedRegistryRecord>>,
+}
+
+impl VersionedContractRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate and index an untrusted contract upgrade event into a versioned
+    /// registry record.
+    pub fn index_upgrade_event(
+        &mut self,
+        event: ContractUpgradeEvent,
+    ) -> Result<UpgradeIndexOutcome, AppError> {
+        let contract_id = canonical_contract_id(&event.contract_id)?;
+        let network = validate_network_id(&event.network)?;
+        let ledger = validate_upgrade_ledger(event.ledger)?;
+
+        // SACs have no WASM and never produce versioned WASM upgrade records.
+        if is_sac_address(&contract_id) {
+            return Ok(UpgradeIndexOutcome::NoWasmSpec {
+                contract_id,
+                network,
+                ledger,
+            });
+        }
+
+        let new_wasm_hash = validate_wasm_hash(&event.new_wasm_hash)?;
+        let previous_wasm_hash = match event.previous_wasm_hash.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_wasm_hash(raw)?),
+            _ => None,
+        };
+        let tx_hash = match event.tx_hash.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_tx_hash(raw)?),
+            _ => None,
+        };
+        let declared_version = match event.schema_version.as_deref() {
+            Some(raw) => Some(validate_schema_version(raw)?),
+            None => None,
+        };
+
+        // Explicit handling for unknown or malformed spec payloads:
+        // only JSON arrays/objects are accepted as structured specs; `None` or
+        // `Value::Null` is recorded explicitly as `"unknown_spec"`.
+        let (spec, spec_status) = match event.spec {
+            None | Some(Value::Null) => (None, "unknown_spec".to_string()),
+            Some(val) if val.is_array() || val.is_object() => (Some(val), "indexed".to_string()),
+            Some(_) => {
+                return Err(AppError::BadRequest(
+                    "invalid contract spec payload: expected JSON array or object".into(),
+                ));
+            }
+        };
+
+        let key = (network.clone(), contract_id.clone());
+        let entry = self.records.entry(key).or_default();
+
+        // Idempotency: exact replay of the same (network, contract_id, ledger, wasm_hash).
+        if let Some(existing) = entry
+            .iter()
+            .find(|r| r.valid_from_ledger == ledger && r.wasm_hash == new_wasm_hash)
+        {
+            return Ok(UpgradeIndexOutcome::Duplicate(existing.clone()));
+        }
+
+        // Enforce monotonic ledger ordering and prevent silent rewrites.
+        if let Some(latest) = entry.last() {
+            if ledger < latest.valid_from_ledger {
+                return Err(AppError::BadRequest(
+                    "upgrade ledger precedes latest indexed version".into(),
+                ));
+            }
+            if ledger == latest.valid_from_ledger && latest.wasm_hash != new_wasm_hash {
+                return Err(AppError::BadRequest(
+                    "conflicting upgrade wasm_hash at already-indexed ledger".into(),
+                ));
+            }
+        }
+
+        let version = match declared_version {
+            Some(v) => {
+                if let Some(conflict) = entry.iter().find(|r| r.version == v && r.wasm_hash != new_wasm_hash) {
+                    let _ = conflict;
+                    return Err(AppError::BadRequest(
+                        "schema version already bound to a different wasm_hash".into(),
+                    ));
+                }
+                v
+            }
+            None => format!("v{}", entry.len() + 1),
+        };
+
+        // Close any open record whose validity starts before this upgrade boundary.
+        for rec in entry.iter_mut() {
+            if rec.valid_to_ledger.is_none() && rec.valid_from_ledger < ledger {
+                rec.valid_to_ledger = Some(ledger);
+            }
+        }
+
+        let record = VersionedRegistryRecord {
+            contract_id,
+            network,
+            version,
+            wasm_hash: new_wasm_hash,
+            previous_wasm_hash,
+            tx_hash,
+            valid_from_ledger: ledger,
+            valid_to_ledger: None,
+            spec_status,
+            spec,
+            indexed_at: chrono::Utc::now(),
+        };
+        entry.push(record.clone());
+        Ok(UpgradeIndexOutcome::Indexed(record))
+    }
+
+    /// Return all versioned registry records for `(network, contract_id)` in
+    /// ascending ledger order.
+    pub fn records_for(
+        &self,
+        network: &str,
+        contract_id: &str,
+    ) -> Result<Vec<VersionedRegistryRecord>, AppError> {
+        let contract_id = canonical_contract_id(contract_id)?;
+        let network = validate_network_id(network)?;
+        let mut out = self
+            .records
+            .get(&(network, contract_id))
+            .cloned()
+            .unwrap_or_default();
+        out.sort_by_key(|r| r.valid_from_ledger);
+        Ok(out)
+    }
+
+    /// Resolve the versioned registry record active at `ledger` for
+    /// `(network, contract_id)`. Respects `[valid_from_ledger, valid_to_ledger)`.
+    pub fn resolve_at_ledger(
+        &self,
+        network: &str,
+        contract_id: &str,
+        ledger: i64,
+    ) -> Result<Option<VersionedRegistryRecord>, AppError> {
+        let contract_id = canonical_contract_id(contract_id)?;
+        let network = validate_network_id(network)?;
+        let ledger = validate_upgrade_ledger(ledger)?;
+        let found = self
+            .records
+            .get(&(network, contract_id))
+            .and_then(|list| {
+                list.iter()
+                    .filter(|r| ledger >= r.valid_from_ledger)
+                    .filter(|r| r.valid_to_ledger.map_or(true, |to| ledger < to))
+                    .max_by_key(|r| r.valid_from_ledger)
+                    .cloned()
+            });
+        Ok(found)
+    }
+
+    /// Resolve a specific declared schema version within `(network, contract_id)`.
+    pub fn resolve_by_version(
+        &self,
+        network: &str,
+        contract_id: &str,
+        version: &str,
+    ) -> Result<Option<VersionedRegistryRecord>, AppError> {
+        let contract_id = canonical_contract_id(contract_id)?;
+        let network = validate_network_id(network)?;
+        let version = validate_schema_version(version)?;
+        let found = self
+            .records
+            .get(&(network, contract_id))
+            .and_then(|list| {
+                list.iter()
+                    .filter(|r| r.version == version)
+                    .max_by_key(|r| r.valid_from_ledger)
+                    .cloned()
+            });
+        Ok(found)
+    }
+}
+
+/// Persist a validated contract upgrade event into `contract_versions` (and
+/// refresh `contract_abis` when a valid on-chain spec is supplied, never
+/// overwriting manual ABIs) (Issue #1777).
+pub async fn index_contract_upgrade_event(
+    pool: &PgPool,
+    event: &ContractUpgradeEvent,
+) -> Result<UpgradeIndexOutcome, AppError> {
+    let mut registry = VersionedContractRegistry::new();
+    let outcome = registry.index_upgrade_event(event.clone())?;
+    let UpgradeIndexOutcome::Indexed(ref record) = outcome else {
+        return Ok(outcome);
+    };
+
+    // Check if an identical upgrade record is already persisted (idempotent).
+    let existing: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT wasm_hash, first_seen_ledger FROM contract_versions
+         WHERE contract_id = $1 AND wasm_hash = $2 AND first_seen_ledger = $3
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&record.contract_id)
+    .bind(&record.wasm_hash)
+    .bind(record.valid_from_ledger)
+    .fetch_optional(pool)
+    .await?;
+
+    if existing.is_some() {
+        return Ok(UpgradeIndexOutcome::Duplicate(record.clone()));
+    }
+
+    let prior_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM contract_versions WHERE contract_id = $1",
+    )
+    .bind(&record.contract_id)
+    .fetch_one(pool)
+    .await?;
+
+    let is_upgrade = prior_count > 0 || record.previous_wasm_hash.is_some();
+
+    sqlx::query(
+        "INSERT INTO contract_versions (contract_id, wasm_hash, first_seen_ledger, is_upgrade)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&record.contract_id)
+    .bind(&record.wasm_hash)
+    .bind(record.valid_from_ledger)
+    .bind(is_upgrade)
+    .execute(pool)
+    .await?;
+
+    if let Some(ref spec) = record.spec {
+        let cache_key = spec_cache_key(&record.network, &record.wasm_hash);
+        let _ = sqlx::query(
+            "INSERT INTO contract_spec_cache (wasm_hash, spec) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(&cache_key)
+        .bind(spec)
+        .execute(pool)
+        .await;
+
+        let abi_hash = hex::encode(Sha256::digest(spec.to_string()));
+        let _ = sqlx::query(
+            "INSERT INTO contract_abis (contract_id, abi, abi_hash, fetched_at, is_valid, source, wasm_hash)
+             VALUES ($1, $2, $3, NOW(), true, 'onchain', $4)
+             ON CONFLICT (contract_id) DO UPDATE SET abi = EXCLUDED.abi, abi_hash = EXCLUDED.abi_hash,
+                 wasm_hash = EXCLUDED.wasm_hash, updated_at = NOW(), fetched_at = NOW()
+             WHERE contract_abis.source = 'onchain'",
+        )
+        .bind(&record.contract_id)
+        .bind(spec)
+        .bind(abi_hash)
+        .bind(&record.wasm_hash)
+        .execute(pool)
+        .await;
+    }
+
+    Ok(outcome)
+}
+
+/// Validated inclusive ledger-range filter for contract activity summaries
+/// (Issue #1780).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct LedgerRangeFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_ledger: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ledger: Option<i64>,
+}
+
+impl LedgerRangeFilter {
+    /// Returns `true` when neither bound is set (unfiltered default behavior).
+    pub fn is_unbounded(&self) -> bool {
+        self.start_ledger.is_none() && self.end_ledger.is_none()
+    }
+
+    /// Returns `true` when `ledger` falls inside the inclusive `[start_ledger, end_ledger]` bounds.
+    pub fn contains(&self, ledger: i64) -> bool {
+        if let Some(start) = self.start_ledger {
+            if ledger < start {
+                return false;
+            }
+        }
+        if let Some(end) = self.end_ledger {
+            if ledger > end {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "start_ledger": self.start_ledger,
+            "end_ledger": self.end_ledger,
+        })
+    }
+}
+
+/// Validate untrusted `start_ledger` / `end_ledger` query parameters for
+/// contract activity summaries (Issue #1780).
+///
+/// * Rejects non-positive ledger numbers (`<= 0`).
+/// * Rejects inverted ranges (`start_ledger > end_ledger`).
+/// * Bounds closed spans to [`MAX_SUMMARY_LEDGER_SPAN`] to protect the database.
+pub fn validate_ledger_range_filter(
+    start_ledger: Option<i64>,
+    end_ledger: Option<i64>,
+) -> Result<LedgerRangeFilter, AppError> {
+    if let Some(start) = start_ledger {
+        if start <= 0 {
+            return Err(AppError::BadRequest(
+                "invalid start_ledger: must be a positive integer".into(),
+            ));
+        }
+    }
+    if let Some(end) = end_ledger {
+        if end <= 0 {
+            return Err(AppError::BadRequest(
+                "invalid end_ledger: must be a positive integer".into(),
+            ));
+        }
+    }
+    if let (Some(start), Some(end)) = (start_ledger, end_ledger) {
+        if start > end {
+            return Err(AppError::BadRequest(
+                "invalid ledger range: start_ledger must be <= end_ledger".into(),
+            ));
+        }
+        if end.saturating_sub(start) > MAX_SUMMARY_LEDGER_SPAN {
+            return Err(AppError::BadRequest(format!(
+                "invalid ledger range: span exceeds maximum of {MAX_SUMMARY_LEDGER_SPAN} ledgers"
+            )));
+        }
+    }
+    Ok(LedgerRangeFilter {
+        start_ledger,
+        end_ledger,
+    })
+}
+
+/// Single event sample used for fixture-backed ledger-range summary computation
+/// (Issue #1780).
+#[derive(Debug, Clone)]
+pub struct ContractActivitySample {
+    pub ledger: i64,
+    pub event_type: String,
+    pub tx_hash: String,
+}
+
+/// Computed activity summary for a validated ledger range (Issue #1780).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredActivitySummary {
+    pub contract_id: String,
+    pub total_events: i64,
+    pub unique_tx_count: i64,
+    pub min_ledger: Option<i64>,
+    pub max_ledger: Option<i64>,
+    pub contract_events: i64,
+    pub diagnostic_events: i64,
+    pub system_events: i64,
+    pub applied_filter: LedgerRangeFilter,
+}
+
+/// Aggregate contract activity samples within a validated [`LedgerRangeFilter`].
+pub fn summarize_activity_in_ledger_range(
+    contract_id: &str,
+    samples: &[ContractActivitySample],
+    filter: LedgerRangeFilter,
+) -> Result<FilteredActivitySummary, AppError> {
+    let contract_id = canonical_contract_id(contract_id)?;
+    let mut total_events = 0i64;
+    let mut tx_hashes = HashSet::new();
+    let mut min_ledger: Option<i64> = None;
+    let mut max_ledger: Option<i64> = None;
+    let mut contract_events = 0i64;
+    let mut diagnostic_events = 0i64;
+    let mut system_events = 0i64;
+
+    for sample in samples {
+        if !filter.contains(sample.ledger) {
+            continue;
+        }
+        total_events += 1;
+        tx_hashes.insert(sample.tx_hash.as_str());
+        min_ledger = Some(min_ledger.map_or(sample.ledger, |m| m.min(sample.ledger)));
+        max_ledger = Some(max_ledger.map_or(sample.ledger, |m| m.max(sample.ledger)));
+        match sample.event_type.as_str() {
+            "contract" => contract_events += 1,
+            "diagnostic" => diagnostic_events += 1,
+            "system" => system_events += 1,
+            _ => {}
+        }
+    }
+
+    Ok(FilteredActivitySummary {
+        contract_id,
+        total_events,
+        unique_tx_count: tx_hashes.len() as i64,
+        min_ledger,
+        max_ledger,
+        contract_events,
+        diagnostic_events,
+        system_events,
+        applied_filter: filter,
+    })
+}
+
 fn instance_key(contract_id: &str) -> Option<LedgerKey> {
     let contract_id = canonical_contract_id(contract_id).ok()?;
     Some(LedgerKey::ContractData(LedgerKeyContractData {
@@ -1020,5 +1544,271 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    // ── Issue #1777: Versioned upgrade registry fixture tests ────────────────
+
+    fn fixture_contract_id() -> &'static str {
+        "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"
+    }
+
+    fn fixture_hash(byte: char) -> String {
+        std::iter::repeat(byte).take(64).collect()
+    }
+
+    #[test]
+    fn upgrade_registry_chains_versions_and_closes_boundaries() {
+        let mut reg = VersionedContractRegistry::new();
+        let v1_hash = fixture_hash('a');
+        let v2_hash = fixture_hash('b');
+        let v3_hash = fixture_hash('c');
+        let tx1 = fixture_hash('1');
+        let tx2 = fixture_hash('2');
+
+        let o1 = reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: format!("  {}  ", fixture_contract_id().to_lowercase()),
+                network: "MAINNET".into(),
+                ledger: 1000,
+                tx_hash: Some(tx1.clone()),
+                previous_wasm_hash: None,
+                new_wasm_hash: v1_hash.clone(),
+                schema_version: Some("v1".into()),
+                spec: Some(json!([{"kind": "event", "name": "transfer_v1"}])),
+            })
+            .unwrap();
+        assert!(matches!(o1, UpgradeIndexOutcome::Indexed(ref r) if r.version == "v1" && r.spec_status == "indexed"));
+
+        let o2 = reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 2000,
+                tx_hash: Some(tx2),
+                previous_wasm_hash: Some(v1_hash.clone()),
+                new_wasm_hash: v2_hash.clone(),
+                schema_version: None, // auto-assigned v2
+                spec: Some(json!([{"kind": "event", "name": "transfer_v2"}])),
+            })
+            .unwrap();
+        assert!(matches!(o2, UpgradeIndexOutcome::Indexed(ref r) if r.version == "v2"));
+
+        let o3 = reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 3000,
+                tx_hash: None,
+                previous_wasm_hash: Some(v2_hash.clone()),
+                new_wasm_hash: v3_hash.clone(),
+                schema_version: Some("v3".into()),
+                spec: None, // unknown spec explicitly tagged
+            })
+            .unwrap();
+        assert!(matches!(o3, UpgradeIndexOutcome::Indexed(ref r) if r.version == "v3" && r.spec_status == "unknown_spec"));
+
+        let records = reg.records_for("mainnet", fixture_contract_id()).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].valid_from_ledger, 1000);
+        assert_eq!(records[0].valid_to_ledger, Some(2000));
+        assert_eq!(records[1].valid_from_ledger, 2000);
+        assert_eq!(records[1].valid_to_ledger, Some(3000));
+        assert_eq!(records[2].valid_from_ledger, 3000);
+        assert_eq!(records[2].valid_to_ledger, None);
+
+        // Boundary resolution: before first ledger -> None, [1000, 2000) -> v1, [2000, 3000) -> v2, >= 3000 -> v3
+        assert!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 999).unwrap().is_none());
+        assert_eq!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 1000).unwrap().unwrap().version, "v1");
+        assert_eq!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 1999).unwrap().unwrap().version, "v1");
+        assert_eq!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 2000).unwrap().unwrap().version, "v2");
+        assert_eq!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 2999).unwrap().unwrap().version, "v2");
+        assert_eq!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 3000).unwrap().unwrap().version, "v3");
+        assert_eq!(reg.resolve_by_version("mainnet", fixture_contract_id(), "v2").unwrap().unwrap().wasm_hash, v2_hash);
+    }
+
+    #[test]
+    fn upgrade_registry_preserves_network_isolation_and_idempotency() {
+        let mut reg = VersionedContractRegistry::new();
+        let hash_main = fixture_hash('a');
+        let hash_test = fixture_hash('f');
+
+        let ev_main = ContractUpgradeEvent {
+            contract_id: fixture_contract_id().into(),
+            network: "mainnet".into(),
+            ledger: 500,
+            tx_hash: None,
+            previous_wasm_hash: None,
+            new_wasm_hash: hash_main.clone(),
+            schema_version: Some("v1".into()),
+            spec: Some(json!([])),
+        };
+        assert!(matches!(reg.index_upgrade_event(ev_main.clone()).unwrap(), UpgradeIndexOutcome::Indexed(_)));
+        // Exact replay is idempotent.
+        assert!(matches!(reg.index_upgrade_event(ev_main).unwrap(), UpgradeIndexOutcome::Duplicate(_)));
+
+        // Same contract_id on testnet is completely isolated.
+        let ev_test = ContractUpgradeEvent {
+            contract_id: fixture_contract_id().into(),
+            network: "testnet".into(),
+            ledger: 100,
+            tx_hash: None,
+            previous_wasm_hash: None,
+            new_wasm_hash: hash_test.clone(),
+            schema_version: Some("v1".into()),
+            spec: Some(json!([])),
+        };
+        assert!(matches!(reg.index_upgrade_event(ev_test).unwrap(), UpgradeIndexOutcome::Indexed(_)));
+        assert_eq!(reg.resolve_at_ledger("mainnet", fixture_contract_id(), 500).unwrap().unwrap().wasm_hash, hash_main);
+        assert_eq!(reg.resolve_at_ledger("testnet", fixture_contract_id(), 100).unwrap().unwrap().wasm_hash, hash_test);
+        assert!(reg.resolve_at_ledger("futurenet", fixture_contract_id(), 500).unwrap().is_none());
+    }
+
+    #[test]
+    fn upgrade_registry_rejects_untrusted_inputs_and_short_circuits_sacs() {
+        let mut reg = VersionedContractRegistry::new();
+
+        // Native SAC short-circuits cleanly with NoWasmSpec.
+        let sac_outcome = reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: NATIVE_SAC_IDS[0].into(),
+                network: "mainnet".into(),
+                ledger: 100,
+                tx_hash: None,
+                previous_wasm_hash: None,
+                new_wasm_hash: fixture_hash('a'),
+                schema_version: None,
+                spec: None,
+            })
+            .unwrap();
+        assert!(matches!(sac_outcome, UpgradeIndexOutcome::NoWasmSpec { .. }));
+
+        // Invalid wasm hash rejected.
+        assert!(reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 100,
+                tx_hash: None,
+                previous_wasm_hash: None,
+                new_wasm_hash: "not-hex".into(),
+                schema_version: None,
+                spec: None,
+            })
+            .is_err());
+
+        // Non-positive ledger rejected.
+        assert!(reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 0,
+                tx_hash: None,
+                previous_wasm_hash: None,
+                new_wasm_hash: fixture_hash('a'),
+                schema_version: None,
+                spec: None,
+            })
+            .is_err());
+
+        // Malformed scalar spec payload rejected.
+        assert!(reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 100,
+                tx_hash: None,
+                previous_wasm_hash: None,
+                new_wasm_hash: fixture_hash('a'),
+                schema_version: None,
+                spec: Some(json!("not-an-object-or-array")),
+            })
+            .is_err());
+
+        // Index ledger 500, then reject out-of-order ledger 400 and conflicting hash at 500.
+        reg.index_upgrade_event(ContractUpgradeEvent {
+            contract_id: fixture_contract_id().into(),
+            network: "mainnet".into(),
+            ledger: 500,
+            tx_hash: None,
+            previous_wasm_hash: None,
+            new_wasm_hash: fixture_hash('a'),
+            schema_version: Some("v1".into()),
+            spec: None,
+        })
+        .unwrap();
+
+        assert!(reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 400,
+                tx_hash: None,
+                previous_wasm_hash: None,
+                new_wasm_hash: fixture_hash('b'),
+                schema_version: None,
+                spec: None,
+            })
+            .is_err());
+
+        assert!(reg
+            .index_upgrade_event(ContractUpgradeEvent {
+                contract_id: fixture_contract_id().into(),
+                network: "mainnet".into(),
+                ledger: 500,
+                tx_hash: None,
+                previous_wasm_hash: None,
+                new_wasm_hash: fixture_hash('b'),
+                schema_version: None,
+                spec: None,
+            })
+            .is_err());
+    }
+
+    // ── Issue #1780: Ledger-range filter fixture tests ───────────────────────
+
+    #[test]
+    fn ledger_range_filter_validation_bounds() {
+        assert!(validate_ledger_range_filter(None, None).unwrap().is_unbounded());
+        assert_eq!(
+            validate_ledger_range_filter(Some(100), Some(200)).unwrap(),
+            LedgerRangeFilter { start_ledger: Some(100), end_ledger: Some(200) }
+        );
+        assert!(validate_ledger_range_filter(Some(100), Some(100)).is_ok());
+        assert!(validate_ledger_range_filter(Some(0), Some(100)).is_err());
+        assert!(validate_ledger_range_filter(Some(-5), None).is_err());
+        assert!(validate_ledger_range_filter(None, Some(0)).is_err());
+        assert!(validate_ledger_range_filter(Some(201), Some(200)).is_err());
+        assert!(validate_ledger_range_filter(Some(1), Some(1 + MAX_SUMMARY_LEDGER_SPAN + 1)).is_err());
+        assert!(validate_ledger_range_filter(Some(1), Some(1 + MAX_SUMMARY_LEDGER_SPAN)).is_ok());
+    }
+
+    #[test]
+    fn summarize_activity_respects_inclusive_ledger_range_bounds() {
+        let samples = vec![
+            ContractActivitySample { ledger: 99, event_type: "contract".into(), tx_hash: "tx0".into() },
+            ContractActivitySample { ledger: 100, event_type: "contract".into(), tx_hash: "tx1".into() },
+            ContractActivitySample { ledger: 100, event_type: "diagnostic".into(), tx_hash: "tx1".into() },
+            ContractActivitySample { ledger: 150, event_type: "system".into(), tx_hash: "tx2".into() },
+            ContractActivitySample { ledger: 200, event_type: "contract".into(), tx_hash: "tx3".into() },
+            ContractActivitySample { ledger: 201, event_type: "contract".into(), tx_hash: "tx4".into() },
+        ];
+
+        let filter = validate_ledger_range_filter(Some(100), Some(200)).unwrap();
+        let summary = summarize_activity_in_ledger_range(fixture_contract_id(), &samples, filter).unwrap();
+        assert_eq!(summary.total_events, 4);
+        assert_eq!(summary.unique_tx_count, 3);
+        assert_eq!(summary.min_ledger, Some(100));
+        assert_eq!(summary.max_ledger, Some(200));
+        assert_eq!(summary.contract_events, 2);
+        assert_eq!(summary.diagnostic_events, 1);
+        assert_eq!(summary.system_events, 1);
+
+        // Empty window produces deterministic zero summary.
+        let empty_filter = validate_ledger_range_filter(Some(500), Some(600)).unwrap();
+        let empty = summarize_activity_in_ledger_range(fixture_contract_id(), &samples, empty_filter).unwrap();
+        assert_eq!(empty.total_events, 0);
+        assert_eq!(empty.unique_tx_count, 0);
+        assert_eq!(empty.min_ledger, None);
+        assert_eq!(empty.max_ledger, None);
     }
 }

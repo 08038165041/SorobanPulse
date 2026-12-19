@@ -412,6 +412,7 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/admin/event-addresses/backfill", axum::routing::post(crate::account_events::backfill_event_addresses))
         .route("/admin/sep41/backfill", axum::routing::post(crate::sep41::backfill_sep41))
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
+        .route("/admin/contracts/{contract_id}/upgrades", axum::routing::post(handlers::index_contract_upgrade))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))
@@ -529,6 +530,7 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/admin/mask-events/{job_id}", get(handlers::get_mask_job_status))
         .route("/admin/notifications/channels", axum::routing::post(handlers::create_notification_channel))
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
+        .route("/admin/contracts/{contract_id}/upgrades", axum::routing::post(handlers::index_contract_upgrade))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))
@@ -574,6 +576,12 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/subscriptions/{id}/integrations/pagerduty/incidents", axum::routing::get(crate::integration_handlers::list_pagerduty_incidents))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/acknowledge", axum::routing::post(crate::integration_handlers::acknowledge_pagerduty_incident))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/resolve", axum::routing::post(crate::integration_handlers::resolve_pagerduty_incident))
+        // Issue #1787: Kinesis per-shard checkpoints & bounded failover recovery
+        .route("/subscriptions/{id}/integrations/kinesis/checkpoints", axum::routing::post(crate::integration_handlers::upsert_kinesis_checkpoint).get(crate::integration_handlers::get_kinesis_checkpoints))
+        .route("/subscriptions/{id}/integrations/kinesis/failover", axum::routing::post(crate::integration_handlers::trigger_kinesis_shard_failover))
+        // Issue #1788: Redis Cluster event publisher & topology refresh
+        .route("/subscriptions/{id}/integrations/redis-cluster", axum::routing::post(crate::integration_handlers::setup_redis_cluster_integration).get(crate::integration_handlers::get_redis_cluster_integration))
+        .route("/subscriptions/{id}/integrations/redis-cluster/topology/refresh", axum::routing::post(crate::integration_handlers::refresh_redis_cluster_topology))
         // Issue #487: email open tracking (public – email clients fetch the pixel)
         .route("/notifications/email/track/{token}", get(handlers::track_email_open))
         // Issue #487: email open stats (admin)
@@ -605,6 +613,7 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/accounts/{address}/events", axum::routing::get(crate::account_events::get_account_events))
         .route("/events/sep41", axum::routing::get(crate::sep41::get_sep41_events))
         .route("/contracts/{contract_id}/versions", axum::routing::get(crate::contract_versions::get_contract_versions))
+        .route("/contracts/{contract_id}/upgrades", get(handlers::get_contract_upgrade_registry))
         // Issue #1255: deployment record (deployer, WASM hash, label)
         .route("/contracts/{contract_id}", axum::routing::get(crate::contract_tracker::get_contract))
         // Issue #1253: contract spec auto-fetched from on-chain WASM
