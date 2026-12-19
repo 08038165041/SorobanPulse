@@ -308,6 +308,21 @@ Improvement: 100-1000× faster for repeated queries
 - Cache with 1000 entries: ~500 KB memory
 - Negligible impact on overall application memory
 
+## Request-Scoped Query-Plan Diagnostics for Administrators
+
+Administrators can inspect PostgreSQL `EXPLAIN (FORMAT JSON)` plans on a per-request basis without affecting normal API consumers:
+
+1. **Dedicated admin endpoint**: `POST /v1/admin/diagnostics/query-plan` accepts structured event filters (`contract_id`, `event_type`, `from_ledger`, `to_ledger`, `limit`, `analyze`, `buffers`) and returns a sanitized `QueryPlanDiagnostics` summary (`planning_time_ms`, `execution_time_ms`, `estimated_cost`, `node_types`, `uses_seq_scan`, `warnings`, and redacted `plan`).
+2. **Request-scoped opt-in header**: Sending `X-Explain-Plan: true` (or `analyze` when enabled) on `GET /v1/events` with valid admin credentials attaches `_diagnostics.query_plan` to the JSON response. Non-admin callers receive `403 Forbidden`, and requests without the header are completely unchanged.
+
+All diagnostic queries run inside `SET TRANSACTION READ ONLY` with `SET LOCAL statement_timeout`, enforce tenant isolation, and redact sensitive filter values before returning or logging.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `QUERY_PLAN_DIAGNOSTICS_ENABLED` | `true` | Enable/disable admin query-plan diagnostics |
+| `QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE` | `false` | Permit `EXPLAIN ANALYZE` (executes read-only query) |
+| `QUERY_PLAN_DIAGNOSTICS_TIMEOUT_MS` | `2000` | Statement timeout in ms for diagnostic `EXPLAIN` queries (`50..=30000`) |
+
 ## Related Documentation
 
 - Index Analysis ([index-analysis.md](index-analysis.md))

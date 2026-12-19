@@ -50,6 +50,26 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/audit-logs", axum::routing::get(handlers::get_audit_logs))
         .route("/admin/dsl/compile", axum::routing::post(crate::filter_dsl::compile_dsl_filter))
         .route("/admin/dsl/filters", axum::routing::post(crate::filter_dsl::save_dsl_filter).get(crate::filter_dsl::list_dsl_filters))
+        // Issue #1750: Resumable warehouse incremental export checkpoints
+        .route("/admin/warehouse/checkpoints", axum::routing::get(handlers::list_warehouse_checkpoints))
+        .route(
+            "/admin/warehouse/checkpoints/{checkpoint_id}",
+            axum::routing::get(handlers::get_warehouse_checkpoint)
+                .delete(handlers::delete_warehouse_checkpoint),
+        )
+        .route("/admin/warehouse/exports/resume", axum::routing::post(handlers::resume_warehouse_export))
+        // Issue #1752: Dry-run previews for retention and archival operations
+        .route("/admin/retention/dry-run", axum::routing::post(handlers::preview_retention_and_archival))
+        // Issue #1754: Request-scoped query-plan diagnostics for administrators
+        .route("/admin/diagnostics/query-plan", axum::routing::post(handlers::admin_query_plan_diagnostics))
+        // Issue #1756: Configurable per-tenant event retention policies
+        .route("/admin/retention/policies", axum::routing::get(handlers::list_tenant_retention_policies))
+        .route(
+            "/admin/retention/policies/{tenant_id}",
+            axum::routing::get(handlers::get_tenant_retention_policy)
+                .put(handlers::upsert_tenant_retention_policy)
+                .delete(handlers::delete_tenant_retention_policy),
+        )
 }
 
 /// Issue #1258: scoped API key management. Always requires an admin

@@ -1128,6 +1128,37 @@ pub async fn get_events(
         ));
     }
 
+    // Issue #1754: Request-scoped query-plan diagnostics for administrators.
+    let query_plan_opts = crate::warehouse::query_plan::parse_request_plan_options(
+        &headers,
+        state.config.query_plan_diagnostics_allow_analyze,
+    )
+    .map_err(AppError::Validation)?;
+    if query_plan_opts.is_some() {
+        if !state.config.query_plan_diagnostics_enabled {
+            return Err(AppError::Forbidden(
+                "query-plan diagnostics are disabled by server configuration".to_string(),
+            ));
+        }
+        let is_admin = is_admin_request(&headers, &state.config.admin_api_keys)
+            || headers
+                .get("x-admin-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(|provided| {
+                    state
+                        .config
+                        .admin_api_keys
+                        .iter()
+                        .any(|expected| expected.expose_secret().as_str() == provided)
+                })
+                .unwrap_or(false);
+        if !is_admin {
+            return Err(AppError::Forbidden(
+                "query-plan diagnostics require admin privileges".to_string(),
+            ));
+        }
+    }
+
     // Validate contract_id if provided
     if let Some(ref cid) = params.contract_id {
         validate_contract_id(cid)?;
@@ -1949,6 +1980,73 @@ pub async fn get_events(
         }
         if let Some(last_analyze) = stats_info.0 {
             body_obj.insert("last_analyzed".to_string(), json!(last_analyze.to_rfc3339()));
+        }
+    }
+
+    // Issue #1754: Attach request-scoped EXPLAIN query-plan diagnostics for admins when opted in.
+    if let Some(plan_opts) = query_plan_opts {
+        let prefix = crate::warehouse::query_plan::build_explain_prefix(plan_opts);
+        let mut plan_qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(prefix);
+        plan_qb.push("SELECT id, contract_id, event_type, tx_hash, ledger, timestamp, created_at FROM events WHERE 1=1");
+        if let Some(tid) = tenant_id {
+            plan_qb.push(" AND tenant_id = ");
+            plan_qb.push_bind(tid.to_string());
+        }
+        if let Some(ref cid) = params.contract_id {
+            plan_qb.push(" AND contract_id = ");
+            plan_qb.push_bind(cid.clone());
+        }
+        if let Some(ref et) = params.event_type {
+            plan_qb.push(" AND event_type = ");
+            plan_qb.push_bind(et.clone());
+        }
+        if let Some(from) = params.from_ledger {
+            plan_qb.push(" AND ledger >= ");
+            plan_qb.push_bind(from);
+        }
+        if let Some(to) = params.to_ledger {
+            plan_qb.push(" AND ledger <= ");
+            plan_qb.push_bind(to);
+        }
+        plan_qb.push(" ORDER BY ledger DESC, id DESC LIMIT ");
+        plan_qb.push_bind(limit);
+
+        if let Ok(mut tx) = state.read_pool.begin().await {
+            let timeout_ms = state.config.query_plan_diagnostics_timeout_ms;
+            let _ = sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await;
+            let _ = sqlx::query(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
+                .execute(&mut *tx)
+                .await;
+            if let Ok(raw_plan) = plan_qb.build_query_scalar::<Value>().fetch_one(&mut *tx).await {
+                let redacted =
+                    crate::warehouse::query_plan::redact_plan_sensitive_values(&raw_plan);
+                let summary =
+                    crate::warehouse::query_plan::summarize_pg_explain_json(&redacted);
+                let request_id = headers
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let mode = if plan_opts.analyze {
+                    "explain_analyze"
+                } else {
+                    "explain"
+                };
+                body_obj.insert(
+                    "_diagnostics".to_string(),
+                    json!({
+                        "query_plan": crate::warehouse::query_plan::QueryPlanDiagnostics {
+                            request_id,
+                            tenant_id: tenant_id.map(ToOwned::to_owned),
+                            query_kind: "events.list".to_string(),
+                            mode: mode.to_string(),
+                            summary,
+                            plan: redacted,
+                        }
+                    }),
+                );
+            }
+            let _ = tx.rollback().await;
         }
     }
 

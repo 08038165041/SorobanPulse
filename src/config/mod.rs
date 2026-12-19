@@ -1056,6 +1056,45 @@ pub struct Config {
     /// How often the incident detector evaluates correlation rules (seconds).
     /// Set via INCIDENT_DETECTOR_INTERVAL_SECS. Default: 30, clamped to [10, 300].
     pub incident_detector_interval_secs: u64,
+
+    // Issue #1750: resumable checkpoints for warehouse incremental exports
+    /// Optional directory for persisting warehouse incremental export checkpoints.
+    /// Set via WAREHOUSE_CHECKPOINT_DIR. When unset, checkpoints are stored in memory.
+    pub warehouse_checkpoint_dir: Option<String>,
+    /// Maximum rows per warehouse incremental export batch.
+    /// Set via WAREHOUSE_EXPORT_BATCH_SIZE. Default: 5000, clamped to [1, 50000].
+    pub warehouse_export_batch_size: usize,
+
+    // Issue #1752: dry-run previews for retention and archival operations
+    /// Enable non-destructive dry-run preview endpoints for retention and archival.
+    /// Set via RETENTION_DRY_RUN_ENABLED. Default: true.
+    pub retention_dry_run_enabled: bool,
+    /// Maximum sample event IDs returned in a retention/archival dry-run preview.
+    /// Set via RETENTION_PREVIEW_MAX_SAMPLE_ROWS. Default: 100, clamped to [1, 1000].
+    pub retention_preview_max_sample_rows: usize,
+
+    // Issue #1754: request-scoped query-plan diagnostics for administrators
+    /// Enable request-scoped EXPLAIN query-plan diagnostics for administrators.
+    /// Set via QUERY_PLAN_DIAGNOSTICS_ENABLED. Default: true.
+    pub query_plan_diagnostics_enabled: bool,
+    /// Allow EXPLAIN ANALYZE in admin query-plan diagnostics (executes read-only query).
+    /// Set via QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE. Default: false.
+    pub query_plan_diagnostics_allow_analyze: bool,
+    /// Statement timeout (ms) applied to admin EXPLAIN diagnostic queries.
+    /// Set via QUERY_PLAN_DIAGNOSTICS_TIMEOUT_MS. Default: 2000, clamped to [50, 30000].
+    pub query_plan_diagnostics_timeout_ms: u64,
+
+    // Issue #1756: configurable per-tenant event retention policies
+    /// Per-tenant event retention overrides keyed by tenant_id.
+    /// Set via TENANT_RETENTION_POLICIES (JSON object or `tenant=days,...` CSV).
+    pub tenant_retention_policies:
+        std::collections::HashMap<String, crate::warehouse::tenant_retention::TenantRetentionPolicy>,
+    /// Minimum allowed non-zero retention window (days) for per-tenant overrides.
+    /// Set via MIN_TENANT_RETENTION_DAYS. Default: 1.
+    pub min_tenant_retention_days: u64,
+    /// Maximum allowed retention window (days) for per-tenant overrides.
+    /// Set via MAX_TENANT_RETENTION_DAYS. Default: 3650.
+    pub max_tenant_retention_days: u64,
 }
 
 impl Default for Config {
@@ -1245,6 +1284,18 @@ impl Default for Config {
             derived_metrics_interval_secs: 60,
             correlation_window_secs: 300,
             incident_detector_interval_secs: 30,
+            warehouse_checkpoint_dir: None,
+            warehouse_export_batch_size: 5_000,
+            retention_dry_run_enabled: true,
+            retention_preview_max_sample_rows: 100,
+            query_plan_diagnostics_enabled: true,
+            query_plan_diagnostics_allow_analyze: false,
+            query_plan_diagnostics_timeout_ms: 2_000,
+            tenant_retention_policies: std::collections::HashMap::new(),
+            min_tenant_retention_days:
+                crate::warehouse::tenant_retention::DEFAULT_MIN_RETENTION_DAYS,
+            max_tenant_retention_days:
+                crate::warehouse::tenant_retention::DEFAULT_MAX_RETENTION_DAYS,
         }
     }
 }
@@ -2563,8 +2614,97 @@ impl Config {
             derived_metrics_interval_secs,
             correlation_window_secs,
             incident_detector_interval_secs,
+            warehouse_checkpoint_dir: env_or_file("WAREHOUSE_CHECKPOINT_DIR", &file)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            warehouse_export_batch_size: env_or_file("WAREHOUSE_EXPORT_BATCH_SIZE", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5_000)
+                .clamp(1, 50_000),
+            retention_dry_run_enabled: env_or_file("RETENTION_DRY_RUN_ENABLED", &file)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
+                .unwrap_or(true),
+            retention_preview_max_sample_rows: env_or_file(
+                "RETENTION_PREVIEW_MAX_SAMPLE_ROWS",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100)
+            .clamp(1, 1_000),
+            query_plan_diagnostics_enabled: env_or_file("QUERY_PLAN_DIAGNOSTICS_ENABLED", &file)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
+                .unwrap_or(true),
+            query_plan_diagnostics_allow_analyze: env_or_file(
+                "QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE",
+                &file,
+            )
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
+            .unwrap_or(false),
+            query_plan_diagnostics_timeout_ms: env_or_file(
+                "QUERY_PLAN_DIAGNOSTICS_TIMEOUT_MS",
+                &file,
+            )
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2_000)
+            .clamp(50, 30_000),
+            tenant_retention_policies: {
+                let min_d = env_or_file("MIN_TENANT_RETENTION_DAYS", &file)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(crate::warehouse::tenant_retention::DEFAULT_MIN_RETENTION_DAYS)
+                    .max(1);
+                let max_d = env_or_file("MAX_TENANT_RETENTION_DAYS", &file)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(crate::warehouse::tenant_retention::DEFAULT_MAX_RETENTION_DAYS)
+                    .max(min_d);
+                match env_or_file("TENANT_RETENTION_POLICIES", &file) {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        match crate::warehouse::tenant_retention::parse_tenant_retention_env(
+                            &raw, min_d, max_d,
+                        ) {
+                            Ok(map) => map,
+                            Err(e) => {
+                                errors.push(format!("  TENANT_RETENTION_POLICIES: {e}"));
+                                std::collections::HashMap::new()
+                            }
+                        }
+                    }
+                    _ => std::collections::HashMap::new(),
+                }
+            },
+            min_tenant_retention_days: env_or_file("MIN_TENANT_RETENTION_DAYS", &file)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::warehouse::tenant_retention::DEFAULT_MIN_RETENTION_DAYS)
+                .max(1),
+            max_tenant_retention_days: env_or_file("MAX_TENANT_RETENTION_DAYS", &file)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::warehouse::tenant_retention::DEFAULT_MAX_RETENTION_DAYS)
+                .max(1),
         };
         (config, errors)
+    }
+
+    /// Resolve effective event retention days for a tenant (falling back to `self.retention_days`).
+    pub fn effective_retention_days(&self, tenant_id: Option<&str>) -> u64 {
+        crate::warehouse::tenant_retention::global_tenant_retention_store()
+            .resolve_effective(
+                tenant_id,
+                &self.tenant_retention_policies,
+                self.retention_days,
+                self.archive_after_days,
+            )
+            .retention_days
+    }
+
+    /// Resolve effective archive threshold (days) for a tenant (falling back to `self.archive_after_days`).
+    pub fn effective_archive_after_days(&self, tenant_id: Option<&str>) -> u32 {
+        crate::warehouse::tenant_retention::global_tenant_retention_store()
+            .resolve_effective(
+                tenant_id,
+                &self.tenant_retention_policies,
+                self.retention_days,
+                self.archive_after_days,
+            )
+            .archive_after_days
     }
 }
 

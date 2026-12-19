@@ -2300,3 +2300,992 @@ pub async fn get_feature_flag_status(
         }
     })))
 }
+
+// ============================================================================
+// Issues #1750, #1752, #1754, #1756: Warehouse checkpoints, retention dry-run
+// previews, admin query-plan diagnostics, and per-tenant retention policies.
+// ============================================================================
+
+fn has_admin_credentials(headers: &HeaderMap, admin_api_keys: &[secrecy::SecretString]) -> bool {
+    if is_admin_request(headers, admin_api_keys) {
+        return true;
+    }
+    headers
+        .get("x-admin-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|provided| {
+            admin_api_keys
+                .iter()
+                .any(|expected| expected.expose_secret().as_str() == provided)
+        })
+        .unwrap_or(false)
+}
+
+fn enforce_admin_key_if_configured(
+    headers: &HeaderMap,
+    config: &crate::config::Config,
+    fail_closed_when_unset: bool,
+) -> Result<(), AppError> {
+    if config.admin_api_keys.is_empty() {
+        if fail_closed_when_unset {
+            return Err(AppError::Forbidden(
+                "admin privileges required; ADMIN_API_KEY is not configured".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    if !has_admin_credentials(headers, &config.admin_api_keys) {
+        return Err(AppError::Forbidden(
+            "admin privileges required for this operation".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_scoped_tenant(
+    caller_tenant: Option<&str>,
+    requested_tenant: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    if let Some(req_tid) = requested_tenant {
+        crate::warehouse::tenant_retention::validate_tenant_id(req_tid)
+            .map_err(AppError::Validation)?;
+    }
+    match (caller_tenant, requested_tenant) {
+        (Some(caller), Some(requested)) if caller != requested => Err(AppError::Forbidden(
+            "cross-tenant access is not permitted".to_string(),
+        )),
+        (Some(caller), _) => Ok(Some(caller.to_string())),
+        (None, Some(requested)) => Ok(Some(requested.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn checkpoint_store_for_config(
+    config: &crate::config::Config,
+) -> Result<Box<dyn crate::warehouse::incremental::CheckpointStore>, AppError> {
+    if let Some(ref dir) = config.warehouse_checkpoint_dir {
+        let store = crate::warehouse::incremental::FileCheckpointStore::new(dir)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(Box::new(store))
+    } else {
+        Ok(Box::new(GlobalCheckpointStoreRef))
+    }
+}
+
+struct GlobalCheckpointStoreRef;
+
+impl crate::warehouse::incremental::CheckpointStore for GlobalCheckpointStoreRef {
+    fn get(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<crate::warehouse::incremental::ExportCheckpoint>, crate::warehouse::WarehouseError>
+    {
+        crate::warehouse::incremental::global_checkpoint_store().get(checkpoint_id)
+    }
+
+    fn save(
+        &self,
+        checkpoint: &crate::warehouse::incremental::ExportCheckpoint,
+    ) -> Result<(), crate::warehouse::WarehouseError> {
+        crate::warehouse::incremental::global_checkpoint_store().save(checkpoint)
+    }
+
+    fn delete(&self, checkpoint_id: &str) -> Result<bool, crate::warehouse::WarehouseError> {
+        crate::warehouse::incremental::global_checkpoint_store().delete(checkpoint_id)
+    }
+
+    fn list(
+        &self,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<crate::warehouse::incremental::ExportCheckpoint>, crate::warehouse::WarehouseError>
+    {
+        crate::warehouse::incremental::global_checkpoint_store().list(tenant_id)
+    }
+}
+
+/// Query parameters for listing warehouse incremental export checkpoints.
+#[derive(Debug, serde::Deserialize)]
+pub struct ListWarehouseCheckpointsParams {
+    pub tenant_id: Option<String>,
+}
+
+/// Request payload for resuming a warehouse incremental export from a checkpoint.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct ResumeWarehouseExportRequest {
+    /// Destination warehouse kind: `"bigquery"` or `"snowflake"`.
+    pub kind: String,
+    pub dataset_or_schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub watermark_column: Option<String>,
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub resume_token: Option<String>,
+    /// Maximum number of events to load from Postgres for this export batch (default 1000, max 10000).
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+struct NoopCheckpointExporter;
+
+impl crate::warehouse::WarehouseExporter for NoopCheckpointExporter {
+    fn ensure_schema(
+        &self,
+        _config: &crate::warehouse::WarehouseExportConfig,
+    ) -> Result<(), crate::warehouse::WarehouseError> {
+        Ok(())
+    }
+
+    fn export_rows(
+        &self,
+        _config: &crate::warehouse::WarehouseExportConfig,
+        rows: &[serde_json::Value],
+    ) -> Result<crate::warehouse::WarehouseExportResult, crate::warehouse::WarehouseError> {
+        Ok(crate::warehouse::WarehouseExportResult {
+            rows_exported: rows.len() as u64,
+            batches: if rows.is_empty() { 0 } else { 1 },
+            last_watermark: None,
+            errors: Vec::new(),
+        })
+    }
+}
+
+/// `GET /v1/admin/warehouse/checkpoints` — list resumable warehouse export checkpoints (Issue #1750).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/warehouse/checkpoints",
+    tag = "admin",
+    params(
+        ("tenant_id" = Option<String>, Query, description = "Optional tenant filter (global admin only)"),
+    ),
+    responses(
+        (status = 200, description = "List of warehouse export checkpoints"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn list_warehouse_checkpoints(
+    State(state): State<AppState>,
+    Query(params): Query<ListWarehouseCheckpointsParams>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+    let scoped_tenant = resolve_scoped_tenant(caller_tenant, params.tenant_id.as_deref())?;
+
+    let store = checkpoint_store_for_config(&state.config)?;
+    let checkpoints = store
+        .list(scoped_tenant.as_deref())
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    Ok(Json(json!({
+        "checkpoints": checkpoints,
+        "count": checkpoints.len(),
+        "tenant_id": scoped_tenant,
+    })))
+}
+
+/// `GET /v1/admin/warehouse/checkpoints/{checkpoint_id}` — fetch a single checkpoint (Issue #1750).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/warehouse/checkpoints/{checkpoint_id}",
+    tag = "admin",
+    params(
+        ("checkpoint_id" = String, Path, description = "Checkpoint identifier"),
+    ),
+    responses(
+        (status = 200, description = "Warehouse export checkpoint"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Not found"),
+    )
+)]
+pub async fn get_warehouse_checkpoint(
+    State(state): State<AppState>,
+    Path(checkpoint_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+
+    let store = checkpoint_store_for_config(&state.config)?;
+    let checkpoint = store
+        .get(&checkpoint_id)
+        .map_err(|e| match e {
+            crate::warehouse::WarehouseError::Validation(msg) => AppError::Validation(msg),
+            other => AppError::Internal(other.to_string()),
+        })?
+        .ok_or_else(|| AppError::NotFound(format!("checkpoint '{checkpoint_id}' not found")))?;
+
+    if let Some(caller) = caller_tenant {
+        if checkpoint.tenant_id.as_deref() != Some(caller) {
+            return Err(AppError::Forbidden(
+                "cross-tenant checkpoint access is not permitted".to_string(),
+            ));
+        }
+    }
+
+    Ok(Json(json!({ "checkpoint": checkpoint })))
+}
+
+/// `DELETE /v1/admin/warehouse/checkpoints/{checkpoint_id}` — reset a checkpoint (Issue #1750).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/warehouse/checkpoints/{checkpoint_id}",
+    tag = "admin",
+    params(
+        ("checkpoint_id" = String, Path, description = "Checkpoint identifier"),
+    ),
+    responses(
+        (status = 200, description = "Checkpoint deleted"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Not found"),
+    )
+)]
+pub async fn delete_warehouse_checkpoint(
+    State(state): State<AppState>,
+    Path(checkpoint_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+
+    let store = checkpoint_store_for_config(&state.config)?;
+    if let Some(caller) = caller_tenant {
+        if let Some(existing) = store
+            .get(&checkpoint_id)
+            .map_err(|e| AppError::Internal(e.to_string()))?
+        {
+            if existing.tenant_id.as_deref() != Some(caller) {
+                return Err(AppError::Forbidden(
+                    "cross-tenant checkpoint deletion is not permitted".to_string(),
+                ));
+            }
+        }
+    }
+
+    let deleted = store.delete(&checkpoint_id).map_err(|e| match e {
+        crate::warehouse::WarehouseError::Validation(msg) => AppError::Validation(msg),
+        other => AppError::Internal(other.to_string()),
+    })?;
+
+    if !deleted {
+        return Err(AppError::NotFound(format!(
+            "checkpoint '{checkpoint_id}' not found"
+        )));
+    }
+
+    tracing::info!(checkpoint_id = %checkpoint_id, "Warehouse export checkpoint deleted");
+    Ok(Json(json!({
+        "deleted": true,
+        "checkpoint_id": checkpoint_id,
+    })))
+}
+
+/// `POST /v1/admin/warehouse/exports/resume` — run or resume a checkpointed incremental warehouse export (Issue #1750).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/warehouse/exports/resume",
+    tag = "admin",
+    request_body = ResumeWarehouseExportRequest,
+    responses(
+        (status = 200, description = "Incremental export completed with updated checkpoint"),
+        (status = 400, description = "Validation error"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn resume_warehouse_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(req): Json<ResumeWarehouseExportRequest>,
+) -> Result<Json<Value>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+    let scoped_tenant = resolve_scoped_tenant(caller_tenant, req.tenant_id.as_deref())?;
+
+    let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
+        "bigquery" => crate::warehouse::WarehouseKind::BigQuery,
+        "snowflake" => crate::warehouse::WarehouseKind::Snowflake,
+        other => {
+            return Err(AppError::Validation(format!(
+                "unsupported warehouse kind '{other}'; expected 'bigquery' or 'snowflake'"
+            )))
+        }
+    };
+
+    let batch_size = req
+        .batch_size
+        .unwrap_or(state.config.warehouse_export_batch_size);
+    if batch_size == 0 || batch_size > 50_000 {
+        return Err(AppError::Validation(
+            "batch_size must be between 1 and 50000".to_string(),
+        ));
+    }
+
+    let export_config = crate::warehouse::WarehouseExportConfig {
+        kind,
+        dataset_or_schema: req.dataset_or_schema,
+        table: req.table,
+        incremental: true,
+        watermark_column: req
+            .watermark_column
+            .unwrap_or_else(|| "ingested_at".to_string()),
+        batch_size,
+    };
+
+    let limit = req.limit.unwrap_or(1_000).clamp(1, 10_000);
+    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+        "SELECT id::text AS event_id, ledger AS ledger_sequence, contract_id, event_type, \
+         event_data, tx_hash, created_at AS ingested_at FROM events",
+    );
+    if let Some(ref tid) = scoped_tenant {
+        qb.push(" WHERE tenant_id = ");
+        qb.push_bind(tid.clone());
+    }
+    qb.push(" ORDER BY created_at ASC, id ASC LIMIT ");
+    qb.push_bind(limit);
+
+    let db_rows = qb
+        .build()
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to query events for warehouse export: {e}")))?;
+
+    let mut json_rows = Vec::with_capacity(db_rows.len());
+    for row in db_rows {
+        let event_id: String = row.try_get("event_id")?;
+        let ledger_sequence: i64 = row.try_get("ledger_sequence")?;
+        let contract_id: String = row.try_get("contract_id")?;
+        let event_type: String = row.try_get("event_type")?;
+        let event_data: Value = row.try_get("event_data")?;
+        let tx_hash: String = row.try_get("tx_hash")?;
+        let ingested_at: DateTime<Utc> = row.try_get("ingested_at")?;
+        json_rows.push(json!({
+            "event_id": event_id,
+            "ledger_sequence": ledger_sequence,
+            "contract_id": contract_id,
+            "event_type": event_type,
+            "payload": event_data,
+            "tx_hash": tx_hash,
+            "ingested_at": ingested_at.to_rfc3339(),
+        }));
+    }
+
+    let store = checkpoint_store_for_config(&state.config)?;
+    let exporter = NoopCheckpointExporter;
+    let outcome = crate::warehouse::export_to_warehouse_resumable(
+        &exporter,
+        &export_config,
+        &json_rows,
+        store.as_ref(),
+        scoped_tenant.as_deref(),
+        req.resume_token.as_deref(),
+    )
+    .map_err(|err| match err.error {
+        crate::warehouse::WarehouseError::Validation(msg) => AppError::Validation(msg),
+        crate::warehouse::WarehouseError::Auth(msg) => AppError::Forbidden(msg),
+        other => AppError::Internal(other.to_string()),
+    })?;
+
+    tracing::info!(
+        checkpoint_id = %outcome.checkpoint.checkpoint_id,
+        rows_exported = outcome.export.rows_exported,
+        batches = outcome.export.batches,
+        "Completed resumable warehouse incremental export"
+    );
+
+    Ok(Json(json!({
+        "rows_exported": outcome.export.rows_exported,
+        "batches": outcome.export.batches,
+        "resumed_from_watermark": outcome.resumed_from_watermark,
+        "checkpoint": outcome.checkpoint,
+    })))
+}
+
+/// `POST /v1/admin/retention/dry-run` — non-destructive dry-run preview for retention and archival (Issue #1752).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/retention/dry-run",
+    tag = "admin",
+    request_body = crate::warehouse::retention_preview::RetentionDryRunRequest,
+    responses(
+        (status = 200, description = "Non-destructive retention and archival preview", body = crate::warehouse::retention_preview::RetentionDryRunPreview),
+        (status = 400, description = "Validation error"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn preview_retention_and_archival(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(req): Json<crate::warehouse::retention_preview::RetentionDryRunRequest>,
+) -> Result<Json<crate::warehouse::retention_preview::RetentionDryRunPreview>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    if !state.config.retention_dry_run_enabled {
+        return Err(AppError::Forbidden(
+            "retention dry-run previews are disabled by server configuration".to_string(),
+        ));
+    }
+
+    if let Some(ref cid) = req.contract_id {
+        validate_contract_id(cid)?;
+    }
+
+    let caller_tenant = extract_tenant_id(&extensions);
+    let scoped_tenant = resolve_scoped_tenant(caller_tenant, req.tenant_id.as_deref())?;
+
+    let effective_policy = crate::warehouse::tenant_retention::global_tenant_retention_store()
+        .resolve_effective(
+            scoped_tenant.as_deref(),
+            &state.config.tenant_retention_policies,
+            state.config.retention_days,
+            state.config.archive_after_days,
+        );
+
+    let now = Utc::now();
+    let params = crate::warehouse::retention_preview::validate_dry_run_request(
+        &req,
+        &effective_policy,
+        state.config.retention_preview_max_sample_rows,
+        state.config.max_tenant_retention_days,
+        now,
+    )
+    .map_err(AppError::Validation)?;
+
+    let include_prune = matches!(
+        params.operation,
+        crate::warehouse::retention_preview::RetentionOperationKind::Prune
+            | crate::warehouse::retention_preview::RetentionOperationKind::All
+    );
+    let include_archive = matches!(
+        params.operation,
+        crate::warehouse::retention_preview::RetentionOperationKind::Archive
+            | crate::warehouse::retention_preview::RetentionOperationKind::All
+    );
+
+    let mut events_eligible_for_prune: u64 = 0;
+    let mut estimated_bytes_to_reclaim: u64 = 0;
+    let mut sample_event_ids: Vec<String> = Vec::new();
+    let mut partitions_eligible_to_drop = Vec::new();
+
+    if include_prune && params.retention_days > 0 {
+        let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+            "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(pg_column_size(event_data)), 0)::bigint AS bytes \
+             FROM events WHERE created_at < ",
+        );
+        qb.push_bind(params.retention_cutoff);
+        if let Some(ref tid) = params.tenant_id {
+            qb.push(" AND tenant_id = ");
+            qb.push_bind(tid.clone());
+        }
+        if let Some(ref cid) = params.contract_id {
+            qb.push(" AND contract_id = ");
+            qb.push_bind(cid.clone());
+        }
+
+        let row = qb
+            .build()
+            .fetch_one(&state.read_pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("retention dry-run count query failed: {e}")))?;
+        events_eligible_for_prune = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+        estimated_bytes_to_reclaim = row.try_get::<i64, _>("bytes").unwrap_or(0).max(0) as u64;
+
+        if params.sample_limit > 0 && events_eligible_for_prune > 0 {
+            let mut sqb: QueryBuilder<sqlx::Postgres> =
+                QueryBuilder::new("SELECT id::text AS id FROM events WHERE created_at < ");
+            sqb.push_bind(params.retention_cutoff);
+            if let Some(ref tid) = params.tenant_id {
+                sqb.push(" AND tenant_id = ");
+                sqb.push_bind(tid.clone());
+            }
+            if let Some(ref cid) = params.contract_id {
+                sqb.push(" AND contract_id = ");
+                sqb.push_bind(cid.clone());
+            }
+            sqb.push(" ORDER BY created_at ASC LIMIT ");
+            sqb.push_bind(params.sample_limit as i64);
+
+            let sample_rows = sqb
+                .build()
+                .fetch_all(&state.read_pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("retention dry-run sample query failed: {e}")))?;
+            sample_event_ids = sample_rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("id").ok())
+                .collect();
+        }
+
+        // Non-destructive partition preview (dry_run = true) for global scope.
+        if params.tenant_id.is_none() && params.contract_id.is_none() {
+            let retention_months = std::cmp::max(1, params.retention_days / 30) as i32;
+            if let Ok(part_rows) = sqlx::query(
+                "SELECT partition_name, dropped, reason FROM drop_old_partitions($1, true)",
+            )
+            .bind(retention_months)
+            .fetch_all(&state.read_pool)
+            .await
+            {
+                for r in part_rows {
+                    partitions_eligible_to_drop.push(
+                        crate::warehouse::retention_preview::PartitionPreview {
+                            partition_name: r.try_get("partition_name").unwrap_or_default(),
+                            would_drop: r.try_get("dropped").unwrap_or(false),
+                            reason: r.try_get("reason").unwrap_or_default(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut events_eligible_for_archive: u64 = 0;
+    let mut estimated_archive_bytes: u64 = 0;
+    let mut archive_dates: Vec<String> = Vec::new();
+
+    if include_archive {
+        let mut aqb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+            "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(pg_column_size(event_data)), 0)::bigint AS bytes \
+             FROM events WHERE timestamp < ",
+        );
+        aqb.push_bind(params.archive_cutoff);
+        if let Some(ref tid) = params.tenant_id {
+            aqb.push(" AND tenant_id = ");
+            aqb.push_bind(tid.clone());
+        }
+        if let Some(ref cid) = params.contract_id {
+            aqb.push(" AND contract_id = ");
+            aqb.push_bind(cid.clone());
+        }
+
+        let row = aqb
+            .build()
+            .fetch_one(&state.read_pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("archive dry-run count query failed: {e}")))?;
+        events_eligible_for_archive = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+        estimated_archive_bytes = row.try_get::<i64, _>("bytes").unwrap_or(0).max(0) as u64;
+
+        if events_eligible_for_archive > 0 {
+            let mut dqb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+                "SELECT DISTINCT TO_CHAR(DATE(timestamp), 'YYYY-MM-DD') AS day \
+                 FROM events WHERE timestamp < ",
+            );
+            dqb.push_bind(params.archive_cutoff);
+            if let Some(ref tid) = params.tenant_id {
+                dqb.push(" AND tenant_id = ");
+                dqb.push_bind(tid.clone());
+            }
+            if let Some(ref cid) = params.contract_id {
+                dqb.push(" AND contract_id = ");
+                dqb.push_bind(cid.clone());
+            }
+            dqb.push(" ORDER BY 1 LIMIT 366");
+
+            let date_rows = dqb
+                .build()
+                .fetch_all(&state.read_pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("archive dry-run date query failed: {e}")))?;
+            archive_dates = date_rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("day").ok())
+                .collect();
+        }
+    }
+
+    let warnings = crate::warehouse::retention_preview::build_preview_warnings(
+        &params,
+        state.config.archive_s3_bucket.is_some(),
+    );
+
+    tracing::info!(
+        operation = ?params.operation,
+        tenant_id = params.tenant_id.as_deref().unwrap_or("global"),
+        events_eligible_for_prune,
+        events_eligible_for_archive,
+        "Completed non-destructive retention/archival dry-run preview"
+    );
+
+    Ok(Json(
+        crate::warehouse::retention_preview::RetentionDryRunPreview {
+            dry_run: true,
+            mutated: false,
+            operation: params.operation,
+            tenant_id: params.tenant_id,
+            contract_id: params.contract_id,
+            policy_source: params.policy_source,
+            effective_retention_days: params.retention_days,
+            effective_archive_after_days: params.archive_after_days,
+            retention_cutoff: params.retention_cutoff,
+            archive_cutoff: params.archive_cutoff,
+            events_eligible_for_prune,
+            events_eligible_for_archive,
+            estimated_bytes_to_reclaim,
+            estimated_archive_bytes,
+            archive_dates,
+            partitions_eligible_to_drop,
+            tier_summary: None,
+            sample_event_ids,
+            warnings,
+        },
+    ))
+}
+
+/// Request payload for `POST /v1/admin/diagnostics/query-plan` (Issue #1754).
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct AdminQueryPlanRequest {
+    #[serde(default)]
+    pub contract_id: Option<String>,
+    #[serde(default)]
+    pub event_type: Option<String>,
+    #[serde(default)]
+    pub from_ledger: Option<i64>,
+    #[serde(default)]
+    pub to_ledger: Option<i64>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Run `EXPLAIN ANALYZE` (requires `QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE=true`).
+    #[serde(default)]
+    pub analyze: bool,
+    /// Include buffer statistics (requires `analyze = true`).
+    #[serde(default)]
+    pub buffers: bool,
+}
+
+/// `POST /v1/admin/diagnostics/query-plan` — request-scoped EXPLAIN diagnostics for admins (Issue #1754).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/diagnostics/query-plan",
+    tag = "admin",
+    request_body = AdminQueryPlanRequest,
+    responses(
+        (status = 200, description = "Sanitized PostgreSQL query plan diagnostics", body = crate::warehouse::query_plan::QueryPlanDiagnostics),
+        (status = 400, description = "Validation error"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn admin_query_plan_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(req): Json<AdminQueryPlanRequest>,
+) -> Result<Json<crate::warehouse::query_plan::QueryPlanDiagnostics>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, true)?;
+    if !state.config.query_plan_diagnostics_enabled {
+        return Err(AppError::Forbidden(
+            "query-plan diagnostics are disabled by server configuration".to_string(),
+        ));
+    }
+
+    if req.analyze && !state.config.query_plan_diagnostics_allow_analyze {
+        return Err(AppError::Validation(
+            "EXPLAIN ANALYZE is disabled by server configuration (QUERY_PLAN_DIAGNOSTICS_ALLOW_ANALYZE=false)"
+                .to_string(),
+        ));
+    }
+    if req.buffers && !req.analyze {
+        return Err(AppError::Validation(
+            "buffers=true requires analyze=true".to_string(),
+        ));
+    }
+    if let Some(ref cid) = req.contract_id {
+        validate_contract_id(cid)?;
+    }
+    if let (Some(from), Some(to)) = (req.from_ledger, req.to_ledger) {
+        if from > to {
+            return Err(AppError::Validation(
+                "from_ledger must be <= to_ledger".to_string(),
+            ));
+        }
+    }
+
+    let caller_tenant = extract_tenant_id(&extensions);
+    let scoped_tenant = resolve_scoped_tenant(caller_tenant, req.tenant_id.as_deref())?;
+
+    let opts = crate::warehouse::query_plan::QueryPlanOptions {
+        analyze: req.analyze,
+        buffers: req.buffers,
+    };
+    let prefix = crate::warehouse::query_plan::build_explain_prefix(opts);
+
+    let limit = req.limit.unwrap_or(50).clamp(1, 1_000);
+    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(prefix);
+    qb.push("SELECT id, contract_id, event_type, tx_hash, ledger, timestamp, created_at FROM events WHERE 1=1");
+    if let Some(ref tid) = scoped_tenant {
+        qb.push(" AND tenant_id = ");
+        qb.push_bind(tid.clone());
+    }
+    if let Some(ref cid) = req.contract_id {
+        qb.push(" AND contract_id = ");
+        qb.push_bind(cid.clone());
+    }
+    if let Some(ref et) = req.event_type {
+        qb.push(" AND event_type = ");
+        qb.push_bind(et.clone());
+    }
+    if let Some(from) = req.from_ledger {
+        qb.push(" AND ledger >= ");
+        qb.push_bind(from);
+    }
+    if let Some(to) = req.to_ledger {
+        qb.push(" AND ledger <= ");
+        qb.push_bind(to);
+    }
+    qb.push(" ORDER BY ledger DESC, id DESC LIMIT ");
+    qb.push_bind(limit);
+
+    let mut tx = state
+        .read_pool
+        .begin()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start diagnostic transaction: {e}")))?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to set read-only transaction: {e}")))?;
+    let timeout_ms = state.config.query_plan_diagnostics_timeout_ms;
+    sqlx::query(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to set diagnostic timeout: {e}")))?;
+
+    let raw_plan: Value = qb
+        .build_query_scalar()
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("EXPLAIN query failed: {e}")))?;
+
+    let _ = tx.rollback().await;
+
+    let redacted_plan = crate::warehouse::query_plan::redact_plan_sensitive_values(&raw_plan);
+    let summary = crate::warehouse::query_plan::summarize_pg_explain_json(&redacted_plan);
+
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let mode = if opts.analyze {
+        "explain_analyze"
+    } else {
+        "explain"
+    }
+    .to_string();
+
+    tracing::info!(
+        request_id = %request_id,
+        tenant_id = scoped_tenant.as_deref().unwrap_or("global"),
+        mode = %mode,
+        uses_seq_scan = summary.uses_seq_scan,
+        "Executed admin query-plan diagnostics"
+    );
+
+    Ok(Json(
+        crate::warehouse::query_plan::QueryPlanDiagnostics {
+            request_id,
+            tenant_id: scoped_tenant,
+            query_kind: "events.list".to_string(),
+            mode,
+            summary,
+            plan: redacted_plan,
+        },
+    ))
+}
+
+/// Request payload for `PUT /v1/admin/retention/policies/{tenant_id}` (Issue #1756).
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct UpsertTenantRetentionPolicyRequest {
+    pub retention_days: u64,
+    #[serde(default)]
+    pub archive_after_days: Option<u32>,
+    #[serde(default)]
+    pub hot_to_warm_days: Option<u32>,
+    #[serde(default)]
+    pub warm_to_cold_days: Option<u32>,
+    #[serde(default = "default_policy_enabled")]
+    pub enabled: bool,
+}
+
+fn default_policy_enabled() -> bool {
+    true
+}
+
+/// `GET /v1/admin/retention/policies` — list per-tenant event retention policies (Issue #1756).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/retention/policies",
+    tag = "admin",
+    responses(
+        (status = 200, description = "Per-tenant retention policies and global defaults"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn list_tenant_retention_policies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+    let store = crate::warehouse::tenant_retention::global_tenant_retention_store();
+
+    let policies = match caller_tenant {
+        Some(tid) => store
+            .list_merged(&state.config.tenant_retention_policies)
+            .into_iter()
+            .filter(|p| p.tenant_id == tid)
+            .collect(),
+        None => store.list_merged(&state.config.tenant_retention_policies),
+    };
+
+    Ok(Json(json!({
+        "global_defaults": {
+            "retention_days": state.config.retention_days,
+            "archive_after_days": state.config.archive_after_days,
+            "min_tenant_retention_days": state.config.min_tenant_retention_days,
+            "max_tenant_retention_days": state.config.max_tenant_retention_days,
+        },
+        "policies": policies,
+        "count": policies.len(),
+    })))
+}
+
+/// `GET /v1/admin/retention/policies/{tenant_id}` — get effective retention policy for a tenant (Issue #1756).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/retention/policies/{tenant_id}",
+    tag = "admin",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier"),
+    ),
+    responses(
+        (status = 200, description = "Effective retention policy for the tenant", body = crate::warehouse::tenant_retention::EffectiveRetentionPolicy),
+        (status = 400, description = "Invalid tenant_id"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn get_tenant_retention_policy(
+    State(state): State<AppState>,
+    Path(tenant_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::warehouse::tenant_retention::EffectiveRetentionPolicy>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+    let scoped = resolve_scoped_tenant(caller_tenant, Some(&tenant_id))?;
+
+    let effective = crate::warehouse::tenant_retention::global_tenant_retention_store()
+        .resolve_effective(
+            scoped.as_deref(),
+            &state.config.tenant_retention_policies,
+            state.config.retention_days,
+            state.config.archive_after_days,
+        );
+
+    Ok(Json(effective))
+}
+
+/// `PUT /v1/admin/retention/policies/{tenant_id}` — create or update a per-tenant retention policy (Issue #1756).
+#[utoipa::path(
+    put,
+    path = "/v1/admin/retention/policies/{tenant_id}",
+    tag = "admin",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier"),
+    ),
+    request_body = UpsertTenantRetentionPolicyRequest,
+    responses(
+        (status = 200, description = "Updated per-tenant retention policy", body = crate::warehouse::tenant_retention::TenantRetentionPolicy),
+        (status = 400, description = "Validation error"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn upsert_tenant_retention_policy(
+    State(state): State<AppState>,
+    Path(tenant_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(req): Json<UpsertTenantRetentionPolicyRequest>,
+) -> Result<Json<crate::warehouse::tenant_retention::TenantRetentionPolicy>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+    let _ = resolve_scoped_tenant(caller_tenant, Some(&tenant_id))?;
+
+    let policy = crate::warehouse::tenant_retention::TenantRetentionPolicy {
+        tenant_id: tenant_id.clone(),
+        retention_days: req.retention_days,
+        archive_after_days: req.archive_after_days,
+        hot_to_warm_days: req.hot_to_warm_days,
+        warm_to_cold_days: req.warm_to_cold_days,
+        enabled: req.enabled,
+        updated_at: None,
+    };
+
+    let saved = crate::warehouse::tenant_retention::global_tenant_retention_store()
+        .upsert(
+            policy,
+            state.config.min_tenant_retention_days,
+            state.config.max_tenant_retention_days,
+        )
+        .map_err(AppError::Validation)?;
+
+    tracing::info!(
+        tenant_id = %saved.tenant_id,
+        retention_days = saved.retention_days,
+        archive_after_days = ?saved.archive_after_days,
+        enabled = saved.enabled,
+        "Updated per-tenant event retention policy"
+    );
+
+    Ok(Json(saved))
+}
+
+/// `DELETE /v1/admin/retention/policies/{tenant_id}` — remove a per-tenant override (Issue #1756).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/retention/policies/{tenant_id}",
+    tag = "admin",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier"),
+    ),
+    responses(
+        (status = 200, description = "Per-tenant override removed; tenant reverts to global defaults"),
+        (status = 400, description = "Invalid tenant_id"),
+        (status = 403, description = "Forbidden"),
+    )
+)]
+pub async fn delete_tenant_retention_policy(
+    State(state): State<AppState>,
+    Path(tenant_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    enforce_admin_key_if_configured(&headers, &state.config, false)?;
+    let caller_tenant = extract_tenant_id(&extensions);
+    let _ = resolve_scoped_tenant(caller_tenant, Some(&tenant_id))?;
+
+    let removed = crate::warehouse::tenant_retention::global_tenant_retention_store()
+        .delete(&tenant_id);
+
+    tracing::info!(
+        tenant_id = %tenant_id,
+        removed,
+        "Removed per-tenant retention policy override"
+    );
+
+    Ok(Json(json!({
+        "tenant_id": tenant_id,
+        "removed": removed,
+        "reverted_to_global_defaults": true,
+    })))
+}

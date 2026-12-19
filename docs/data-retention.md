@@ -365,3 +365,33 @@ Possible causes:
 - Pruning job is crashing (check logs).
 - VACUUM is not keeping up with the deletions (see [pool-optimization.md](pool-optimization.md)).
 - Non-events tables (webhooks, subscriptions, delivery_logs) are accumulating data.
+
+## Dry-Run Previews for Retention & Archival
+
+Operators can preview the exact impact of retention pruning and archival before executing destructive operations:
+
+- `POST /v1/admin/retention/dry-run` — returns counts of events eligible for pruning and archival, estimated bytes to reclaim, distinct archive dates, partition drop candidates (via `drop_old_partitions(..., true)`), bounded sample event IDs, and operator warnings. Always returns `dry_run: true, mutated: false` and performs zero database or S3 writes.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RETENTION_DRY_RUN_ENABLED` | `true` | Enable/disable `POST /v1/admin/retention/dry-run` |
+| `RETENTION_PREVIEW_MAX_SAMPLE_ROWS` | `100` | Maximum sample event IDs returned in dry-run previews (`1..=1000`) |
+
+## Per-Tenant Event Retention Policies
+
+Tenants without an override continue using global `RETENTION_DAYS` and `ARCHIVE_AFTER_DAYS`. Operators can configure per-tenant overrides via environment variables or the admin API:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TENANT_RETENTION_POLICIES` | _(unset)_ | JSON object (`{"tenant-a":{"retention_days":30,"archive_after_days":7}}`) or CSV (`tenant-a=30,tenant-b=180`) |
+| `MIN_TENANT_RETENTION_DAYS` | `1` | Minimum non-zero retention window (days) allowed for tenant overrides |
+| `MAX_TENANT_RETENTION_DAYS` | `3650` | Maximum retention window (days) allowed for tenant overrides |
+
+### Admin Policy Endpoints
+
+All endpoints enforce strict tenant isolation (tenant-scoped callers cannot read or modify another tenant's policy):
+
+- `GET /v1/admin/retention/policies` — list configured policies and global defaults.
+- `GET /v1/admin/retention/policies/{tenant_id}` — inspect effective retention policy for a tenant (`tenant_override` or `global_default`).
+- `PUT /v1/admin/retention/policies/{tenant_id}` — create or update a tenant's retention policy.
+- `DELETE /v1/admin/retention/policies/{tenant_id}` — delete a tenant override and revert to global defaults.

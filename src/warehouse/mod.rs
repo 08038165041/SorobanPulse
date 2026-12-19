@@ -9,11 +9,16 @@ pub mod snowflake;
 pub mod schema_mapping;
 pub mod incremental;
 pub mod transform;
+pub mod retention_preview;
+pub mod query_plan;
+pub mod tenant_retention;
 
 use std::fmt;
+use serde::{Deserialize, Serialize};
 
 /// Supported destination warehouses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WarehouseKind {
     BigQuery,
     Snowflake,
@@ -29,7 +34,7 @@ impl fmt::Display for WarehouseKind {
 }
 
 /// Configuration shared by all warehouse exporters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarehouseExportConfig {
     pub kind: WarehouseKind,
     pub dataset_or_schema: String,
@@ -56,7 +61,7 @@ impl Default for WarehouseExportConfig {
 }
 
 /// Result of a single warehouse export run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WarehouseExportResult {
     pub rows_exported: u64,
     pub batches: u32,
@@ -85,6 +90,8 @@ pub enum WarehouseError {
     Schema(String),
     Network(String),
     Serialization(String),
+    Validation(String),
+    Checkpoint(String),
 }
 
 impl fmt::Display for WarehouseError {
@@ -94,6 +101,8 @@ impl fmt::Display for WarehouseError {
             WarehouseError::Schema(m) => write!(f, "warehouse schema error: {m}"),
             WarehouseError::Network(m) => write!(f, "warehouse network error: {m}"),
             WarehouseError::Serialization(m) => write!(f, "warehouse serialization error: {m}"),
+            WarehouseError::Validation(m) => write!(f, "warehouse validation error: {m}"),
+            WarehouseError::Checkpoint(m) => write!(f, "warehouse checkpoint error: {m}"),
         }
     }
 }
@@ -116,4 +125,34 @@ pub fn export_to_warehouse(
     } else {
         exporter.export_rows(config, &transformed)
     }
+}
+
+/// Resumable, tenant-isolated warehouse export entry point (Issue #1750).
+///
+/// Applies default transforms and delegates to `incremental::export_incremental_resumable`,
+/// committing checkpoints after every batch.
+pub fn export_to_warehouse_resumable(
+    exporter: &dyn WarehouseExporter,
+    config: &WarehouseExportConfig,
+    rows: &[serde_json::Value],
+    store: &dyn incremental::CheckpointStore,
+    tenant_id: Option<&str>,
+    resume_token: Option<&str>,
+) -> Result<incremental::ResumableExportResult, incremental::ResumableExportError> {
+    if let Err(error) = exporter.ensure_schema(config) {
+        return Err(incremental::ResumableExportError {
+            error,
+            checkpoint: None,
+        });
+    }
+
+    let transformed = transform::apply_default_transforms(rows);
+    incremental::export_incremental_resumable(
+        exporter,
+        config,
+        &transformed,
+        store,
+        tenant_id,
+        resume_token,
+    )
 }
