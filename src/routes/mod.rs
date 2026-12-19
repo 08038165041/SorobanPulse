@@ -510,6 +510,10 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/contracts", get(handlers::get_contracts))
         .route("/contracts/search", get(handlers::get_contracts_search))
         .route("/contracts/exists", get(handlers::check_contract_exists))
+        .route(
+            "/contracts/simulation-fixtures",
+            get(handlers::get_contract_simulation_fixtures),
+        )
         .route("/config", get(handlers::get_config))
         .route("/rate-limit/status", get(handlers::get_rate_limit_status))
         .route("/admin/config/reload", axum::routing::post(handlers::reload_config))

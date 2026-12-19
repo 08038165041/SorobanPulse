@@ -2056,6 +2056,9 @@ pub async fn update_adaptive_pool_config(
     State(state): State<AppState>,
     Json(new_config): Json<crate::db_pool::adaptive::AdaptivePoolConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(e) = new_config.validate() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
+    }
     state.adaptive_pool.apply_config(new_config).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;

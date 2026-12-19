@@ -221,3 +221,12 @@ The event schema is tied to the Soroban protocol version. Breaking changes are a
 `next_cursor`) and `limit`. Amounts are decimal strings. Unknown events are not
 decoded and remain unchanged in `events`. `POST /v1/admin/token-transfers/backfill`
 decodes already-indexed events.
+
+## Schema Compatibility Validation
+
+When registering or updating a contract event JSON Schema via `POST /v1/admin/contracts/{contract_id}/schema`, SorobanPulse validates Draft-7 syntax and checks compatibility against any previously registered schema before accepting the update.
+
+- Optional request field `compatibility_mode`: `"backward"` (default), `"forward"`, `"full"`, or `"none"`.
+- Breaking changes (for example, changing a field's type or adding a new required field under `"backward"` mode) are rejected with `400 Bad Request` along with breaking-change details and migration guidance.
+- First-time schema registration succeeds whenever the candidate is a valid Draft-7 JSON Schema object.
+- Successful responses include a `compatibility` report alongside `status`, `message`, `contract_id`, and `version`.
