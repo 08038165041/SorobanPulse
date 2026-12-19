@@ -311,10 +311,11 @@ pub async fn stream_events_by_contract(
     tag = "events",
     params(
         ("contract_ids" = String, Query, description = "Comma-separated list of contract IDs to subscribe to"),
+        ("fields" = Option<String>, Query, description = "Comma-separated list of event fields to include in each streamed event"),
     ),
     responses(
         (status = 200, description = "SSE stream of events from the specified contracts (text/event-stream)"),
-        (status = 400, description = "Invalid or empty contract_ids", body = ErrorResponse),
+        (status = 400, description = "Invalid or empty contract_ids or invalid fields projection", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 429, description = "Too many requests", body = ErrorResponse),
         (status = 503, description = "Too many SSE connections", body = ErrorResponse),
@@ -330,6 +331,17 @@ pub async fn stream_events_multi(
     let tenant_id = extract_tenant_id(&extensions).map(|s| s.to_owned());
     let client_ip = extract_client_ip(&headers);
     let event_type_filter = params.event_type;
+    let field_columns = resolve_stream_projection(
+        params.fields.as_deref(),
+        state.config.stream_default_fields.as_deref(),
+        state.config.stream_max_projection_fields,
+    )
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string(), "code": "VALIDATION_ERROR" })),
+        )
+    })?;
     let raw = params.contract_ids.unwrap_or_default();
     if raw.trim().is_empty() {
         return Err(AppError::validation("contract_ids must not be empty"));
@@ -427,6 +439,11 @@ pub async fn stream_events_multi(
                     if let Some(et) = event_type_filter {
                         if ev.event_type != et.to_string() { return false; }
                     }
+                    if let Some(ref tenant) = tenant_id {
+                        if ev.tenant_id.as_deref() != Some(tenant.as_str()) {
+                            return false;
+                        }
+                    }
                     true
                 })
                 .take(state.config.sse_replay_limit as usize)
@@ -484,19 +501,33 @@ pub async fn stream_events_multi(
     let enc_key = state.encryption_key;
     let enc_key_old = state.encryption_key_old;
 
+    let field_columns_ring_multi = field_columns.clone();
     let replay_stream = futures::stream::iter(ring_replay_multi.into_iter().map(move |ev| {
         let eid = ev.id.map(|u| u.to_string())
             .unwrap_or_else(|| format!("{}-{}", ev.tx_hash, ev.ledger));
-        let data = serde_json::to_string(&ev).unwrap_or_default();
+        let data = match &field_columns_ring_multi {
+            Some(cols) => serde_json::to_string(&project_soroban_event(&ev, cols)).unwrap_or_default(),
+            None => serde_json::to_string(&ev).unwrap_or_default(),
+        };
         Ok(Event::default()
             .id(eid)
             .retry(Duration::from_millis(keepalive_ms))
             .data(data))
     }));
 
+    let field_columns_db_multi = field_columns.clone();
     let db_replay_stream_multi = futures::stream::iter(db_replay_multi.into_iter().filter_map(move |mut ev| {
         ev.event_data = decrypt_event_data(&ev.event_data, enc_key.as_ref(), enc_key_old.as_ref());
-        let data = serde_json::to_string(&ev).unwrap_or_default();
+        let data = match &field_columns_db_multi {
+            Some(cols) => serde_json::to_string(&filter_fields(
+                &ev,
+                cols,
+                enc_key.as_ref(),
+                enc_key_old.as_ref(),
+            ))
+            .unwrap_or_default(),
+            None => serde_json::to_string(&ev).unwrap_or_default(),
+        };
         Some(Ok(Event::default()
             .id(ev.id.to_string())
             .retry(Duration::from_millis(keepalive_ms))
@@ -513,8 +544,8 @@ pub async fn stream_events_multi(
     };
 
     let live_stream = futures::stream::unfold(
-        (rx, ids, keepalive_ms, tenant_id, event_type_filter, false, max_lag, connection_id.clone()),
-        move |(mut rx, filter_ids, ka, tid, et_filter, closed, max_lag, conn_id)| async move {
+        (rx, ids, keepalive_ms, field_columns, tenant_id, event_type_filter, false, max_lag, connection_id.clone()),
+        move |(mut rx, filter_ids, ka, cols, tid, et_filter, closed, max_lag, conn_id)| async move {
             if closed {
                 return None;
             }
@@ -539,14 +570,17 @@ pub async fn stream_events_multi(
                                     continue;
                                 }
                             }
-                            let data = serde_json::to_string(&event).unwrap_or_default();
+                            let data = match &cols {
+                                Some(projected) => serde_json::to_string(&project_soroban_event(&event, projected)).unwrap_or_default(),
+                                None => serde_json::to_string(&event).unwrap_or_default(),
+                            };
                             let eid = event.id.map(|u| u.to_string())
                                 .unwrap_or_else(|| format!("{}-{}", event.tx_hash, event.ledger));
                             let sse = Event::default()
                                 .id(eid)
                                 .retry(Duration::from_millis(ka))
                                 .data(data);
-                            return Some((Ok(sse), (rx, filter_ids, ka, tid, et_filter, false, max_lag, conn_id)));
+                            return Some((Ok(sse), (rx, filter_ids, ka, cols, tid, et_filter, false, max_lag, conn_id)));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             // #451: Send lag notification
@@ -554,19 +588,19 @@ pub async fn stream_events_multi(
                             let lag_data = serde_json::json!({ "missed": n, "last_event_id": null });
                             let lag_event = Event::default().event("lag").data(lag_data.to_string());
                             if max_lag > 0 && n >= max_lag {
-                                return Some((Ok(lag_event), (rx, filter_ids, ka, tid, et_filter, true, max_lag, conn_id)));
+                                return Some((Ok(lag_event), (rx, filter_ids, ka, cols, tid, et_filter, true, max_lag, conn_id)));
                             }
-                            return Some((Ok(lag_event), (rx, filter_ids, ka, tid, et_filter, false, max_lag, conn_id)));
+                            return Some((Ok(lag_event), (rx, filter_ids, ka, cols, tid, et_filter, false, max_lag, conn_id)));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             let close_event = Event::default().event("close").data("stream closed");
-                            return Some((Ok(close_event), (rx, filter_ids, ka, tid, et_filter, true, max_lag, conn_id)));
+                            return Some((Ok(close_event), (rx, filter_ids, ka, cols, tid, et_filter, true, max_lag, conn_id)));
                         }
                     },
                     _ = interval.tick() => {
                         let ts = chrono::Utc::now().to_rfc3339();
                         let ping = Event::default().event("ping").data(ts);
-                        return Some((Ok(ping), (rx, filter_ids, ka, tid, et_filter, false, max_lag, conn_id)));
+                        return Some((Ok(ping), (rx, filter_ids, ka, cols, tid, et_filter, false, max_lag, conn_id)));
                     }
                 }
             }
@@ -737,24 +771,23 @@ pub(super) async fn stream_events_internal(
         })?;
     }
 
-    // Resolve field projection
-    let field_columns: Option<Vec<&'static str>> = fields.as_deref().and_then(|f| {
-        let trimmed = f.trim();
-        if trimmed.is_empty() {
-            return None;
+    // Resolve and validate field projection (Issue #1767) before streaming.
+    let field_columns = resolve_stream_projection(
+        fields.as_deref(),
+        state.config.stream_default_fields.as_deref(),
+        state.config.stream_max_projection_fields,
+    )
+    .map_err(|e| {
+        if max_per_ip > 0 {
+            let mut entry = sse_connections_per_ip.entry(client_ip.clone()).or_insert(0);
+            if *entry > 0 { *entry -= 1; }
         }
-        let cols: Vec<&'static str> = trimmed
-            .split(',')
-            .map(|s| s.trim())
-            .filter_map(|s| {
-                PaginationParams::ALLOWED_FIELDS
-                    .iter()
-                    .find(|&&a| a == s)
-                    .copied()
-            })
-            .collect();
-        if cols.is_empty() { None } else { Some(cols) }
-    });
+        state.sse_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string(), "code": "VALIDATION_ERROR" })),
+        )
+    })?;
 
     // Replay missed events if the client sends Last-Event-ID.
     // Strategy: check the in-memory ring buffer first (O(n), no DB round-trip).
@@ -779,6 +812,11 @@ pub(super) async fn stream_events_internal(
                         }
                         if let Some(et) = event_type_filter {
                             if ev.event_type != et.to_string() {
+                                return false;
+                            }
+                        }
+                        if let Some(ref tenant) = tenant_id {
+                            if ev.tenant_id.as_deref() != Some(tenant.as_str()) {
                                 return false;
                             }
                         }
@@ -843,10 +881,14 @@ pub(super) async fn stream_events_internal(
     let connection_id = Uuid::new_v4().to_string();
 
     // Ring-buffer replay stream: SorobanEvent items already filtered above.
+    let field_columns_ring = field_columns.clone();
     let ring_replay_stream = stream::iter(ring_replay.into_iter().map(move |ev| {
         let id_str = ev.id.map(|u| u.to_string())
             .unwrap_or_else(|| format!("{}-{}", ev.tx_hash, ev.ledger));
-        let data = serde_json::to_string(&ev).unwrap_or_default();
+        let data = match &field_columns_ring {
+            Some(cols) => serde_json::to_string(&project_soroban_event(&ev, cols)).unwrap_or_default(),
+            None => serde_json::to_string(&ev).unwrap_or_default(),
+        };
         Ok(Event::default()
             .id(id_str)
             .retry(Duration::from_millis(keepalive_ms))
@@ -925,7 +967,10 @@ pub(super) async fn stream_events_internal(
                                     continue;
                                 }
                             }
-                            let data = serde_json::to_string(&event).unwrap_or_default();
+                            let data = match &cols {
+                                Some(projected) => serde_json::to_string(&project_soroban_event(&event, projected)).unwrap_or_default(),
+                                None => serde_json::to_string(&event).unwrap_or_default(),
+                            };
                             let eid = event.id.map(|u| u.to_string())
                                 .unwrap_or_else(|| format!("{}-{}", event.tx_hash, event.ledger));
                             let sse = Event::default()
@@ -3914,14 +3959,20 @@ pub async fn ws_stream_events(
     if let Some(ref cid) = params.contract_id {
         validate_contract_id(cid)?;
     }
-    
+
+    let field_columns = resolve_stream_projection(
+        params.fields.as_deref(),
+        state.config.stream_default_fields.as_deref(),
+        state.config.stream_max_projection_fields,
+    )?;
+
     let contract_id = params.contract_id.clone();
     let event_tx = state.event_tx.clone();
     let keepalive_ms = state.sse_keepalive_interval_ms;
     let ws_connections = state.sse_connections.clone();
-    
+
     Ok(ws.on_upgrade(move |socket| {
-        handle_ws_connection(socket, contract_id, event_tx, keepalive_ms, ws_connections)
+        handle_ws_connection(socket, contract_id, field_columns, event_tx, keepalive_ms, ws_connections)
     }))
 }
 
@@ -5634,9 +5685,160 @@ pub(super) fn parse_relative_duration(expr: &str) -> Result<chrono::Duration, Ap
     }
 }
 
+/// Maximum byte length accepted for an untrusted `fields` query parameter on
+/// streaming endpoints (Issue #1767).
+const MAX_STREAM_FIELDS_PARAM_LEN: usize = 1024;
+
+/// Resolve and validate an event field projection for streaming responses (Issue #1767).
+///
+/// * If `requested` is `Some` and non-empty, every comma-separated field name is
+///   validated against [`PaginationParams::ALLOWED_FIELDS`] and
+///   [`PaginationParams::validate_column_name`]. Empty segments, unknown fields,
+///   oversized inputs, and requests exceeding `max_fields` are rejected with a
+///   `400` validation error without echoing untrusted values.
+/// * If `requested` is `None` or whitespace-only, `default_fields` (from
+///   `STREAM_DEFAULT_FIELDS`) is used when configured; otherwise `Ok(None)` is
+///   returned so the full event payload is emitted (existing behavior).
+pub fn resolve_stream_projection(
+    requested: Option<&str>,
+    default_fields: Option<&[String]>,
+    max_fields: usize,
+) -> Result<Option<Vec<&'static str>>, AppError> {
+    let max_fields = max_fields.clamp(1, PaginationParams::ALLOWED_FIELDS.len());
+
+    if let Some(raw) = requested {
+        if raw.len() > MAX_STREAM_FIELDS_PARAM_LEN {
+            return Err(AppError::Validation(
+                "fields parameter exceeds maximum length".to_string(),
+            ));
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let mut cols: Vec<&'static str> = Vec::new();
+            for part in trimmed.split(',') {
+                let candidate = part.trim();
+                if candidate.is_empty() {
+                    return Err(AppError::Validation(
+                        "fields must not contain empty entries".to_string(),
+                    ));
+                }
+                if !PaginationParams::validate_column_name(candidate) {
+                    return Err(AppError::Validation(format!(
+                        "invalid field in projection; allowed fields: {}",
+                        PaginationParams::ALLOWED_FIELDS.join(", ")
+                    )));
+                }
+                let static_col = PaginationParams::ALLOWED_FIELDS
+                    .iter()
+                    .find(|&&a| a == candidate)
+                    .copied()
+                    .ok_or_else(|| {
+                        AppError::Validation(format!(
+                            "invalid field in projection; allowed fields: {}",
+                            PaginationParams::ALLOWED_FIELDS.join(", ")
+                        ))
+                    })?;
+                if !cols.contains(&static_col) {
+                    cols.push(static_col);
+                }
+            }
+            if cols.len() > max_fields {
+                return Err(AppError::Validation(format!(
+                    "too many fields in projection (max {max_fields})"
+                )));
+            }
+            return Ok(Some(cols));
+        }
+    }
+
+    if let Some(defaults) = default_fields {
+        let mut cols: Vec<&'static str> = Vec::new();
+        for f in defaults {
+            if let Some(&static_col) = PaginationParams::ALLOWED_FIELDS
+                .iter()
+                .find(|&&a| a == f.as_str())
+            {
+                if !cols.contains(&static_col) && cols.len() < max_fields {
+                    cols.push(static_col);
+                }
+            }
+        }
+        if !cols.is_empty() {
+            return Ok(Some(cols));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Project a live [`models::SorobanEvent`] to only the requested allowlisted fields (Issue #1767).
+///
+/// Internal fields such as `tenant_id` are never emitted.
+pub fn project_soroban_event(event: &models::SorobanEvent, columns: &[&str]) -> Value {
+    let mut map = serde_json::Map::new();
+    for &col in columns {
+        match col {
+            "id" => {
+                if let Some(id) = event.id {
+                    map.insert("id".to_string(), json!(id));
+                } else {
+                    map.insert("id".to_string(), Value::Null);
+                }
+            }
+            "contract_id" => {
+                map.insert("contract_id".to_string(), json!(event.contract_id));
+            }
+            "event_type" => {
+                map.insert("event_type".to_string(), json!(event.event_type));
+            }
+            "tx_hash" => {
+                map.insert("tx_hash".to_string(), json!(event.tx_hash));
+            }
+            "ledger" => {
+                map.insert("ledger".to_string(), json!(event.ledger));
+            }
+            "timestamp" => {
+                map.insert("timestamp".to_string(), json!(event.ledger_closed_at));
+            }
+            "event_data" => {
+                map.insert(
+                    "event_data".to_string(),
+                    json!({
+                        "topic": event.topic,
+                        "value": event.value,
+                    }),
+                );
+            }
+            "ledger_hash" => {
+                map.insert("ledger_hash".to_string(), json!(event.ledger_hash));
+            }
+            "in_successful_call" => {
+                map.insert(
+                    "in_successful_call".to_string(),
+                    json!(event.in_successful_call),
+                );
+            }
+            "created_at" => {
+                map.insert("created_at".to_string(), json!(event.ledger_closed_at));
+            }
+            "event_data_normalized"
+            | "event_data_decoded"
+            | "schema_version"
+            | "anonymized"
+            | "asset_code"
+            | "asset_issuer" => {
+                map.insert(col.to_string(), Value::Null);
+            }
+            _ => {}
+        }
+    }
+    Value::Object(map)
+}
+
 pub(super) async fn handle_ws_connection(
     socket: axum::extract::ws::WebSocket,
     contract_id: Option<String>,
+    field_columns: Option<Vec<&'static str>>,
     event_tx: tokio::sync::broadcast::Sender<models::SorobanEvent>,
     keepalive_ms: u64,
     ws_connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -5672,7 +5874,11 @@ pub(super) async fn handle_ws_connection(
                                 continue;
                             }
                         }
-                        if let Ok(json) = serde_json::to_string(&event) {
+                        let serialized = match &field_columns {
+                            Some(cols) => serde_json::to_string(&project_soroban_event(&event, cols)),
+                            None => serde_json::to_string(&event),
+                        };
+                        if let Ok(json) = serialized {
                             if sender.send(Message::Text(json)).await.is_err() {
                                 break;
                             }
@@ -6002,6 +6208,73 @@ mod aggregation_overflow_and_timezone_tests {
         let local = offset.with_ymd_and_hms(2024, 1, 1, 0, 30, 0).unwrap();
         let utc = local.with_timezone(&Utc);
         assert_eq!(utc.format("%Y-%m-%d").to_string(), "2023-12-31");
+    }
+
+    // ── Issue #1767: Streaming event field projection tests ──────────────────
+
+    #[test]
+    fn stream_projection_returns_none_when_unset_and_no_default() {
+        let resolved = resolve_stream_projection(None, None, 16).unwrap();
+        assert!(resolved.is_none());
+        let blank = resolve_stream_projection(Some("   "), None, 16).unwrap();
+        assert!(blank.is_none());
+    }
+
+    #[test]
+    fn stream_projection_uses_configured_default_fields() {
+        let defaults = vec!["id".to_string(), "contract_id".to_string(), "ledger".to_string()];
+        let resolved = resolve_stream_projection(None, Some(&defaults), 16).unwrap();
+        assert_eq!(resolved, Some(vec!["id", "contract_id", "ledger"]));
+    }
+
+    #[test]
+    fn stream_projection_deduplicates_and_preserves_order() {
+        let resolved =
+            resolve_stream_projection(Some("ledger, contract_id, ledger, tx_hash"), None, 16)
+                .unwrap();
+        assert_eq!(resolved, Some(vec!["ledger", "contract_id", "tx_hash"]));
+    }
+
+    #[test]
+    fn stream_projection_rejects_unknown_empty_and_tenant_fields() {
+        assert!(resolve_stream_projection(Some("tenant_id"), None, 16).is_err());
+        assert!(resolve_stream_projection(Some("id,,ledger"), None, 16).is_err());
+        assert!(resolve_stream_projection(Some("id;DROP TABLE events"), None, 16).is_err());
+        let oversized = "id,".repeat(500);
+        assert!(resolve_stream_projection(Some(&oversized), None, 16).is_err());
+    }
+
+    #[test]
+    fn stream_projection_enforces_max_fields_limit() {
+        let err = resolve_stream_projection(Some("id,contract_id,ledger"), None, 2).unwrap_err();
+        assert!(err.to_string().contains("max 2"));
+    }
+
+    #[test]
+    fn project_soroban_event_includes_only_requested_fields_and_never_tenant_id() {
+        let ev = models::SorobanEvent {
+            id: Some(Uuid::nil()),
+            rpc_id: Some("rpc-1".to_string()),
+            contract_id: "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA".to_string(),
+            event_type: "contract".to_string(),
+            tx_hash: "abc123".to_string(),
+            ledger: 12345,
+            ledger_closed_at: "2026-01-01T00:00:00Z".to_string(),
+            ledger_hash: Some("hash1".to_string()),
+            in_successful_call: true,
+            value: json!({"amount": 100}),
+            topic: Some(vec![json!("transfer")]),
+            tenant_id: Some("secret-tenant".to_string()),
+        };
+
+        let projected = project_soroban_event(&ev, &["contract_id", "ledger", "event_data"]);
+        let obj = projected.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj["contract_id"], ev.contract_id);
+        assert_eq!(obj["ledger"], 12345);
+        assert_eq!(obj["event_data"]["value"], json!({"amount": 100}));
+        assert!(!obj.contains_key("tenant_id"));
+        assert!(!obj.contains_key("tx_hash"));
     }
 }
 

@@ -41,6 +41,9 @@ pub struct WarehouseExportConfig {
     pub watermark_column: String,
     /// Max rows per batch sent to the warehouse API.
     pub batch_size: usize,
+    /// Optional event field projection applied before warehouse export (Issue #1767).
+    /// When `None`, all non-internal fields are exported (existing behavior).
+    pub projection_fields: Option<Vec<String>>,
 }
 
 impl Default for WarehouseExportConfig {
@@ -52,6 +55,7 @@ impl Default for WarehouseExportConfig {
             incremental: true,
             watermark_column: "ingested_at".to_string(),
             batch_size: 5_000,
+            projection_fields: None,
         }
     }
 }
@@ -110,7 +114,8 @@ pub fn export_to_warehouse(
 ) -> Result<WarehouseExportResult, WarehouseError> {
     exporter.ensure_schema(config)?;
 
-    let transformed = transform::apply_default_transforms(rows);
+    let transformed =
+        transform::apply_transforms_with_projection(rows, config.projection_fields.as_deref());
 
     if config.incremental {
         incremental::export_incremental(exporter, config, &transformed)
