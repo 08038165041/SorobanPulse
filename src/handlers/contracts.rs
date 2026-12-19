@@ -746,6 +746,21 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Optional query parameters for `GET /v1/contracts/{contract_id}/summary`
+/// (Issue #1780). When omitted, the endpoint preserves its exact existing
+/// cached / materialized-view behavior.
+#[derive(Debug, Default, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractSummaryQuery {
+    /// Inclusive lower bound on ledger sequence number (positive integer).
+    pub start_ledger: Option<i64>,
+    /// Inclusive upper bound on ledger sequence number (positive integer, >= start_ledger).
+    pub end_ledger: Option<i64>,
+    /// Optional network identifier to preserve network-boundary validation.
+    pub network: Option<String>,
+    /// Optional declared contract schema version (e.g. `v1`).
+    pub schema_version: Option<String>,
+}
+
 /// GET /v1/contracts/:contract_id/summary
 ///
 /// Returns a per-contract summary: total events, first/last event timestamp,
@@ -755,19 +770,26 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
 /// any cache or registry lookup, so case/whitespace variants resolve to the same
 /// entry and malformed identifiers return a `400` validation error.
 ///
-/// Uses the `mv_contract_summary` materialized view as the primary data source.
-/// Falls back to a direct query if the view is stale or unavailable.
-/// Results are cached in-process with a configurable TTL.
+/// When `start_ledger` and/or `end_ledger` query parameters are supplied
+/// (Issue #1780), the summary is computed directly over the bounded inclusive
+/// ledger range without reading or polluting the unfiltered summary cache.
+/// When no filters are supplied, uses the `mv_contract_summary` materialized
+/// view as the primary data source and falls back to a direct query if stale
+/// or unavailable.
 #[utoipa::path(
     get,
     path = "/v1/contracts/{contract_id}/summary",
     tag = "events",
     params(
         ("contract_id" = String, Path, description = "Stellar contract ID (56-char, starts with C; normalized: trimmed and upper-cased before lookup)"),
+        ("start_ledger" = Option<i64>, Query, description = "Inclusive minimum ledger sequence number"),
+        ("end_ledger" = Option<i64>, Query, description = "Inclusive maximum ledger sequence number"),
+        ("network" = Option<String>, Query, description = "Optional network scope identifier"),
+        ("schema_version" = Option<String>, Query, description = "Optional contract schema version (e.g. v1)"),
     ),
     responses(
         (status = 200, description = "Contract summary", body = crate::models::ContractDetailSummary),
-        (status = 400, description = "Invalid contract_id format", body = ErrorResponse),
+        (status = 400, description = "Invalid contract_id or ledger range filter", body = ErrorResponse),
         (status = 404, description = "Contract not found", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
@@ -775,6 +797,7 @@ pub(super) fn summary_cache_ttl() -> std::time::Duration {
 pub async fn get_contract_summary(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    Query(params): Query<ContractSummaryQuery>,
 ) -> Result<Json<Value>, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
     let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
@@ -783,6 +806,77 @@ pub async fn get_contract_summary(
         .as_ref()
         .map(|id| id.qualified_id.clone())
         .unwrap_or_else(|| format!("{network}:{contract_id}"));
+
+    // Issue #1780: validate untrusted ledger-range, network, and schema-version filters.
+    let ledger_filter = crate::contract_specs::validate_ledger_range_filter(
+        params.start_ledger,
+        params.end_ledger,
+    )?;
+    let validated_network = match params.network.as_deref() {
+        Some(raw) => Some(crate::contract_specs::validate_network_id(raw)?),
+        None => None,
+    };
+    let validated_schema_version = match params.schema_version.as_deref() {
+        Some(raw) => Some(crate::contract_specs::validate_schema_version(raw)?),
+        None => None,
+    };
+
+    // Bounded ledger-range query path: bypasses unfiltered cache and MV so
+    // filtered responses are exact and never pollute the unfiltered cache.
+    if !ledger_filter.is_unbounded() {
+        let row = crate::warehouse::execute_with_timeout(
+            &state.read_pool,
+            "contract_summary_ledger_range",
+            sqlx::query(
+                "SELECT \
+                    COUNT(*)                                                        AS total_events, \
+                    MIN(timestamp)                                                  AS first_event_at, \
+                    MAX(timestamp)                                                  AS last_event_at, \
+                    MIN(ledger)                                                     AS min_ledger, \
+                    MAX(ledger)                                                     AS max_ledger, \
+                    COUNT(DISTINCT tx_hash)                                         AS unique_tx_count, \
+                    COUNT(*) FILTER (WHERE event_type = 'contract')                 AS contract_events, \
+                    COUNT(*) FILTER (WHERE event_type = 'diagnostic')               AS diagnostic_events, \
+                    COUNT(*) FILTER (WHERE event_type = 'system')                   AS system_events \
+                 FROM events \
+                 WHERE contract_id = $1 \
+                   AND ($2::bigint IS NULL OR ledger >= $2) \
+                   AND ($3::bigint IS NULL OR ledger <= $3)",
+            )
+            .bind(&contract_id)
+            .bind(ledger_filter.start_ledger)
+            .bind(ledger_filter.end_ledger),
+        )
+        .await?;
+
+        let summary = ContractDetailSummary {
+            contract_id: contract_id.clone(),
+            total_events: row.try_get("total_events")?,
+            first_event_at: row.try_get("first_event_at")?,
+            last_event_at: row.try_get("last_event_at")?,
+            unique_tx_count: row.try_get("unique_tx_count")?,
+            ledger_range: LedgerRange {
+                min: row.try_get("min_ledger")?,
+                max: row.try_get("max_ledger")?,
+            },
+            event_type_breakdown: EventTypeBreakdown {
+                contract: row.try_get("contract_events")?,
+                diagnostic: row.try_get("diagnostic_events")?,
+                system: row.try_get("system_events")?,
+            },
+            from_cache: false,
+        };
+
+        let mut payload = serde_json::to_value(&summary)?;
+        payload["applied_ledger_filter"] = ledger_filter.to_json();
+        if let Some(net) = validated_network {
+            payload["network"] = json!(net);
+        }
+        if let Some(ver) = validated_schema_version {
+            payload["schema_version"] = json!(ver);
+        }
+        return Ok(Json(payload));
+    }
 
     let ttl = summary_cache_ttl();
 

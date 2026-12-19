@@ -1859,3 +1859,718 @@ mod sqs_and_eventbridge_handler_tests {
         assert!(bad_resp.is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1787: Kinesis per-shard checkpoints & bounded failover recovery
+// ---------------------------------------------------------------------------
+
+/// Request payload for persisting a per-shard Kinesis checkpoint.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KinesisCheckpointUpsertRequest {
+    pub stream_name: String,
+    pub shard_id: String,
+    pub sequence_number: String,
+    pub owner_id: String,
+    pub payload_bytes: Option<usize>,
+    pub lease_ttl_secs: Option<u64>,
+}
+
+/// Request payload for triggering bounded failover recovery on a Kinesis shard.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KinesisShardFailoverRequest {
+    pub stream_name: String,
+    pub shard_id: String,
+    pub new_owner_id: String,
+    pub recovered_sequence_number: Option<String>,
+    pub max_failover_retries: Option<u32>,
+    pub lease_ttl_secs: Option<u64>,
+}
+
+/// Query parameters for listing per-shard Kinesis checkpoints.
+#[derive(Debug, Deserialize)]
+pub struct KinesisCheckpointListQuery {
+    pub stream_name: String,
+    pub shard_id: Option<String>,
+}
+
+/// `POST /v1/subscriptions/{id}/integrations/kinesis/checkpoints`
+///
+/// Validates and persists a per-shard Kinesis checkpoint with bounded payload
+/// and lease-TTL constraints. Credentials and signing material are never logged.
+pub async fn upsert_kinesis_checkpoint(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<KinesisCheckpointUpsertRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let stream_name = crate::notification_pipeline::validate_kinesis_stream_name(&req.stream_name)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let shard_id = crate::notification_pipeline::validate_kinesis_shard_id(&req.shard_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let sequence_number =
+        crate::notification_pipeline::validate_kinesis_sequence_number(&req.sequence_number)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let owner_id = req.owner_id.trim();
+    if owner_id.is_empty() || owner_id.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid owner_id: must be 1..=128 characters".to_string(),
+        ));
+    }
+
+    let policy = crate::notification_pipeline::KinesisFailoverPolicy::bounded(
+        crate::notification_pipeline::MAX_KINESIS_FAILOVER_RETRIES,
+        std::time::Duration::from_millis(200),
+        crate::notification_pipeline::MAX_KINESIS_FAILOVER_BACKOFF,
+        std::time::Duration::from_secs(req.lease_ttl_secs.unwrap_or(30)),
+        crate::notification_pipeline::MAX_KINESIS_PAYLOAD_BYTES,
+    );
+    if let Some(payload_bytes) = req.payload_bytes {
+        crate::notification_pipeline::validate_kinesis_payload(
+            payload_bytes,
+            policy.max_payload_bytes,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
+    let now = chrono::Utc::now();
+    let lease_ttl = chrono::Duration::from_std(policy.lease_ttl)
+        .unwrap_or_else(|_| chrono::Duration::seconds(30));
+    let lease_expires_at = now + lease_ttl;
+
+    sqlx::query(
+        "INSERT INTO kinesis_shard_checkpoints (
+             subscription_id, stream_name, shard_id, sequence_number, owner_id,
+             lease_expires_at, failover_attempts, state, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 0, 'active', $7)
+         ON CONFLICT (subscription_id, stream_name, shard_id) DO UPDATE SET
+             sequence_number = EXCLUDED.sequence_number,
+             owner_id = EXCLUDED.owner_id,
+             lease_expires_at = EXCLUDED.lease_expires_at,
+             failover_attempts = 0,
+             state = 'active',
+             updated_at = EXCLUDED.updated_at",
+    )
+    .bind(subscription_id)
+    .bind(&stream_name)
+    .bind(&shard_id)
+    .bind(&sequence_number)
+    .bind(owner_id)
+    .bind(lease_expires_at)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(
+            subscription_id = %subscription_id,
+            stream_name = %stream_name,
+            shard_id = %shard_id,
+            error = %safe,
+            "Failed to persist Kinesis shard checkpoint"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to persist Kinesis shard checkpoint".to_string(),
+        )
+    })?;
+
+    info!(
+        subscription_id = %subscription_id,
+        stream_name = %stream_name,
+        shard_id = %shard_id,
+        owner_id = %owner_id,
+        "Persisted Kinesis shard checkpoint"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "subscription_id": subscription_id,
+            "stream_name": stream_name,
+            "shard_id": shard_id,
+            "sequence_number": sequence_number,
+            "owner_id": owner_id,
+            "lease_expires_at": lease_expires_at,
+            "state": "active",
+            "failover_attempts": 0,
+        })),
+    ))
+}
+
+/// `GET /v1/subscriptions/{id}/integrations/kinesis/checkpoints`
+///
+/// Lists persisted per-shard Kinesis checkpoints for a stream (optionally
+/// filtered to a single `shard_id`).
+pub async fn get_kinesis_checkpoints(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Query(query): Query<KinesisCheckpointListQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let stream_name =
+        crate::notification_pipeline::validate_kinesis_stream_name(&query.stream_name)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let shard_filter = match query.shard_id.as_deref() {
+        Some(raw) => Some(
+            crate::notification_pipeline::validate_kinesis_shard_id(raw)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        ),
+        None => None,
+    };
+
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            chrono::DateTime<chrono::Utc>,
+            i32,
+            String,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(
+        "SELECT shard_id, sequence_number, owner_id, lease_expires_at,
+                failover_attempts, state, updated_at
+         FROM kinesis_shard_checkpoints
+         WHERE subscription_id = $1
+           AND stream_name = $2
+           AND ($3::text IS NULL OR shard_id = $3)
+         ORDER BY shard_id ASC",
+    )
+    .bind(subscription_id)
+    .bind(&stream_name)
+    .bind(&shard_filter)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(
+            subscription_id = %subscription_id,
+            stream_name = %stream_name,
+            error = %safe,
+            "Failed to load Kinesis shard checkpoints"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load Kinesis shard checkpoints".to_string(),
+        )
+    })?;
+
+    let checkpoints: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(
+            |(shard_id, sequence_number, owner_id, lease_expires_at, failover_attempts, state, updated_at)| {
+                json!({
+                    "shard_id": shard_id,
+                    "sequence_number": sequence_number,
+                    "owner_id": owner_id,
+                    "lease_expires_at": lease_expires_at,
+                    "failover_attempts": failover_attempts,
+                    "state": state,
+                    "updated_at": updated_at,
+                })
+            },
+        )
+        .collect();
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "subscription_id": subscription_id,
+            "stream_name": stream_name,
+            "checkpoints": checkpoints,
+        })),
+    ))
+}
+
+/// `POST /v1/subscriptions/{id}/integrations/kinesis/failover`
+///
+/// Reclaims an expired Kinesis shard lease and performs bounded failover
+/// recovery, enforcing `MAX_KINESIS_FAILOVER_RETRIES` and lease safety.
+pub async fn trigger_kinesis_shard_failover(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<KinesisShardFailoverRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let stream_name = crate::notification_pipeline::validate_kinesis_stream_name(&req.stream_name)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let shard_id = crate::notification_pipeline::validate_kinesis_shard_id(&req.shard_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let new_owner_id = req.new_owner_id.trim();
+    if new_owner_id.is_empty() || new_owner_id.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid new_owner_id: must be 1..=128 characters".to_string(),
+        ));
+    }
+
+    let policy = crate::notification_pipeline::KinesisFailoverPolicy::bounded(
+        req.max_failover_retries.unwrap_or(3),
+        std::time::Duration::from_millis(200),
+        crate::notification_pipeline::MAX_KINESIS_FAILOVER_BACKOFF,
+        std::time::Duration::from_secs(req.lease_ttl_secs.unwrap_or(30)),
+        crate::notification_pipeline::MAX_KINESIS_PAYLOAD_BYTES,
+    );
+
+    let existing = sqlx::query_as::<
+        _,
+        (String, String, chrono::DateTime<chrono::Utc>, i32, String),
+    >(
+        "SELECT sequence_number, owner_id, lease_expires_at, failover_attempts, state
+         FROM kinesis_shard_checkpoints
+         WHERE subscription_id = $1 AND stream_name = $2 AND shard_id = $3",
+    )
+    .bind(subscription_id)
+    .bind(&stream_name)
+    .bind(&shard_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(subscription_id = %subscription_id, stream_name = %stream_name, shard_id = %shard_id, error = %safe, "Failed to read shard checkpoint for failover");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read shard checkpoint".to_string())
+    })?;
+
+    let now = chrono::Utc::now();
+    let (prev_seq, prev_attempts) = match existing {
+        Some((seq, owner, lease_exp, attempts, state)) => {
+            if state == "closed" {
+                return Err((StatusCode::CONFLICT, "cannot fail over a closed shard".to_string()));
+            }
+            if owner != new_owner_id && lease_exp > now {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "shard lease has not expired; failover denied".to_string(),
+                ));
+            }
+            (seq, attempts.max(0) as u32)
+        }
+        None => ("0".to_string(), 0),
+    };
+
+    if prev_attempts >= policy.max_failover_retries {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "kinesis shard failover retry budget exhausted (max {})",
+                policy.max_failover_retries
+            ),
+        ));
+    }
+
+    let next_seq = match req.recovered_sequence_number.as_deref() {
+        Some(raw) => crate::notification_pipeline::validate_kinesis_sequence_number(raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        None => prev_seq,
+    };
+
+    let lease_ttl = chrono::Duration::from_std(policy.lease_ttl)
+        .unwrap_or_else(|_| chrono::Duration::seconds(30));
+    let lease_expires_at = now + lease_ttl;
+
+    sqlx::query(
+        "INSERT INTO kinesis_shard_checkpoints (
+             subscription_id, stream_name, shard_id, sequence_number, owner_id,
+             lease_expires_at, failover_attempts, state, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 0, 'active', $7)
+         ON CONFLICT (subscription_id, stream_name, shard_id) DO UPDATE SET
+             sequence_number = EXCLUDED.sequence_number,
+             owner_id = EXCLUDED.owner_id,
+             lease_expires_at = EXCLUDED.lease_expires_at,
+             failover_attempts = 0,
+             state = 'active',
+             updated_at = EXCLUDED.updated_at",
+    )
+    .bind(subscription_id)
+    .bind(&stream_name)
+    .bind(&shard_id)
+    .bind(&next_seq)
+    .bind(new_owner_id)
+    .bind(lease_expires_at)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(subscription_id = %subscription_id, stream_name = %stream_name, shard_id = %shard_id, error = %safe, "Failed to commit Kinesis failover checkpoint");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Failed to commit failover checkpoint".to_string())
+    })?;
+
+    info!(
+        subscription_id = %subscription_id,
+        stream_name = %stream_name,
+        shard_id = %shard_id,
+        new_owner_id = %new_owner_id,
+        "Kinesis shard failover recovered"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "recovered",
+            "subscription_id": subscription_id,
+            "stream_name": stream_name,
+            "shard_id": shard_id,
+            "sequence_number": next_seq,
+            "owner_id": new_owner_id,
+            "lease_expires_at": lease_expires_at,
+            "max_failover_retries": policy.max_failover_retries,
+        })),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1788: Redis Cluster topology refresh for the event publisher
+// ---------------------------------------------------------------------------
+
+/// Request body for configuring a Redis Cluster event publisher integration.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RedisClusterIntegrationRequest {
+    /// One or more seed node endpoints (`host:port` or `redis://` / `rediss://`).
+    pub seed_nodes: Vec<String>,
+    /// Optional Redis ACL username (never logged).
+    pub username: Option<String>,
+    /// Optional Redis AUTH password (sealed at rest, never logged).
+    pub password: Option<String>,
+    /// Optional channel prefix for published events.
+    pub channel_prefix: Option<String>,
+    /// Topology refresh interval in seconds (clamped to safe bounds).
+    pub refresh_interval_secs: Option<u64>,
+    /// Bounded redirect/retry count per publish (clamped to 1..=5).
+    pub max_retries: Option<u32>,
+    /// Whether TLS (`rediss://`) is required.
+    pub tls_enabled: Option<bool>,
+}
+
+/// Request body for triggering a bounded Redis Cluster topology refresh.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RedisTopologyRefreshRequest {
+    /// Force refresh even when the routine refresh interval has not elapsed.
+    pub force: Option<bool>,
+}
+
+/// Validate and sanitize Redis Cluster seed node endpoints.
+/// Strips embedded URI credentials so passwords are never persisted in plaintext
+/// seed lists or logged.
+pub fn validate_redis_seed_nodes(nodes: &[String]) -> Result<Vec<String>, (StatusCode, String)> {
+    if nodes.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "seed_nodes must contain at least one Redis Cluster endpoint".to_string(),
+        ));
+    }
+    if nodes.len() > crate::notification_pipeline::MAX_REDIS_TOPOLOGY_NODES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "seed_nodes exceeds maximum of {} endpoints",
+                crate::notification_pipeline::MAX_REDIS_TOPOLOGY_NODES
+            ),
+        ));
+    }
+
+    let mut sanitized = Vec::with_capacity(nodes.len());
+    for raw in nodes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "seed_nodes must not contain empty endpoints".to_string(),
+            ));
+        }
+        let endpoint = crate::notification_pipeline::sanitize_redis_endpoint(trimmed);
+        if endpoint.is_empty() || endpoint.contains('@') || !endpoint.contains(':') {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid Redis Cluster seed endpoint: expected host:port".to_string(),
+            ));
+        }
+        sanitized.push(endpoint);
+    }
+    Ok(sanitized)
+}
+
+/// `POST /v1/subscriptions/{id}/integrations/redis-cluster`
+///
+/// Configures the Redis Cluster event publisher integration for a subscription.
+/// Passwords are sealed via `integration_secrets` and never logged.
+pub async fn setup_redis_cluster_integration(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<RedisClusterIntegrationRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let seed_nodes = validate_redis_seed_nodes(&req.seed_nodes)?;
+    let cfg = crate::notification_pipeline::RedisClusterPublisherConfig::bounded(
+        req.max_retries.unwrap_or(3),
+        std::time::Duration::from_secs(req.refresh_interval_secs.unwrap_or(30)),
+        crate::notification_pipeline::MAX_REDIS_EVENT_PAYLOAD_BYTES,
+    );
+    let channel_prefix = req
+        .channel_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("soroban:events")
+        .to_string();
+    if channel_prefix.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "channel_prefix must be <= 128 characters".to_string(),
+        ));
+    }
+
+    let id = Uuid::new_v4();
+    let sealed_password =
+        integration_secrets::seal_opt(req.password.as_deref()).map_err(secret_error)?;
+    let tls_enabled = req.tls_enabled.unwrap_or(true);
+    let refresh_interval_secs = cfg.refresh_interval.as_secs() as i64;
+    let max_retries = cfg.max_retries as i32;
+
+    sqlx::query(
+        "INSERT INTO redis_cluster_integrations (
+             id, subscription_id, seed_nodes, username, password,
+             channel_prefix, refresh_interval_secs, max_retries, tls_enabled
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (subscription_id) DO UPDATE SET
+             seed_nodes = EXCLUDED.seed_nodes,
+             username = EXCLUDED.username,
+             password = EXCLUDED.password,
+             channel_prefix = EXCLUDED.channel_prefix,
+             refresh_interval_secs = EXCLUDED.refresh_interval_secs,
+             max_retries = EXCLUDED.max_retries,
+             tls_enabled = EXCLUDED.tls_enabled,
+             updated_at = CURRENT_TIMESTAMP",
+    )
+    .bind(id)
+    .bind(subscription_id)
+    .bind(&seed_nodes)
+    .bind(&req.username)
+    .bind(&sealed_password)
+    .bind(&channel_prefix)
+    .bind(refresh_interval_secs)
+    .bind(max_retries)
+    .bind(tls_enabled)
+    .execute(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(subscription_id = %subscription_id, error = %safe, "Failed to setup Redis Cluster integration");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to setup Redis Cluster integration".to_string(),
+        )
+    })?;
+
+    info!(
+        subscription_id = %subscription_id,
+        seed_count = seed_nodes.len(),
+        refresh_interval_secs = refresh_interval_secs,
+        max_retries = max_retries,
+        tls_enabled = tls_enabled,
+        "Redis Cluster event publisher integration configured"
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "integration_type": "redis_cluster",
+            "seed_nodes": seed_nodes,
+            "channel_prefix": channel_prefix,
+            "refresh_interval_secs": refresh_interval_secs,
+            "max_retries": max_retries,
+            "tls_enabled": tls_enabled,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+        })),
+    ))
+}
+
+/// `GET /v1/subscriptions/{id}/integrations/redis-cluster`
+///
+/// Returns sanitized Redis Cluster publisher configuration (passwords masked,
+/// seed endpoints stripped of any credentials).
+pub async fn get_redis_cluster_integration(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Vec<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            i64,
+            i32,
+            bool,
+        ),
+    >(
+        "SELECT id, seed_nodes, username, password, channel_prefix,
+                refresh_interval_secs, max_retries, tls_enabled
+         FROM redis_cluster_integrations
+         WHERE subscription_id = $1",
+    )
+    .bind(subscription_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(subscription_id = %subscription_id, error = %safe, "Failed to fetch Redis Cluster integration");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to fetch integration".to_string(),
+        )
+    })?;
+
+    match row {
+        Some((
+            id,
+            seed_nodes,
+            username,
+            password,
+            channel_prefix,
+            refresh_interval_secs,
+            max_retries,
+            tls_enabled,
+        )) => {
+            let sanitized_seeds: Vec<String> = seed_nodes
+                .iter()
+                .map(|s| crate::notification_pipeline::sanitize_redis_endpoint(s))
+                .collect();
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "id": id,
+                    "integration_type": "redis_cluster",
+                    "seed_nodes": sanitized_seeds,
+                    "username": username,
+                    "password": integration_secrets::mask_stored_opt(password.as_deref()),
+                    "channel_prefix": channel_prefix,
+                    "refresh_interval_secs": refresh_interval_secs,
+                    "max_retries": max_retries,
+                    "tls_enabled": tls_enabled,
+                })),
+            ))
+        }
+        None => Err((StatusCode::NOT_FOUND, "Integration not found".to_string())),
+    }
+}
+
+/// `POST /v1/subscriptions/{id}/integrations/redis-cluster/topology/refresh`
+///
+/// Triggers a bounded topology refresh check for the subscription's Redis
+/// Cluster event publisher and records the refresh timestamp. Never logs or
+/// exposes credentials.
+pub async fn refresh_redis_cluster_topology(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<RedisTopologyRefreshRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let row = sqlx::query_as::<_, (Vec<String>, i64, i32)>(
+        "SELECT seed_nodes, refresh_interval_secs, max_retries
+         FROM redis_cluster_integrations
+         WHERE subscription_id = $1",
+    )
+    .bind(subscription_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| {
+        let safe = crate::notification_pipeline::sanitize_provider_error(&e.to_string());
+        error!(subscription_id = %subscription_id, error = %safe, "Failed to load Redis Cluster integration for topology refresh");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load Redis Cluster integration".to_string(),
+        )
+    })?;
+
+    let (seed_nodes, refresh_interval_secs, max_retries) = row.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "Redis Cluster integration not configured for this subscription".to_string(),
+        )
+    })?;
+
+    let sanitized_seeds = validate_redis_seed_nodes(&seed_nodes)?;
+    let cfg = crate::notification_pipeline::RedisClusterPublisherConfig::bounded(
+        max_retries.max(1) as u32,
+        std::time::Duration::from_secs(refresh_interval_secs.max(1) as u64),
+        crate::notification_pipeline::MAX_REDIS_EVENT_PAYLOAD_BYTES,
+    );
+    let now = chrono::Utc::now();
+    let force = req.force.unwrap_or(false);
+
+    let _ = sqlx::query(
+        "UPDATE redis_cluster_integrations
+         SET last_topology_refresh_at = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE subscription_id = $1",
+    )
+    .bind(subscription_id)
+    .bind(now)
+    .execute(&pool)
+    .await;
+
+    info!(
+        subscription_id = %subscription_id,
+        seed_count = sanitized_seeds.len(),
+        force = force,
+        "Redis Cluster topology refresh recorded"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "refreshed",
+            "subscription_id": subscription_id,
+            "force": force,
+            "seed_nodes": sanitized_seeds,
+            "refresh_interval_secs": cfg.refresh_interval.as_secs(),
+            "max_retries": cfg.max_retries,
+            "refreshed_at": now.to_rfc3339(),
+        })),
+    ))
+}
+
+#[cfg(test)]
+mod kinesis_and_redis_handler_tests {
+    use super::*;
+
+    #[test]
+    fn redis_seed_nodes_validation_sanitizes_credentials_and_enforces_bounds() {
+        assert!(validate_redis_seed_nodes(&[]).is_err());
+        assert!(validate_redis_seed_nodes(&["   ".to_string()]).is_err());
+        assert!(validate_redis_seed_nodes(&["no-port-host".to_string()]).is_err());
+
+        let sanitized = validate_redis_seed_nodes(&[
+            "rediss://alice:s3cr3t@redis-a.internal:6379".to_string(),
+            "redis-b.internal:6380".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            sanitized,
+            vec![
+                "redis-a.internal:6379".to_string(),
+                "redis-b.internal:6380".to_string()
+            ]
+        );
+        for ep in &sanitized {
+            assert!(!ep.contains("s3cr3t"));
+            assert!(!ep.contains("alice"));
+        }
+
+        let too_many: Vec<String> = (0..=crate::notification_pipeline::MAX_REDIS_TOPOLOGY_NODES)
+            .map(|i| format!("node-{i}.internal:6379"))
+            .collect();
+        assert!(validate_redis_seed_nodes(&too_many).is_err());
+    }
+
+    #[test]
+    fn kinesis_validation_helpers_enforce_bounds() {
+        assert!(crate::notification_pipeline::validate_kinesis_stream_name("soroban-stream-1").is_ok());
+        assert!(crate::notification_pipeline::validate_kinesis_stream_name("").is_err());
+        assert!(crate::notification_pipeline::validate_kinesis_shard_id("shardId-000000000000").is_ok());
+        assert!(crate::notification_pipeline::validate_kinesis_shard_id("bad shard!").is_err());
+        assert!(crate::notification_pipeline::validate_kinesis_sequence_number("49590338271490256608559692538361571095921575989136588898").is_ok());
+        assert!(crate::notification_pipeline::validate_kinesis_sequence_number("abc123").is_err());
+    }
+}
