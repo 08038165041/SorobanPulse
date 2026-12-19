@@ -44,7 +44,8 @@ use std::time::Duration;
 use stellar_xdr::curr::{
     ContractDataDurability, ContractExecutable, ContractId, Hash, LedgerEntryData, LedgerKey,
     LedgerKeyContractCode, LedgerKeyContractData, Limited, Limits, ReadXdr, ScAddress, ScSpecEntry,
-    ScSpecEventParamLocationV0, ScSpecTypeDef, ScSpecUdtUnionCaseV0, ScVal, WriteXdr,
+    ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventParamV0, ScSpecEventV0,
+    ScSpecTypeDef, ScSpecUdtUnionCaseV0, ScSymbol, ScVal, WriteXdr,
 };
 
 use crate::error::AppError;
@@ -1824,6 +1825,499 @@ pub async fn get_contract_spec(
         "provenance": provenance,
         "rate_limit_reset": rate_limit_reset,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1770: Contract event schema compatibility validation
+// ---------------------------------------------------------------------------
+
+/// Parse an untrusted `compatibility_mode` string into [`crate::schema_validator::CompatibilityMode`].
+///
+/// Defaults to [`crate::schema_validator::CompatibilityMode::Backward`] when
+/// omitted so existing consumers are protected unless explicitly opted out.
+pub fn parse_compatibility_mode(
+    raw: Option<&str>,
+) -> Result<crate::schema_validator::CompatibilityMode, AppError> {
+    use crate::schema_validator::CompatibilityMode;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(CompatibilityMode::Backward),
+        Some(mode) => match mode.to_ascii_lowercase().as_str() {
+            "backward" => Ok(CompatibilityMode::Backward),
+            "forward" => Ok(CompatibilityMode::Forward),
+            "full" => Ok(CompatibilityMode::Full),
+            "none" => Ok(CompatibilityMode::None),
+            other => Err(AppError::Validation(format!(
+                "Invalid compatibility_mode '{other}': expected one of backward, forward, full, none"
+            ))),
+        },
+    }
+}
+
+/// Validate a candidate contract event JSON Schema (Draft 7) and verify
+/// compatibility against any previously registered schema before accepting it.
+///
+/// Treats the candidate schema as untrusted input: non-object values and
+/// invalid JSON Schemas are rejected with [`AppError::Validation`].
+pub fn validate_contract_event_schema_compatibility(
+    existing: Option<&Value>,
+    candidate: &Value,
+    mode: crate::schema_validator::CompatibilityMode,
+) -> Result<crate::schema_validator::CompatibilityReport, AppError> {
+    if !candidate.is_object() {
+        return Err(AppError::Validation(
+            "Contract event schema must be a JSON object".to_string(),
+        ));
+    }
+
+    jsonschema::JSONSchema::options()
+        .with_draft(jsonschema::Draft::Draft7)
+        .compile(candidate)
+        .map_err(|e| AppError::Validation(format!("Invalid JSON Schema (Draft 7): {e}")))?;
+
+    let report = match existing {
+        Some(old) => crate::schema_validator::check_compatibility(old, candidate, mode),
+        None => {
+            let mut deprecation_warnings = Vec::new();
+            if let Some(props) = candidate.get("properties").and_then(Value::as_object) {
+                for (name, def) in props {
+                    if def
+                        .get("deprecated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        deprecation_warnings.push(format!("field '{name}' is marked deprecated"));
+                    }
+                }
+            }
+            crate::schema_validator::CompatibilityReport {
+                compatible: true,
+                mode,
+                changes: Vec::new(),
+                breaking_changes: Vec::new(),
+                migration_guidance: Vec::new(),
+                deprecation_warnings,
+            }
+        }
+    };
+
+    if !report.compatible {
+        let guidance = if report.migration_guidance.is_empty() {
+            String::new()
+        } else {
+            format!(" | guidance: {}", report.migration_guidance.join("; "))
+        };
+        return Err(AppError::Validation(format!(
+            "Schema is not {:?}-compatible with the active contract schema: {}{}",
+            mode,
+            report.breaking_changes.join("; "),
+            guidance
+        )));
+    }
+
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1771: Reusable simulation fixtures for decoded Soroban event payloads
+// ---------------------------------------------------------------------------
+
+/// Supported Soroban network boundaries for deterministic simulation fixtures.
+const ALLOWED_SIMULATION_NETWORKS: &[&str] = &["testnet", "mainnet", "futurenet", "standalone"];
+
+/// Validate an untrusted network identifier for simulation fixtures.
+pub fn validate_simulation_network(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if ALLOWED_SIMULATION_NETWORKS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(AppError::Validation(format!(
+            "Unsupported network '{}': expected one of {}",
+            raw.trim(),
+            ALLOWED_SIMULATION_NETWORKS.join(", ")
+        )))
+    }
+}
+
+/// Built-in catalog of reusable Soroban event simulation fixtures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulationFixtureKind {
+    /// Standard SEP-41 token transfer event (`transfer`).
+    Sep41Transfer,
+    /// Standard SEP-41 token mint event (`mint`).
+    Sep41Mint,
+    /// AMM/DEX token swap event (`swap`).
+    DexSwap,
+    /// DAO governance vote event (`vote`).
+    GovernanceVote,
+    /// Explicit unrecognized/unknown event payload to test fallback handling.
+    UnknownVariant,
+}
+
+impl SimulationFixtureKind {
+    /// Stable fixture identifier string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sep41Transfer => "sep41_transfer",
+            Self::Sep41Mint => "sep41_mint",
+            Self::DexSwap => "dex_swap",
+            Self::GovernanceVote => "governance_vote",
+            Self::UnknownVariant => "unknown_variant",
+        }
+    }
+
+    /// Look up a fixture kind by its stable string identifier.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "sep41_transfer" => Some(Self::Sep41Transfer),
+            "sep41_mint" => Some(Self::Sep41Mint),
+            "dex_swap" => Some(Self::DexSwap),
+            "governance_vote" => Some(Self::GovernanceVote),
+            "unknown_variant" => Some(Self::UnknownVariant),
+            _ => None,
+        }
+    }
+
+    /// All built-in simulation fixture kinds in deterministic order.
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Sep41Transfer,
+            Self::Sep41Mint,
+            Self::DexSwap,
+            Self::GovernanceVote,
+            Self::UnknownVariant,
+        ]
+    }
+}
+
+/// Deterministic, reusable simulation fixture pairing a contract spec ABI,
+/// raw Soroban event payload, decoded output, and Draft-7 event JSON Schema
+/// scoped to an explicit `(network, spec_version)` boundary.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecodedEventSimulationFixture {
+    pub fixture_id: String,
+    pub network: String,
+    pub spec_version: String,
+    pub contract_id: String,
+    pub event_name: String,
+    pub ledger: u64,
+    pub abi: Value,
+    pub raw_event_data: Value,
+    pub expected_decoded: Value,
+    pub event_schema: Value,
+}
+
+/// Decode a raw Soroban event payload against `abi`, returning an explicit
+/// structured fallback object when the event topic or payload is unknown.
+pub fn decode_event_with_fallback(abi: &Value, raw_event_data: &Value) -> Value {
+    match crate::abi::decode_event_data(abi, raw_event_data) {
+        Some(decoded) => decoded,
+        None => json!({
+            "status": "unknown_event",
+            "decoded": Value::Null,
+            "raw": raw_event_data,
+        }),
+    }
+}
+
+fn fixture_symbol(s: &str) -> ScSymbol {
+    ScSymbol::try_from(s).expect("static fixture symbol fits ScSymbol")
+}
+
+/// Build a single deterministic simulation fixture for `(kind, network, spec_version)`.
+pub fn build_simulation_fixture(
+    kind: SimulationFixtureKind,
+    network: &str,
+    spec_version: &str,
+) -> Result<DecodedEventSimulationFixture, AppError> {
+    let network = validate_simulation_network(network)?;
+    let spec_version = validate_schema_version(spec_version)?;
+
+    let (contract_id, event_name, ledger, entries, raw_event_data, event_schema) = match kind {
+        SimulationFixtureKind::Sep41Transfer => (
+            "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            "transfer",
+            51_200_001,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "SEP-41 token transfer".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Transfer"),
+                prefix_topics: vec![fixture_symbol("transfer")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "from".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "to".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::SingleValue,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "transfer"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"},
+                    {"address": "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H"}
+                ],
+                "value": {"i128": {"hi": 0, "lo": 1_000_000_000}}
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "amount"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "amount": {"type": "string"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::Sep41Mint => (
+            "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            "mint",
+            51_200_002,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "SEP-41 token mint".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Mint"),
+                prefix_topics: vec![fixture_symbol("mint")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "admin".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "to".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::SingleValue,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "mint"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"},
+                    {"address": "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H"}
+                ],
+                "value": {"i128": {"hi": 0, "lo": 5_000_000}}
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "amount"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "amount": {"type": "string"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::DexSwap => (
+            "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+            "swap",
+            51_200_003,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "DEX liquidity pool swap".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Swap"),
+                prefix_topics: vec![fixture_symbol("swap")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "caller".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount_in".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "amount_out".try_into().unwrap(),
+                        type_: ScSpecTypeDef::I128,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::Vec,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "swap"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"}
+                ],
+                "value": {
+                    "vec": [
+                        {"i128": {"hi": 0, "lo": 250_000}},
+                        {"i128": {"hi": 0, "lo": 248_500}}
+                    ]
+                }
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "amount_in", "amount_out"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "amount_in": {"type": "string"},
+                    "amount_out": {"type": "string"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::GovernanceVote => (
+            "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "vote",
+            51_200_004,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "Governance proposal vote".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Vote"),
+                prefix_topics: vec![fixture_symbol("vote")].try_into().unwrap(),
+                params: vec![
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "voter".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Address,
+                        location: ScSpecEventParamLocationV0::TopicList,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "proposal_id".try_into().unwrap(),
+                        type_: ScSpecTypeDef::U64,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                    ScSpecEventParamV0 {
+                        doc: Default::default(),
+                        name: "support".try_into().unwrap(),
+                        type_: ScSpecTypeDef::Bool,
+                        location: ScSpecEventParamLocationV0::Data,
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::Vec,
+            })],
+            json!({
+                "topic": [
+                    {"symbol": "vote"},
+                    {"address": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"}
+                ],
+                "value": {
+                    "vec": [
+                        {"u64": 42},
+                        {"bool": true}
+                    ]
+                }
+            }),
+            json!({
+                "type": "object",
+                "required": ["event", "proposal_id", "support"],
+                "properties": {
+                    "event": {"type": "string"},
+                    "proposal_id": {"type": "integer"},
+                    "support": {"type": "boolean"}
+                }
+            }),
+        ),
+        SimulationFixtureKind::UnknownVariant => (
+            "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+            "unregistered_event",
+            51_200_005,
+            vec![ScSpecEntry::EventV0(ScSpecEventV0 {
+                doc: "Known transfer event (does not match raw topic)".try_into().unwrap(),
+                lib: Default::default(),
+                name: fixture_symbol("Transfer"),
+                prefix_topics: vec![fixture_symbol("transfer")].try_into().unwrap(),
+                params: vec![ScSpecEventParamV0 {
+                    doc: Default::default(),
+                    name: "amount".try_into().unwrap(),
+                    type_: ScSpecTypeDef::I128,
+                    location: ScSpecEventParamLocationV0::Data,
+                }]
+                .try_into()
+                .unwrap(),
+                data_format: ScSpecEventDataFormat::SingleValue,
+            })],
+            json!({
+                "topic": [{"symbol": "unregistered_event"}],
+                "value": {"bytes": "deadbeef"}
+            }),
+            json!({
+                "type": "object",
+                "required": ["status", "raw"],
+                "properties": {
+                    "status": {"type": "string"},
+                    "raw": {"type": "object"}
+                }
+            }),
+        ),
+    };
+
+    let abi = spec_to_abi(&entries);
+    let expected_decoded = decode_event_with_fallback(&abi, &raw_event_data);
+
+    Ok(DecodedEventSimulationFixture {
+        fixture_id: kind.as_str().to_string(),
+        network,
+        spec_version,
+        contract_id: contract_id.to_string(),
+        event_name: event_name.to_string(),
+        ledger,
+        abi,
+        raw_event_data,
+        expected_decoded,
+        event_schema,
+    })
+}
+
+/// Return all reusable simulation fixtures for the given `(network, spec_version)`.
+pub fn all_simulation_fixtures(
+    network: &str,
+    spec_version: &str,
+) -> Result<Vec<DecodedEventSimulationFixture>, AppError> {
+    SimulationFixtureKind::all()
+        .iter()
+        .map(|&kind| build_simulation_fixture(kind, network, spec_version))
+        .collect()
+}
+
+/// Look up a single simulation fixture by `fixture_id` within `(network, spec_version)`.
+pub fn simulation_fixture_by_id(
+    fixture_id: &str,
+    network: &str,
+    spec_version: &str,
+) -> Result<Option<DecodedEventSimulationFixture>, AppError> {
+    let network = validate_simulation_network(network)?;
+    let spec_version = validate_schema_version(spec_version)?;
+    match SimulationFixtureKind::from_id(fixture_id) {
+        Some(kind) => Ok(Some(build_simulation_fixture(kind, &network, &spec_version)?)),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

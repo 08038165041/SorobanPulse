@@ -1007,6 +1007,10 @@ pub struct RegisterSchemaRequest {
     pub schema: Value,
     /// Optional human-readable description of this schema (issue #617 versioning)
     pub description: Option<String>,
+    /// Compatibility mode enforced against any existing schema for this contract
+    /// (`"backward"`, `"forward"`, `"full"`, or `"none"`). Defaults to `"backward"`.
+    #[serde(default)]
+    pub compatibility_mode: Option<String>,
 }
 
 /// Register or update a JSON Schema for a contract.
@@ -1038,10 +1042,23 @@ pub async fn register_contract_schema(
 ) -> Result<impl IntoResponse, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
 
+    let mode = crate::contract_specs::parse_compatibility_mode(
+        payload.compatibility_mode.as_deref(),
+    )?;
+
     let validator = state
         .schema_validator
         .as_ref()
         .ok_or_else(|| AppError::Internal("Schema validator not initialized".to_string()))?;
+
+    // Issue #1770: validate Draft-7 schema syntax and compatibility against any
+    // active contract event schema before accepting the new revision.
+    let existing = validator.get_schema(&contract_id).await;
+    let compatibility = crate::contract_specs::validate_contract_event_schema_compatibility(
+        existing.as_ref(),
+        &payload.schema,
+        mode,
+    )?;
 
     validator
         .register_schema_described(
@@ -1064,6 +1081,7 @@ pub async fn register_contract_schema(
             "message": "Schema registered successfully",
             "contract_id": contract_id,
             "version": info.map(|i| i.version).unwrap_or(1),
+            "compatibility": compatibility,
         })),
     ))
 }
@@ -1505,6 +1523,79 @@ pub async fn render_contract_scval(
 #[derive(serde::Deserialize)]
 pub struct ContractExistsParams {
     pub id: String,
+}
+
+// ============================================================================
+// Issue #1771: Reusable simulation fixtures for decoded Soroban event payloads
+// ============================================================================
+
+/// Query parameters for `GET /v1/contracts/simulation-fixtures`.
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractSimulationFixturesParams {
+    /// Network boundary (`testnet`, `mainnet`, `futurenet`, `standalone`). Defaults to `testnet`.
+    pub network: Option<String>,
+    /// Spec-version boundary (e.g. `v1`). Defaults to `v1`.
+    pub spec_version: Option<String>,
+    /// Optional specific fixture identifier (`sep41_transfer`, `sep41_mint`,
+    /// `dex_swap`, `governance_vote`, `unknown_variant`).
+    pub fixture_id: Option<String>,
+}
+
+/// Return deterministic, reusable simulation fixtures for decoded Soroban event
+/// payloads scoped to the requested `(network, spec_version)` boundary.
+///
+/// `GET /v1/contracts/simulation-fixtures?network=testnet&spec_version=v1&fixture_id=...`
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/simulation-fixtures",
+    tag = "contracts",
+    params(
+        ("network" = Option<String>, Query, description = "Network boundary (testnet, mainnet, futurenet, standalone)"),
+        ("spec_version" = Option<String>, Query, description = "Spec version boundary (e.g. v1)"),
+        ("fixture_id" = Option<String>, Query, description = "Optional single fixture ID to retrieve"),
+    ),
+    responses(
+        (status = 200, description = "Deterministic decoded Soroban event simulation fixtures"),
+        (status = 400, description = "Invalid network or spec_version"),
+        (status = 404, description = "Requested fixture_id does not exist"),
+    )
+)]
+pub async fn get_contract_simulation_fixtures(
+    Query(params): Query<ContractSimulationFixturesParams>,
+) -> Result<Json<Value>, AppError> {
+    let network = params.network.as_deref().unwrap_or("testnet");
+    let spec_version = params.spec_version.as_deref().unwrap_or("v1");
+
+    if let Some(fixture_id) = params.fixture_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let fixture = crate::contract_specs::simulation_fixture_by_id(
+            fixture_id,
+            network,
+            spec_version,
+        )?
+        .ok_or(AppError::NotFound)?;
+        return Ok(Json(json!({
+            "network": fixture.network,
+            "spec_version": fixture.spec_version,
+            "fixture": fixture,
+        })));
+    }
+
+    let fixtures = crate::contract_specs::all_simulation_fixtures(network, spec_version)?;
+    let normalized_network = fixtures
+        .first()
+        .map(|f| f.network.clone())
+        .unwrap_or_else(|| network.to_string());
+    let normalized_version = fixtures
+        .first()
+        .map(|f| f.spec_version.clone())
+        .unwrap_or_else(|| spec_version.to_string());
+
+    Ok(Json(json!({
+        "network": normalized_network,
+        "spec_version": normalized_version,
+        "count": fixtures.len(),
+        "fixtures": fixtures,
+    })))
 }
 
 #[cfg(test)]

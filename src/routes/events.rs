@@ -70,6 +70,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/contracts", get(handlers::get_contracts))
         .route("/contracts/search", get(handlers::get_contracts_search))
         .route("/contracts/exists", get(handlers::check_contract_exists))
+        .route(
+            "/contracts/simulation-fixtures",
+            get(handlers::get_contract_simulation_fixtures),
+        )
         .route("/cross-chain/trace/{tx_hash}", get(handlers::get_cross_chain_trace))
         .route("/cross-chain/causality", get(handlers::analyze_causality))
         .route("/contracts/{contract_id}/metadata", get(handlers::get_contract_metadata))

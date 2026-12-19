@@ -102,6 +102,17 @@ let config = ConfigBuilder::new()
 | Bloom filter memory estimated > 512 MB | dedup | Warning |
 | `RATE_LIMIT_PER_MINUTE = 0` in production | rate-limit | Warning |
 
+### Typed Validation Errors (Environment & TOML)
+
+`ConfigBuilder::from_env().build()` returns `ConfigError`, which preserves human-readable messages via `ConfigError::errors()` and exposes structured `ConfigValidationError` variants via `ConfigError::typed_errors()`:
+
+- `TomlReadError` / `TomlParseError`: I/O or syntax failures when loading `CONFIG_FILE` (a missing file remains non-fatal)
+- `InvalidTomlValueType`: non-scalar TOML entries (tables, arrays, datetimes) for scalar settings
+- `InvalidInteger` / `OutOfRange` / `InvalidBoolean` / `InvalidValue`: attributed to `ConfigSource::Environment`, `ConfigSource::TomlFile { path }`, or `ConfigSource::Default`
+- `SemanticViolation`: cross-field validation failures
+
+Values for sensitive keys (`*SECRET*`, `*PASSWORD*`, `*TOKEN*`, `*KEY*`, `*DATABASE_URL*`, `*AUTH*`, `*CREDENTIAL*`, `*DSN*`) are redacted (`<redacted>`) in error messages and never written to logs.
+
 ---
 
 ## Hot Reload

@@ -302,3 +302,11 @@ fn bench_event_filtering() {
 - #591 - Performance Regression Testing
 - #556 - Contract Testing Framework
 - #267 - XDR Validation
+
+## Reusable Decoded Soroban Event Fixtures
+
+Deterministic simulation fixtures pairing a Soroban `ScSpecEntry`-generated ABI, raw event payload, expected decoded payload, and Draft-7 event JSON Schema are available both in Rust (`soroban_pulse::contract_specs::{all_simulation_fixtures, build_simulation_fixture, simulation_fixture_by_id, decode_event_with_fallback}`) and via HTTP:
+
+- `GET /v1/contracts/simulation-fixtures?network=testnet&spec_version=v1` — returns the full catalog (`sep41_transfer`, `sep41_mint`, `dex_swap`, `governance_vote`, `unknown_variant`).
+- `GET /v1/contracts/simulation-fixtures?network=mainnet&spec_version=v1&fixture_id=sep41_transfer` — returns a single fixture (`404` if unknown).
+- Network (`testnet`, `mainnet`, `futurenet`, `standalone`) and `spec_version` boundaries are strictly validated (`400` on invalid input). Unknown event variants decode explicitly to `{ "status": "unknown_event", "decoded": null, "raw": ... }`.

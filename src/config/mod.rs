@@ -14,33 +14,145 @@ pub use reload::{
     OperationalConfigSnapshot, RejectedConfigUpdate,
 };
 
-/// Load an optional TOML config file. Returns an empty table if the file is
-/// absent or CONFIG_FILE is not set — never an error.
-fn load_config_file() -> toml::Table {
-    let path = match env::var("CONFIG_FILE") {
-        Ok(p) if !p.is_empty() => p,
-        _ => return toml::Table::new(),
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => contents.parse::<toml::Table>().unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse config file '{path}': {e}");
-            toml::Table::new()
+/// Format a raw configuration value safely for error reporting, redacting any
+/// sensitive key.
+fn redact_for_error(key: &str, raw: &str) -> String {
+    if is_sensitive_config_key(key) {
+        "<redacted>".to_string()
+    } else {
+        format!("{raw:?}")
+    }
+}
+
+/// Load a TOML configuration file from `path`, returning a typed
+/// [`ConfigValidationError`] on read or syntax failures.
+///
+/// A missing file (`ErrorKind::NotFound`) is intentionally treated as empty
+/// rather than an error so optional `CONFIG_FILE` paths remain backward
+/// compatible.
+pub fn load_config_file_checked(path: &str) -> Result<toml::Table, ConfigValidationError> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => contents.parse::<toml::Table>().map_err(|e| {
+            ConfigValidationError::TomlParseError {
+                path: path.to_string(),
+                message: e.to_string(),
+            }
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(e) => {
-            eprintln!("Warning: could not read config file '{path}': {e}");
-            toml::Table::new()
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(e) => Err(ConfigValidationError::TomlReadError {
+            path: path.to_string(),
+            message: e.to_string(),
+        }),
+    }
+}
+
+/// Convert a TOML scalar value (`string`, `integer`, `float`, `boolean`) into
+/// its string representation, returning [`ConfigValidationError::InvalidTomlValueType`]
+/// for structured or unsupported TOML types (`array`, `table`, `datetime`).
+pub fn lookup_toml_scalar(
+    key: &str,
+    file: &toml::Table,
+    path: &str,
+) -> Result<Option<String>, ConfigValidationError> {
+    let Some(val) = file.get(key) else {
+        return Ok(None);
+    };
+    match val {
+        toml::Value::String(s) => Ok(Some(s.clone())),
+        toml::Value::Integer(i) => Ok(Some(i.to_string())),
+        toml::Value::Float(f) => Ok(Some(f.to_string())),
+        toml::Value::Boolean(b) => Ok(Some(b.to_string())),
+        other => Err(ConfigValidationError::InvalidTomlValueType {
+            key: key.to_string(),
+            path: path.to_string(),
+            actual_type: other.type_str().to_string(),
+            expected_type: "string, integer, float, or boolean".to_string(),
+        }),
+    }
+}
+
+/// Validate that every entry in a loaded TOML config table has a supported
+/// scalar type. Any unsupported entries (tables, arrays, datetimes) are
+/// recorded as typed [`ConfigValidationError::InvalidTomlValueType`] errors.
+fn validate_toml_table_scalars(
+    file: &toml::Table,
+    path: &str,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) {
+    for key in file.keys() {
+        if let Err(err) = lookup_toml_scalar(key, file, path) {
+            errors.push(format!("  {err}"));
+            typed_errors.push(err);
         }
     }
 }
 
-/// Return the env var value if set, otherwise fall back to the TOML table.
+/// Load the optional TOML config file specified by `CONFIG_FILE`, collecting
+/// any typed read/parse errors instead of silently ignoring them.
+fn load_config_file_with_errors() -> (toml::Table, Option<String>, Vec<ConfigValidationError>) {
+    let path = match env::var("CONFIG_FILE") {
+        Ok(p) if !p.is_empty() => p,
+        _ => return (toml::Table::new(), None, Vec::new()),
+    };
+    match load_config_file_checked(&path) {
+        Ok(table) => (table, Some(path), Vec::new()),
+        Err(err) => (toml::Table::new(), Some(path), vec![err]),
+    }
+}
+
+/// Load an optional TOML config file. Returns an empty table if the file is
+/// absent or CONFIG_FILE is not set — never an error.
+fn load_config_file() -> toml::Table {
+    let (table, _path, errs) = load_config_file_with_errors();
+    for err in errs {
+        eprintln!("Warning: {err}");
+    }
+    table
+}
+
+/// Return the env var value if set, otherwise fall back to the TOML table
+/// (supporting string, integer, float, and boolean TOML scalars).
 fn env_or_file(key: &str, file: &toml::Table) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty()).or_else(|| {
-        file.get(key)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+        file.get(key).and_then(|v| match v {
+            toml::Value::String(s) => Some(s.clone()),
+            toml::Value::Integer(i) => Some(i.to_string()),
+            toml::Value::Float(f) => Some(f.to_string()),
+            toml::Value::Boolean(b) => Some(b.to_string()),
+            _ => None,
+        })
     })
+}
+
+/// Return `(value, source)` for a configuration key, preferring the process
+/// environment over `CONFIG_FILE` and falling back to `default`.
+fn env_or_file_sourced(
+    key: &str,
+    file: &toml::Table,
+    file_path: Option<&str>,
+    default: &str,
+) -> (String, ConfigSource) {
+    if let Ok(v) = env::var(key) {
+        if !v.is_empty() {
+            return (v, ConfigSource::Environment);
+        }
+    }
+    if let Some(v) = file.get(key).and_then(|v| match v {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        toml::Value::Float(f) => Some(f.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }) {
+        return (
+            v,
+            ConfigSource::TomlFile {
+                path: file_path.unwrap_or("<config.toml>").to_string(),
+            },
+        );
+    }
+    (default.to_string(), ConfigSource::Default)
 }
 
 /// Like `env_or_file` but returns a default string when neither source has the key.
@@ -1603,9 +1715,37 @@ where
     T: std::str::FromStr,
 {
     raw.parse::<T>().ok().or_else(|| {
+        let display_val = redact_for_error(var, raw);
         errors.push(format!(
-            "  {var}={raw:?} is not a valid integer. Expected a positive integer (e.g., {example})."
+            "  {var}={display_val} is not a valid integer. Expected a positive integer (e.g., {example})."
         ));
+        None
+    })
+}
+
+/// Parse an integer setting with explicit source attribution, recording both
+/// the human-readable message and a typed [`ConfigValidationError::InvalidInteger`].
+fn parse_int_sourced<T>(
+    var: &str,
+    raw: &str,
+    source: ConfigSource,
+    example: &str,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    raw.parse::<T>().ok().or_else(|| {
+        let display_val = redact_for_error(var, raw);
+        errors.push(format!(
+            "  {var}={display_val} ({source}) is not a valid integer. Expected a positive integer (e.g., {example})."
+        ));
+        typed_errors.push(ConfigValidationError::InvalidInteger {
+            key: var.to_string(),
+            source,
+            expected: format!("a positive integer (e.g., {example})"),
+        });
         None
     })
 }
@@ -1616,9 +1756,36 @@ fn parse_bool(var: &str, raw: &str, errors: &mut Vec<String>) -> Option<bool> {
         "true" | "1" | "yes" | "y" => Some(true),
         "false" | "0" | "no" | "n" => Some(false),
         _ => {
+            let display_val = redact_for_error(var, raw);
             errors.push(format!(
-                "  {var}={raw:?} is not a valid boolean. Expected true or false (e.g., true)."
+                "  {var}={display_val} is not a valid boolean. Expected true or false (e.g., true)."
             ));
+            None
+        }
+    }
+}
+
+/// Parse a boolean setting with explicit source attribution, recording both
+/// the human-readable message and a typed [`ConfigValidationError::InvalidBoolean`].
+fn parse_bool_sourced(
+    var: &str,
+    raw: &str,
+    source: ConfigSource,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "y" => Some(true),
+        "false" | "0" | "no" | "n" => Some(false),
+        _ => {
+            let display_val = redact_for_error(var, raw);
+            errors.push(format!(
+                "  {var}={display_val} ({source}) is not a valid boolean. Expected true or false (e.g., true)."
+            ));
+            typed_errors.push(ConfigValidationError::InvalidBoolean {
+                key: var.to_string(),
+                source,
+            });
             None
         }
     }
@@ -1639,15 +1806,72 @@ where
     match raw.parse::<T>() {
         Ok(v) if v >= min && v <= max => Some(v),
         Ok(v) => {
+            let display_val = if is_sensitive_config_key(var) {
+                "<redacted>".to_string()
+            } else {
+                v.to_string()
+            };
             errors.push(format!(
-                "  {var}={v} is out of range. Expected a value between {min} and {max} (e.g., {example})."
+                "  {var}={display_val} is out of range. Expected a value between {min} and {max} (e.g., {example})."
             ));
             None
         }
         Err(_) => {
+            let display_val = redact_for_error(var, raw);
             errors.push(format!(
-                "  {var}={raw:?} is not a valid integer. Expected a value between {min} and {max} (e.g., {example})."
+                "  {var}={display_val} is not a valid integer. Expected a value between {min} and {max} (e.g., {example})."
             ));
+            None
+        }
+    }
+}
+
+/// Parse a bounded integer setting with explicit source attribution, recording
+/// both the human-readable message and a typed [`ConfigValidationError`].
+#[allow(dead_code)]
+fn parse_int_range_sourced<T>(
+    var: &str,
+    raw: &str,
+    source: ConfigSource,
+    min: T,
+    max: T,
+    example: &str,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) -> Option<T>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    match raw.parse::<T>() {
+        Ok(v) if v >= min && v <= max => Some(v),
+        Ok(v) => {
+            let display_val = if is_sensitive_config_key(var) {
+                "<redacted>".to_string()
+            } else {
+                v.to_string()
+            };
+            errors.push(format!(
+                "  {var}={display_val} ({source}) is out of range. Expected a value between {min} and {max} (e.g., {example})."
+            ));
+            typed_errors.push(ConfigValidationError::OutOfRange {
+                key: var.to_string(),
+                source,
+                min: min.to_string(),
+                max: max.to_string(),
+                expected: format!("a value between {min} and {max} (e.g., {example})"),
+            });
+            None
+        }
+        Err(_) => {
+            let display_val = redact_for_error(var, raw);
+            errors.push(format!(
+                "  {var}={display_val} ({source}) is not a valid integer. Expected a value between {min} and {max} (e.g., {example})."
+            ));
+            typed_errors.push(ConfigValidationError::InvalidInteger {
+                key: var.to_string(),
+                source,
+                expected: format!("a value between {min} and {max} (e.g., {example})"),
+            });
             None
         }
     }
@@ -1753,11 +1977,15 @@ impl Config {
     }
 
     /// Read every setting from the environment / `CONFIG_FILE`, collecting
-    /// parse errors instead of aborting. Cross-field and semantic validation
-    /// happens once, in [`ConfigBuilder::build`] (issue #1247).
-    fn read_env() -> (Self, Vec<String>) {
-        let file = load_config_file();
-        let mut errors: Vec<String> = Vec::new();
+    /// both human-readable and typed [`ConfigValidationError`]s instead of
+    /// aborting. Cross-field and semantic validation happens once, in
+    /// [`ConfigBuilder::build`] (issue #1247).
+    fn read_env_typed() -> (Self, Vec<String>, Vec<ConfigValidationError>) {
+        let (file, file_path, mut typed_errors) = load_config_file_with_errors();
+        let mut errors: Vec<String> = typed_errors.iter().map(|e| format!("  {e}")).collect();
+        if let Some(ref path) = file_path {
+            validate_toml_table_scalars(&file, path, &mut errors, &mut typed_errors);
+        }
 
         let environment =
             Environment::from_str(&env_or_file_or("ENVIRONMENT", &file, "development"));
@@ -1766,11 +1994,15 @@ impl Config {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
             .unwrap_or(false);
 
-        let start_ledger = parse_int::<u64>(
+        let (start_ledger_raw, start_ledger_src) =
+            env_or_file_sourced("START_LEDGER", &file, file_path.as_deref(), "0");
+        let start_ledger = parse_int_sourced::<u64>(
             "START_LEDGER",
-            &env_or_file_or("START_LEDGER", &file, "0"),
+            &start_ledger_raw,
+            start_ledger_src,
             "0",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(0);
 
@@ -1778,11 +2010,15 @@ impl Config {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
             .unwrap_or(false);
 
-        let port = parse_int::<u16>(
+        let (port_raw, port_src) =
+            env_or_file_sourced("PORT", &file, file_path.as_deref(), "3000");
+        let port = parse_int_sourced::<u16>(
             "PORT",
-            &env_or_file_or("PORT", &file, "3000"),
+            &port_raw,
+            port_src,
             "3000",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(3000);
 
@@ -1805,50 +2041,74 @@ impl Config {
             read_rpc_fallback_urls(),
         );
 
-        let db_max_connections = parse_int::<u32>(
+        let (db_max_raw, db_max_src) =
+            env_or_file_sourced("DB_MAX_CONNECTIONS", &file, file_path.as_deref(), "10");
+        let db_max_connections = parse_int_sourced::<u32>(
             "DB_MAX_CONNECTIONS",
-            &env_or_file_or("DB_MAX_CONNECTIONS", &file, "10"),
+            &db_max_raw,
+            db_max_src,
             "10",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(10);
 
-        let db_min_connections = parse_int::<u32>(
+        let (db_min_raw, db_min_src) =
+            env_or_file_sourced("DB_MIN_CONNECTIONS", &file, file_path.as_deref(), "2");
+        let db_min_connections = parse_int_sourced::<u32>(
             "DB_MIN_CONNECTIONS",
-            &env_or_file_or("DB_MIN_CONNECTIONS", &file, "2"),
+            &db_min_raw,
+            db_min_src,
             "2",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(2);
 
-        let db_idle_timeout_secs = parse_int::<u64>(
+        let (db_idle_raw, db_idle_src) =
+            env_or_file_sourced("DB_IDLE_TIMEOUT_SECS", &file, file_path.as_deref(), "600");
+        let db_idle_timeout_secs = parse_int_sourced::<u64>(
             "DB_IDLE_TIMEOUT_SECS",
-            &env_or_file_or("DB_IDLE_TIMEOUT_SECS", &file, "600"),
+            &db_idle_raw,
+            db_idle_src,
             "600",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(600);
 
-        let db_max_lifetime_secs = parse_int::<u64>(
+        let (db_life_raw, db_life_src) =
+            env_or_file_sourced("DB_MAX_LIFETIME_SECS", &file, file_path.as_deref(), "1800");
+        let db_max_lifetime_secs = parse_int_sourced::<u64>(
             "DB_MAX_LIFETIME_SECS",
-            &env_or_file_or("DB_MAX_LIFETIME_SECS", &file, "1800"),
+            &db_life_raw,
+            db_life_src,
             "1800",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(1800);
 
-        let db_test_before_acquire = parse_bool(
+        let (db_test_raw, db_test_src) =
+            env_or_file_sourced("DB_TEST_BEFORE_ACQUIRE", &file, file_path.as_deref(), "true");
+        let db_test_before_acquire = parse_bool_sourced(
             "DB_TEST_BEFORE_ACQUIRE",
-            &env_or_file_or("DB_TEST_BEFORE_ACQUIRE", &file, "true"),
+            &db_test_raw,
+            db_test_src,
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(true);
 
-        let rpc_connect_timeout_secs = parse_int::<u64>(
+        let (rpc_conn_raw, rpc_conn_src) =
+            env_or_file_sourced("RPC_CONNECT_TIMEOUT_SECS", &file, file_path.as_deref(), "5");
+        let rpc_connect_timeout_secs = parse_int_sourced::<u64>(
             "RPC_CONNECT_TIMEOUT_SECS",
-            &env_or_file_or("RPC_CONNECT_TIMEOUT_SECS", &file, "5"),
+            &rpc_conn_raw,
+            rpc_conn_src,
             "5",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(5);
 
@@ -2654,6 +2914,12 @@ impl Config {
             correlation_window_secs,
             incident_detector_interval_secs,
         };
+        (config, errors, typed_errors)
+    }
+
+    #[allow(dead_code)]
+    fn read_env() -> (Self, Vec<String>) {
+        let (config, errors, _typed) = Self::read_env_typed();
         (config, errors)
     }
 }
@@ -3294,5 +3560,121 @@ mod tests {
         assert_eq!(clamp("1"), 10);
         assert_eq!(clamp("1000"), 300);
         assert_eq!(clamp("garbage"), 30);
+    }
+
+    // --- Issue #1762: typed validation errors for env and TOML config loading ---
+
+    #[test]
+    fn malformed_toml_returns_typed_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.toml");
+        std::fs::write(&path, "PORT = [unterminated\n").unwrap();
+        let err = load_config_file_checked(path.to_str().unwrap()).unwrap_err();
+        assert!(matches!(err, ConfigValidationError::TomlParseError { .. }));
+    }
+
+    #[test]
+    fn toml_non_scalar_value_returns_typed_type_error() {
+        let table: toml::Table = "PORT = [8080, 9090]\nNESTED = { a = 1 }\nOK = 42\n"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            lookup_toml_scalar("OK", &table, "config.toml").unwrap(),
+            Some("42".to_string())
+        );
+        let err = lookup_toml_scalar("PORT", &table, "config.toml").unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigValidationError::InvalidTomlValueType {
+                ref key,
+                ref actual_type,
+                ..
+            } if key == "PORT" && actual_type == "array"
+        ));
+        let err2 = lookup_toml_scalar("NESTED", &table, "config.toml").unwrap_err();
+        assert!(matches!(
+            err2,
+            ConfigValidationError::InvalidTomlValueType {
+                ref key,
+                ref actual_type,
+                ..
+            } if key == "NESTED" && actual_type == "table"
+        ));
+    }
+
+    #[test]
+    fn parse_sourced_helpers_emit_typed_errors_and_redact_secrets() {
+        let mut errors = Vec::new();
+        let mut typed = Vec::new();
+
+        let res = parse_int_sourced::<u16>(
+            "PORT",
+            "not-a-port",
+            ConfigSource::TomlFile {
+                path: "/etc/pulse.toml".to_string(),
+            },
+            "3000",
+            &mut errors,
+            &mut typed,
+        );
+        assert!(res.is_none());
+        assert!(matches!(
+            &typed[0],
+            ConfigValidationError::InvalidInteger {
+                key,
+                source: ConfigSource::TomlFile { path },
+                ..
+            } if key == "PORT" && path == "/etc/pulse.toml"
+        ));
+
+        let bool_res = parse_bool_sourced(
+            "DB_TEST_BEFORE_ACQUIRE",
+            "maybe",
+            ConfigSource::Environment,
+            &mut errors,
+            &mut typed,
+        );
+        assert!(bool_res.is_none());
+        assert!(matches!(
+            &typed[1],
+            ConfigValidationError::InvalidBoolean {
+                key,
+                source: ConfigSource::Environment,
+            } if key == "DB_TEST_BEFORE_ACQUIRE"
+        ));
+
+        let range_res = parse_int_range_sourced::<u32>(
+            "DB_MAX_CONNECTIONS",
+            "99999",
+            ConfigSource::Environment,
+            1,
+            500,
+            "10",
+            &mut errors,
+            &mut typed,
+        );
+        assert!(range_res.is_none());
+        assert!(matches!(
+            &typed[2],
+            ConfigValidationError::OutOfRange {
+                key,
+                source: ConfigSource::Environment,
+                ..
+            } if key == "DB_MAX_CONNECTIONS"
+        ));
+
+        // Ensure secret values are never leaked into error messages.
+        let mut secret_errors = Vec::new();
+        let mut secret_typed = Vec::new();
+        let _ = parse_int_sourced::<u64>(
+            "WEBHOOK_SECRET_TTL",
+            "super-secret-value-12345",
+            ConfigSource::Environment,
+            "60",
+            &mut secret_errors,
+            &mut secret_typed,
+        );
+        assert!(secret_errors[0].contains("<redacted>"));
+        assert!(!secret_errors[0].contains("super-secret-value-12345"));
     }
 }

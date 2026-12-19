@@ -27,6 +27,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -96,6 +97,47 @@ impl Default for AdaptivePoolConfig {
             config_variant: "default".to_string(),
             config_version: 1,
         }
+    }
+}
+
+impl AdaptivePoolConfig {
+    /// Validate untrusted runtime configuration before applying it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.min_connections_floor == 0 {
+            return Err("min_connections_floor must be at least 1".to_string());
+        }
+        if self.max_connections_ceiling < self.min_connections_floor {
+            return Err(format!(
+                "max_connections_ceiling ({}) must be >= min_connections_floor ({})",
+                self.max_connections_ceiling, self.min_connections_floor
+            ));
+        }
+        if self.max_connections_ceiling > 10_000 {
+            return Err("max_connections_ceiling must not exceed 10000".to_string());
+        }
+        if self.sample_interval_secs == 0 {
+            return Err("sample_interval_secs must be at least 1".to_string());
+        }
+        if self.health_check_interval_secs == 0 {
+            return Err("health_check_interval_secs must be at least 1".to_string());
+        }
+        if self.stale_connection_age_secs == 0 {
+            return Err("stale_connection_age_secs must be at least 1".to_string());
+        }
+        let variant = self.config_variant.trim();
+        if variant.is_empty() || variant.len() > 64 {
+            return Err("config_variant must be between 1 and 64 characters".to_string());
+        }
+        if !variant
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(
+                "config_variant may only contain ASCII letters, digits, '-', '_', and '.'"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -291,8 +333,57 @@ impl DemandPredictor {
 // Adaptive tuner state
 // ---------------------------------------------------------------------------
 
+/// Action chosen by the adaptive pool tuner on a given cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuningAction {
+    /// Sliding window has not yet reached full capacity.
+    WarmingUp,
+    /// Adaptive tuning is disabled in the active configuration.
+    Disabled,
+    /// Utilization is within normal operating bounds; no change recommended.
+    Hold,
+    /// Sustained high utilization triggered a scale-up recommendation.
+    ScaleUp,
+    /// Sustained low utilization triggered a scale-down recommendation.
+    ScaleDown,
+}
+
+/// Structured, deterministic explanation of why a [`TuningSnapshot`] reached
+/// its recommendation. Enables operators to audit decisions and replay inputs
+/// offline to reproduce identical outcomes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TuningExplanation {
+    /// Categorical decision taken on this cycle.
+    pub action: TuningAction,
+    /// Human-readable rationale for the decision.
+    pub reason: String,
+    /// Number of utilization samples currently in the sliding window.
+    pub window_samples: usize,
+    /// Required sliding-window capacity before scaling activates.
+    pub window_capacity: usize,
+    /// Fraction of samples at or above `high_water_threshold`.
+    pub fraction_above_high_water: f64,
+    /// Fraction of samples strictly below `low_water_threshold`.
+    pub fraction_below_low_water: f64,
+    /// High-water utilization threshold applied.
+    pub high_water_threshold: f64,
+    /// Low-water utilization threshold applied.
+    pub low_water_threshold: f64,
+    /// Window fraction threshold required to trigger scale-up.
+    pub scale_up_fraction_threshold: f64,
+    /// Window fraction threshold required to trigger scale-down.
+    pub scale_down_fraction_threshold: f64,
+    /// Whether the target recommendation was clamped by `min_connections_floor`
+    /// or `max_connections_ceiling`.
+    pub clamped_by_bound: bool,
+    /// Deterministic SHA-256 hex digest of the canonical inputs, config bounds,
+    /// and resulting decision for reproducibility verification.
+    pub inputs_digest: String,
+}
+
 /// Snapshot produced by the adaptive tuner on each cycle.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuningSnapshot {
     /// Current recommended minimum connections.
     pub recommended_min: u32,
@@ -312,6 +403,265 @@ pub struct TuningSnapshot {
     pub predicted_utilization: f64,
     /// Standard deviation of recent utilization samples
     pub utilization_std_dev: f64,
+    /// Explainable and reproducible decision metadata for this cycle.
+    pub explanation: TuningExplanation,
+}
+
+/// Deterministic, side-effect-free adaptive tuning state machine.
+///
+/// Both the live background monitor ([`spawn_adaptive_monitor`]) and offline
+/// replay ([`AdaptiveTunerEngine::replay`]) execute through [`Self::step`],
+/// guaranteeing that identical utilization sequences and configurations produce
+/// identical recommendations, explanations, and input digests.
+#[derive(Debug)]
+pub struct AdaptiveTunerEngine {
+    window: UtilizationWindow,
+    demand_predictor: DemandPredictor,
+    recommended_min: u32,
+    recommended_max: u32,
+}
+
+impl AdaptiveTunerEngine {
+    /// Create a new engine with the default production sliding window size.
+    pub fn new(current_min: u32, current_max: u32) -> Self {
+        Self::with_window_size(current_min, current_max, WINDOW_SIZE)
+    }
+
+    /// Create a new engine with a custom sliding window capacity (clamped to >= 1).
+    pub fn with_window_size(current_min: u32, current_max: u32, window_size: usize) -> Self {
+        Self {
+            window: UtilizationWindow::new(window_size.max(1)),
+            demand_predictor: DemandPredictor::new(),
+            recommended_min: current_min,
+            recommended_max: current_max,
+        }
+    }
+
+    /// Advance the tuner by one utilization observation and return an
+    /// explainable [`TuningSnapshot`].
+    ///
+    /// Non-finite samples are treated as `0.0`; out-of-range values are clamped
+    /// to `[0.0, 1.0]`.
+    pub fn step(
+        &mut self,
+        raw_utilization: f64,
+        config: &AdaptivePoolConfig,
+        timestamp_secs: u64,
+    ) -> TuningSnapshot {
+        let utilization = if raw_utilization.is_finite() {
+            raw_utilization.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        self.window.push(utilization);
+
+        let avg_util = self.window.average();
+        let frac_above = self.window.fraction_above(HIGH_WATER);
+        let frac_below = self.window.fraction_below(LOW_WATER);
+        let window_samples = self.window.samples.len();
+        let window_capacity = self.window.capacity;
+        let is_full = self.window.is_full();
+
+        let scale_up = config.adaptive_enabled && is_full && frac_above >= SCALE_UP_FRACTION;
+        let scale_down = config.adaptive_enabled && is_full && frac_below >= SCALE_DOWN_FRACTION;
+
+        let mut clamped_by_bound = false;
+        let (action, reason) = if !config.adaptive_enabled {
+            (
+                TuningAction::Disabled,
+                "adaptive tuning is disabled in runtime configuration".to_string(),
+            )
+        } else if !is_full {
+            (
+                TuningAction::WarmingUp,
+                format!(
+                    "sliding window warming up ({window_samples}/{window_capacity} samples collected)"
+                ),
+            )
+        } else if scale_up {
+            let prev_max = self.recommended_max;
+            let uncapped = (prev_max as f64 * 1.25).ceil() as u32;
+            let new_max = uncapped.min(config.max_connections_ceiling);
+            clamped_by_bound = uncapped > config.max_connections_ceiling;
+            if new_max > prev_max {
+                self.recommended_max = new_max;
+                (
+                    TuningAction::ScaleUp,
+                    format!(
+                        "scale-up triggered: {:.1}% of window >= {:.1}% high-water mark (threshold {:.1}%), recommended_max raised {} -> {}{}",
+                        frac_above * 100.0,
+                        HIGH_WATER * 100.0,
+                        SCALE_UP_FRACTION * 100.0,
+                        prev_max,
+                        new_max,
+                        if clamped_by_bound {
+                            format!(" (clamped at ceiling {})", config.max_connections_ceiling)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                )
+            } else {
+                clamped_by_bound = true;
+                (
+                    TuningAction::ScaleUp,
+                    format!(
+                        "scale-up condition met ({:.1}% >= {:.1}%) but recommended_max is already at ceiling {}",
+                        frac_above * 100.0,
+                        SCALE_UP_FRACTION * 100.0,
+                        config.max_connections_ceiling
+                    ),
+                )
+            }
+        } else if scale_down {
+            let prev_min = self.recommended_min;
+            let uncapped = (prev_min as f64 * 0.75).floor() as u32;
+            let new_min = uncapped.max(config.min_connections_floor);
+            clamped_by_bound = uncapped < config.min_connections_floor;
+            if new_min < prev_min {
+                self.recommended_min = new_min;
+                (
+                    TuningAction::ScaleDown,
+                    format!(
+                        "scale-down triggered: {:.1}% of window < {:.1}% low-water mark (threshold {:.1}%), recommended_min lowered {} -> {}{}",
+                        frac_below * 100.0,
+                        LOW_WATER * 100.0,
+                        SCALE_DOWN_FRACTION * 100.0,
+                        prev_min,
+                        new_min,
+                        if clamped_by_bound {
+                            format!(" (clamped at floor {})", config.min_connections_floor)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                )
+            } else {
+                clamped_by_bound = true;
+                (
+                    TuningAction::ScaleDown,
+                    format!(
+                        "scale-down condition met ({:.1}% >= {:.1}%) but recommended_min is already at floor {}",
+                        frac_below * 100.0,
+                        SCALE_DOWN_FRACTION * 100.0,
+                        config.min_connections_floor
+                    ),
+                )
+            }
+        } else {
+            (
+                TuningAction::Hold,
+                format!(
+                    "steady utilization (avg {:.1}%, {:.1}% above high-water, {:.1}% below low-water); keeping min={}, max={}",
+                    avg_util * 100.0,
+                    frac_above * 100.0,
+                    frac_below * 100.0,
+                    self.recommended_min,
+                    self.recommended_max
+                ),
+            )
+        };
+
+        let predicted_util = self.demand_predictor.update(utilization);
+        let std_dev = self.window.standard_deviation();
+
+        let inputs_digest = Self::compute_inputs_digest(
+            utilization,
+            window_samples,
+            window_capacity,
+            avg_util,
+            frac_above,
+            frac_below,
+            config,
+            action,
+            self.recommended_min,
+            self.recommended_max,
+        );
+
+        TuningSnapshot {
+            recommended_min: self.recommended_min,
+            recommended_max: self.recommended_max,
+            avg_utilization: avg_util,
+            scale_up_advised: scale_up,
+            scale_down_advised: scale_down,
+            config_version: config.config_version,
+            timestamp_secs,
+            predicted_utilization: predicted_util,
+            utilization_std_dev: std_dev,
+            explanation: TuningExplanation {
+                action,
+                reason,
+                window_samples,
+                window_capacity,
+                fraction_above_high_water: frac_above,
+                fraction_below_low_water: frac_below,
+                high_water_threshold: HIGH_WATER,
+                low_water_threshold: LOW_WATER,
+                scale_up_fraction_threshold: SCALE_UP_FRACTION,
+                scale_down_fraction_threshold: SCALE_DOWN_FRACTION,
+                clamped_by_bound,
+                inputs_digest,
+            },
+        }
+    }
+
+    /// Deterministically replay a sequence of utilization samples using a fixed
+    /// configuration and starting timestamp. Each sample advances the timestamp
+    /// by `config.sample_interval_secs.max(1)`.
+    pub fn replay(
+        samples: &[f64],
+        config: &AdaptivePoolConfig,
+        current_min: u32,
+        current_max: u32,
+        start_timestamp_secs: u64,
+    ) -> Vec<TuningSnapshot> {
+        let mut engine = Self::new(current_min, current_max);
+        let step_secs = config.sample_interval_secs.max(1);
+        samples
+            .iter()
+            .enumerate()
+            .map(|(idx, &sample)| {
+                let ts = start_timestamp_secs.saturating_add((idx as u64).saturating_mul(step_secs));
+                engine.step(sample, config, ts)
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_inputs_digest(
+        utilization: f64,
+        window_samples: usize,
+        window_capacity: usize,
+        avg_util: f64,
+        frac_above: f64,
+        frac_below: f64,
+        config: &AdaptivePoolConfig,
+        action: TuningAction,
+        recommended_min: u32,
+        recommended_max: u32,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        let canonical = format!(
+            "v1|u={:.6}|n={}/{}|avg={:.6}|hi={:.6}|lo={:.6}|en={}|floor={}|ceil={}|cv={}|var={}|act={:?}|rmin={}|rmax={}",
+            utilization,
+            window_samples,
+            window_capacity,
+            avg_util,
+            frac_above,
+            frac_below,
+            config.adaptive_enabled,
+            config.min_connections_floor,
+            config.max_connections_ceiling,
+            config.config_version,
+            config.config_variant,
+            action,
+            recommended_min,
+            recommended_max,
+        );
+        hasher.update(canonical.as_bytes());
+        hex::encode(hasher.finalize())
+    }
 }
 
 /// Shared adaptive tuner state, accessible from HTTP handlers.
@@ -349,9 +699,11 @@ impl AdaptiveTunerState {
         (state, rx)
     }
 
-    /// Apply a new runtime configuration (hot-reload). Saves current config to
-    /// history before applying so it can be rolled back.
+    /// Apply a new runtime configuration (hot-reload). Validates untrusted
+    /// inputs first, then saves current config to history before applying so it
+    /// can be rolled back.
     pub fn apply_config(&self, new_config: AdaptivePoolConfig) -> Result<(), String> {
+        new_config.validate()?;
         // Save current to history.
         {
             let current = self.config_tx.borrow().clone();
@@ -421,11 +773,8 @@ pub fn spawn_adaptive_monitor(
     let state_clone = Arc::clone(&state);
 
     tokio::spawn(async move {
-        let mut window = UtilizationWindow::new(WINDOW_SIZE);
+        let mut engine = AdaptiveTunerEngine::new(current_min, current_max);
         let mut last_health_check = Instant::now();
-        let mut recommended_min = current_min;
-        let mut recommended_max = current_max;
-        let mut demand_predictor = DemandPredictor::new();
 
         loop {
             // Reload config if it has changed.
@@ -447,8 +796,6 @@ pub fn spawn_adaptive_monitor(
                 0.0
             };
 
-            window.push(utilization);
-
             // Approximate queue depth as connections beyond idle but approaching max.
             let queue_depth = if active as f64 > current_max as f64 * 0.9 {
                 (active as f64 - current_max as f64 * 0.9).max(0.0) as u64
@@ -456,42 +803,6 @@ pub fn spawn_adaptive_monitor(
                 0
             };
             counters.update_queue_depth(queue_depth);
-
-            // --- Adaptive sizing recommendations ---------------------------------
-            let avg_util = window.average();
-            let scale_up = config.adaptive_enabled
-                && window.is_full()
-                && window.fraction_above(HIGH_WATER) >= SCALE_UP_FRACTION;
-            let scale_down = config.adaptive_enabled
-                && window.is_full()
-                && window.fraction_below(LOW_WATER) >= SCALE_DOWN_FRACTION;
-
-            if scale_up {
-                let new_max = (recommended_max as f64 * 1.25)
-                    .ceil() as u32
-                    .min(config.max_connections_ceiling);
-                if new_max > recommended_max {
-                    recommended_max = new_max;
-                    warn!(
-                        recommended_max,
-                        avg_utilization = format!("{:.1}%", avg_util * 100.0),
-                        config_variant = %config.config_variant,
-                        "Adaptive tuner: scale-up recommended — restart with DB_MAX_CONNECTIONS={recommended_max}"
-                    );
-                }
-            } else if scale_down {
-                let new_min = ((recommended_min as f64 * 0.75).floor() as u32)
-                    .max(config.min_connections_floor);
-                if new_min < recommended_min {
-                    recommended_min = new_min;
-                    info!(
-                        recommended_min,
-                        avg_utilization = format!("{:.1}%", avg_util * 100.0),
-                        config_variant = %config.config_variant,
-                        "Adaptive tuner: scale-down recommended — restart with DB_MIN_CONNECTIONS={recommended_min}"
-                    );
-                }
-            }
 
             // --- Health checks ---------------------------------------------------
             if config.health_checks_enabled
@@ -513,7 +824,6 @@ pub fn spawn_adaptive_monitor(
             // --- Stale connection tracking (advisory) ----------------------------
             // SQLx recycles connections automatically, but we track the configured
             // idle timeout as a proxy for stale connection detection.
-            let stale_threshold = Duration::from_secs(config.stale_connection_age_secs);
             let since_epoch = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or(Duration::ZERO);
@@ -536,20 +846,40 @@ pub fn spawn_adaptive_monitor(
                 }
             }
 
-            // --- Publish snapshot ------------------------------------------------
-            let predicted_util = demand_predictor.update(utilization);
-            let std_dev = window.standard_deviation();
-            let snapshot = TuningSnapshot {
-                recommended_min,
-                recommended_max,
-                avg_utilization: avg_util,
-                scale_up_advised: scale_up,
-                scale_down_advised: scale_down,
-                config_version: config.config_version,
-                timestamp_secs: since_epoch.as_secs(),
-                predicted_utilization: predicted_util,
-                utilization_std_dev: std_dev,
-            };
+            // --- Deterministic adaptive sizing & snapshot ------------------------
+            let prev_max = engine.recommended_max;
+            let prev_min = engine.recommended_min;
+            let snapshot = engine.step(utilization, &config, since_epoch.as_secs());
+
+            if snapshot.explanation.action == TuningAction::ScaleUp
+                && snapshot.recommended_max > prev_max
+            {
+                warn!(
+                    recommended_max = snapshot.recommended_max,
+                    avg_utilization = format!("{:.1}%", snapshot.avg_utilization * 100.0),
+                    config_variant = %config.config_variant,
+                    reason = %snapshot.explanation.reason,
+                    inputs_digest = %snapshot.explanation.inputs_digest,
+                    "Adaptive tuner: scale-up recommended — restart with DB_MAX_CONNECTIONS={}",
+                    snapshot.recommended_max
+                );
+            } else if snapshot.explanation.action == TuningAction::ScaleDown
+                && snapshot.recommended_min < prev_min
+            {
+                info!(
+                    recommended_min = snapshot.recommended_min,
+                    avg_utilization = format!("{:.1}%", snapshot.avg_utilization * 100.0),
+                    config_variant = %config.config_variant,
+                    reason = %snapshot.explanation.reason,
+                    inputs_digest = %snapshot.explanation.inputs_digest,
+                    "Adaptive tuner: scale-down recommended — restart with DB_MIN_CONNECTIONS={}",
+                    snapshot.recommended_min
+                );
+            }
+
+            let recommended_min = snapshot.recommended_min;
+            let recommended_max = snapshot.recommended_max;
+            let avg_util = snapshot.avg_utilization;
             state_clone.store_snapshot(snapshot);
             crate::metrics::update_pool_adaptive_targets(recommended_min, recommended_max);
 
@@ -756,5 +1086,89 @@ mod tests {
         let status = AdaptivePoolStatus::from_state(&state);
         assert_eq!(status.acquire_timeouts_total, 1);
         assert_eq!(status.health_check_failures_total, 1);
+    }
+
+    #[test]
+    fn adaptive_tuner_replay_is_reproducible() {
+        let config = AdaptivePoolConfig::default();
+        let samples: Vec<f64> = (0..65)
+            .map(|i| if i < 10 { 0.3 } else { 0.85 })
+            .collect();
+
+        let run_a = AdaptiveTunerEngine::replay(&samples, &config, 4, 20, 1_700_000_000);
+        let run_b = AdaptiveTunerEngine::replay(&samples, &config, 4, 20, 1_700_000_000);
+
+        assert_eq!(run_a, run_b);
+        assert_eq!(run_a.len(), samples.len());
+        assert_eq!(run_a[0].explanation.action, TuningAction::WarmingUp);
+        assert_eq!(run_a[0].explanation.window_samples, 1);
+        assert_eq!(run_a[59].explanation.action, TuningAction::ScaleUp);
+        assert!(run_a[59].recommended_max > 20);
+        assert!(!run_a[59].explanation.inputs_digest.is_empty());
+        assert_eq!(run_a[59].explanation.inputs_digest.len(), 64);
+    }
+
+    #[test]
+    fn adaptive_tuner_explains_scale_down_and_floor_clamp() {
+        let config = AdaptivePoolConfig {
+            min_connections_floor: 3,
+            ..AdaptivePoolConfig::default()
+        };
+        let mut engine = AdaptiveTunerEngine::with_window_size(4, 20, 5);
+        for i in 0..4 {
+            let snap = engine.step(0.1, &config, 100 + i);
+            assert_eq!(snap.explanation.action, TuningAction::WarmingUp);
+        }
+        let snap = engine.step(0.1, &config, 104);
+        assert_eq!(snap.explanation.action, TuningAction::ScaleDown);
+        assert_eq!(snap.recommended_min, 3);
+        assert!(snap.explanation.reason.contains("scale-down triggered"));
+
+        // Next cycle hits the floor and explains clamping.
+        let clamped = engine.step(0.1, &config, 105);
+        assert_eq!(clamped.explanation.action, TuningAction::ScaleDown);
+        assert_eq!(clamped.recommended_min, 3);
+        assert!(clamped.explanation.clamped_by_bound);
+        assert!(clamped.explanation.reason.contains("already at floor"));
+    }
+
+    #[test]
+    fn adaptive_tuner_explains_disabled_and_sanitizes_samples() {
+        let disabled = AdaptivePoolConfig {
+            adaptive_enabled: false,
+            ..AdaptivePoolConfig::default()
+        };
+        let mut engine = AdaptiveTunerEngine::with_window_size(2, 10, 2);
+        let snap = engine.step(f64::NAN, &disabled, 100);
+        assert_eq!(snap.explanation.action, TuningAction::Disabled);
+        assert_eq!(snap.avg_utilization, 0.0);
+
+        let snap2 = engine.step(2.5, &disabled, 115);
+        assert!((snap2.avg_utilization - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adaptive_config_validation_rejects_invalid_bounds() {
+        let bad_floor = AdaptivePoolConfig {
+            min_connections_floor: 0,
+            ..AdaptivePoolConfig::default()
+        };
+        assert!(bad_floor.validate().is_err());
+
+        let inverted = AdaptivePoolConfig {
+            min_connections_floor: 50,
+            max_connections_ceiling: 10,
+            ..AdaptivePoolConfig::default()
+        };
+        assert!(inverted.validate().is_err());
+
+        let bad_variant = AdaptivePoolConfig {
+            config_variant: "bad variant\nwith newline".to_string(),
+            ..AdaptivePoolConfig::default()
+        };
+        assert!(bad_variant.validate().is_err());
+
+        let state = AdaptiveTunerState::detached(AdaptivePoolConfig::default());
+        assert!(state.apply_config(inverted).is_err());
     }
 }
