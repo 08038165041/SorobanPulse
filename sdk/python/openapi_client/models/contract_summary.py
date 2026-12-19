@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Dict, List
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
+from openapi_client.models.contract_identity import ContractIdentity
 
 class ContractSummary(BaseModel):
     """
@@ -30,7 +31,9 @@ class ContractSummary(BaseModel):
     contract_id: StrictStr
     event_count: StrictInt
     latest_ledger: StrictInt
-    __properties: ClassVar[List[str]] = ["contract_id", "event_count", "latest_ledger"]
+    network: Optional[StrictStr] = None
+    contract_identity: Optional[ContractIdentity] = None
+    __properties: ClassVar[List[str]] = ["contract_id", "event_count", "latest_ledger", "network", "contract_identity"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -85,7 +88,9 @@ class ContractSummary(BaseModel):
         _obj = cls.model_validate({
             "contract_id": obj.get("contract_id"),
             "event_count": obj.get("event_count"),
-            "latest_ledger": obj.get("latest_ledger")
+            "latest_ledger": obj.get("latest_ledger"),
+            "network": obj.get("network"),
+            "contract_identity": ContractIdentity.from_dict(obj["contract_identity"]) if obj.get("contract_identity") is not None else None,
         })
         return _obj
 

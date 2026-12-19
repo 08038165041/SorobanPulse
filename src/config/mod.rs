@@ -6,25 +6,13 @@ use url::Url;
 use secrecy::SecretString;
 
 pub mod reference;
+pub mod reload;
 mod builder;
-pub use builder::{
-    ConfigBuilder, ConfigError, ConfigSource, ConfigValidationError, DatabaseSettings, Missing,
-    RpcSettings, ServerSettings, Set,
+pub use builder::{ConfigBuilder, ConfigError, DatabaseSettings, Missing, RpcSettings, ServerSettings, Set};
+pub use reload::{
+    ConfigReloadError, ConfigReloadManager, ConfigReloadOutcome, OperationalConfigPatch,
+    OperationalConfigSnapshot, RejectedConfigUpdate,
 };
-
-/// Returns `true` when a configuration key may contain credentials or secrets
-/// whose raw values must never be echoed in validation errors or logs.
-pub fn is_sensitive_config_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.contains("SECRET")
-        || upper.contains("PASSWORD")
-        || upper.contains("TOKEN")
-        || upper.contains("KEY")
-        || upper.contains("DATABASE_URL")
-        || upper.contains("AUTH")
-        || upper.contains("CREDENTIAL")
-        || upper.contains("DSN")
-}
 
 /// Format a raw configuration value safely for error reporting, redacting any
 /// sensitive key.
@@ -193,6 +181,44 @@ fn parse_webhook_content_filter() -> Option<crate::content_filter::ContentFilter
             tracing::warn!(error = %e, "Ignoring unparseable WEBHOOK_CONTENT_FILTER");
             None
         }
+    }
+}
+
+/// Parse `STREAM_DEFAULT_FIELDS` (Issue #1767) into a validated, deduplicated
+/// list of allowlisted event field names. Unknown or malformed entries are
+/// ignored without logging raw untrusted values so startup remains safe.
+pub fn parse_stream_default_fields(raw: Option<String>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut rejected = 0usize;
+    for part in trimmed.split(',') {
+        let candidate = part.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if crate::models::PaginationParams::validate_column_name(candidate) {
+            if !fields.iter().any(|existing: &String| existing == candidate) {
+                fields.push(candidate.to_string());
+            }
+        } else {
+            rejected += 1;
+        }
+    }
+    if rejected > 0 {
+        tracing::warn!(
+            rejected_count = rejected,
+            accepted_count = fields.len(),
+            "Ignoring invalid field names in STREAM_DEFAULT_FIELDS"
+        );
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
     }
 }
 
@@ -899,6 +925,16 @@ pub struct Config {
     /// @description Number of events a slow SSE consumer may fall behind before being forcefully disconnected. 0 = disabled.
     pub sse_max_lag_before_disconnect: u64,
 
+    /// @env STREAM_DEFAULT_FIELDS
+    /// @default (none — full event payload)
+    /// @description Optional comma-separated default event field projection applied to streaming responses when the client omits the `fields` query parameter.
+    pub stream_default_fields: Option<Vec<String>>,
+
+    /// @env STREAM_MAX_PROJECTION_FIELDS
+    /// @default 16
+    /// @description Maximum number of event fields a client may request in a streaming `fields` projection (1–16).
+    pub stream_max_projection_fields: usize,
+
     /// @env INDEXER_IGNORE_CHECKPOINT
     /// @default false
     /// @description When true, the indexer ignores any persisted ledger checkpoint and always starts from START_LEDGER.
@@ -1104,6 +1140,21 @@ pub struct Config {
     /// @description When true, responses include HTTP Link preload headers for contract schema/ABI and the /v1/push/* endpoints are enabled.
     pub enable_push_preload: bool,
 
+    /// @env AUDIT_LOG_RETENTION_DAYS
+    /// @default 90
+    /// @description Bounded retention window (in days, clamped to [1, 3650]) enforced on audit-log queries (Issue #1760).
+    pub audit_log_retention_days: u32,
+
+    /// @env AUDIT_LOG_MAX_PAGE_SIZE
+    /// @default 500
+    /// @description Maximum number of audit-log rows returned per page (clamped to [1, 1000]) (Issue #1760).
+    pub audit_log_max_page_size: i64,
+
+    /// @env AUDIT_LOG_MAX_OFFSET
+    /// @default 10000
+    /// @description Maximum permitted offset for legacy offset-based audit-log pagination (clamped to [0, 100000]) (Issue #1760).
+    pub audit_log_max_offset: i64,
+
     // Issue #1147: Helm pre-install/pre-upgrade migration Job
     /// When true (default), migrations run automatically on startup before
     /// the HTTP server and indexer start.  Set RUN_MIGRATIONS_ON_STARTUP=false
@@ -1292,6 +1343,8 @@ impl Default for Config {
             sse_replay_limit: 1000,
             sse_max_connections_per_ip: 5,
             sse_max_lag_before_disconnect: 0, // 0 = disabled
+            stream_default_fields: None,
+            stream_max_projection_fields: crate::models::PaginationParams::ALLOWED_FIELDS.len(),
             indexer_ignore_checkpoint: false,
             webhook_require_https: false,
             rpc_max_events_per_page: 200,
@@ -1348,6 +1401,9 @@ impl Default for Config {
             query_cache_ttl_secs: crate::query_cache::DEFAULT_TTL_SECS,
             query_cache_max_capacity: crate::query_cache::DEFAULT_MAX_CAPACITY,
             enable_push_preload: false,
+            audit_log_retention_days: 90,
+            audit_log_max_page_size: 500,
+            audit_log_max_offset: 10_000,
             run_migrations_on_startup: true,
             serve_dashboard: false,
             dashboard_dir: "web/dist".to_string(),
@@ -2611,6 +2667,11 @@ impl Config {
             sse_max_lag_before_disconnect: env_or_file("SSE_MAX_LAG_BEFORE_DISCONNECT", &file)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            stream_default_fields: parse_stream_default_fields(env_or_file("STREAM_DEFAULT_FIELDS", &file)),
+            stream_max_projection_fields: env_or_file("STREAM_MAX_PROJECTION_FIELDS", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, crate::models::PaginationParams::ALLOWED_FIELDS.len()))
+                .unwrap_or(crate::models::PaginationParams::ALLOWED_FIELDS.len()),
             max_ledger_range: parse_int::<u64>(
                 "MAX_LEDGER_RANGE",
                 &env_or_file_or("MAX_LEDGER_RANGE", &file, "100000"),
@@ -2776,6 +2837,18 @@ impl Config {
             enable_push_preload: env_or_file("ENABLE_PUSH_PRELOAD", &file)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
                 .unwrap_or(false),
+            audit_log_retention_days: env_or_file("AUDIT_LOG_RETENTION_DAYS", &file)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(90)
+                .clamp(1, 3650),
+            audit_log_max_page_size: env_or_file("AUDIT_LOG_MAX_PAGE_SIZE", &file)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(500)
+                .clamp(1, 1000),
+            audit_log_max_offset: env_or_file("AUDIT_LOG_MAX_OFFSET", &file)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(10_000)
+                .clamp(0, 100_000),
             // Issue #1147: set to false when using the Helm migration Job so
             // that application pods skip the startup migration step.
             run_migrations_on_startup: env_or_file("RUN_MIGRATIONS_ON_STARTUP", &file)

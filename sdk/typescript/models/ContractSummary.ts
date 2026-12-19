@@ -13,6 +13,11 @@
  */
 
 import { mapValues } from '../runtime';
+import type { ContractIdentity } from './ContractIdentity';
+import {
+    ContractIdentityFromJSON,
+    ContractIdentityToJSON,
+} from './ContractIdentity';
 /**
  * 
  * @export
@@ -37,6 +42,18 @@ export interface ContractSummary {
      * @memberof ContractSummary
      */
     latestLedger: number;
+    /**
+     * Normalized Stellar network identifier (Issue #1782).
+     * @type {string}
+     * @memberof ContractSummary
+     */
+    network?: string;
+    /**
+     * Network-aware canonical contract identity (Issue #1782).
+     * @type {ContractIdentity}
+     * @memberof ContractSummary
+     */
+    contractIdentity?: ContractIdentity;
 }
 
 /**
@@ -62,6 +79,8 @@ export function ContractSummaryFromJSONTyped(json: any, ignoreDiscriminator: boo
         'contractId': json['contract_id'],
         'eventCount': json['event_count'],
         'latestLedger': json['latest_ledger'],
+        'network': json['network'] == null ? undefined : json['network'],
+        'contractIdentity': json['contract_identity'] == null ? undefined : ContractIdentityFromJSON(json['contract_identity']),
     };
 }
 
@@ -79,6 +98,8 @@ export function ContractSummaryToJSONTyped(value?: ContractSummary | null, ignor
         'contract_id': value['contractId'],
         'event_count': value['eventCount'],
         'latest_ledger': value['latestLedger'],
+        'network': value['network'],
+        'contract_identity': ContractIdentityToJSON(value['contractIdentity']),
     };
 }
 

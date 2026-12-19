@@ -2229,6 +2229,8 @@ pub async fn get_contract_summary(
                     system: row.try_get("system_events")?,
                 },
                 from_cache: true,
+                network: Some(crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url))),
+                contract_identity: crate::contract_specs::ContractIdentity::for_current_network(&contract_id, Some(&state.config.stellar_rpc_url)).ok(),
             }
         }
         // Materialized view missing or stale — fall back to direct query
@@ -2271,6 +2273,8 @@ pub async fn get_contract_summary(
                     system: row.try_get("system_events")?,
                 },
                 from_cache: false,
+                network: Some(crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url))),
+                contract_identity: crate::contract_specs::ContractIdentity::for_current_network(&contract_id, Some(&state.config.stellar_rpc_url)).ok(),
             }
         }
     };
@@ -3277,6 +3281,8 @@ pub async fn check_contract_exists(
         count > 0
     };
     
+    let network = crate::contract_specs::current_network_id(Some(&state.config.stellar_rpc_url));
+    let identity = crate::contract_specs::ContractIdentity::new(&contract_id, &network).ok();
     Ok(Json(models::ContractExistsResponse {
         contract_id: contract_id.to_string(),
         exists: exists_in_filter,
@@ -3285,6 +3291,8 @@ pub async fn check_contract_exists(
         } else {
             "database_query".to_string()
         },
+        network: Some(network),
+        contract_identity: identity,
     }))
 }
 
@@ -3314,14 +3322,19 @@ pub struct ContractExistsParams {
 pub async fn get_config(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let snap = state.config_reload.snapshot();
     Json(models::ConfigResponse {
-        log_level: std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
-        rate_limit_per_minute: state.config.rate_limit_per_minute,
-        sse_keepalive_secs: state.sse_keepalive_interval_ms / 1000,
+        config_version: snap.version,
+        last_reloaded_at: snap.last_reloaded_at,
+        log_level: snap.log_level,
+        rate_limit_per_minute: snap.rate_limit_per_minute,
+        sse_keepalive_secs: snap.sse_keepalive_secs,
         health_check_timeout_ms: state.health_check_timeout_ms,
         db_max_connections: state.config.db_max_connections,
         indexer_lag_warn_threshold: state.config.indexer_lag_warn_threshold,
-        slow_query_threshold_ms: state.config.slow_query_threshold_ms,
+        slow_query_threshold_ms: snap
+            .slow_query_threshold_ms
+            .unwrap_or(state.config.slow_query_threshold_ms),
         features: state.config.features.clone(),
     })
 }
@@ -3330,11 +3343,10 @@ pub async fn get_config(
 ///
 /// `POST /v1/admin/config/reload`
 ///
-/// Reloads supported configuration options at runtime:
-/// - Log level (RUST_LOG)
-/// - Rate limits
-/// - SSE keepalive interval
-/// - TTL settings
+/// Validates all requested updates atomically against the current operational
+/// configuration version before applying any changes. Rejected updates leave
+/// the active configuration and version untouched and are returned in
+/// `rejected_updates`. Secret values are never logged or echoed.
 ///
 /// Requires ADMIN_API_KEY.
 #[utoipa::path(
@@ -3344,33 +3356,81 @@ pub async fn get_config(
     request_body = ConfigReloadRequest,
     responses(
         (status = 200, description = "Configuration reloaded successfully", body = ConfigReloadResponse),
-        (status = 400, description = "Invalid configuration"),
+        (status = 400, description = "Configuration reload rejected with rejected_updates", body = ConfigReloadResponse),
         (status = 401, description = "Unauthorized"),
+        (status = 409, description = "Configuration version conflict"),
     )
 )]
 pub async fn reload_config(
     State(state): State<AppState>,
     Json(req): Json<models::ConfigReloadRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    use tracing::info;
-    
-    // Track which settings were updated for audit logging
-    let mut updated_settings = Vec::new();
-    
-    // Validate new config before applying
-    if let Some(ref rate_limit) = req.rate_limit_per_minute {
-        if *rate_limit == 0 {
-            return Err(AppError::Validation(
-                "rate_limit_per_minute must be > 0".to_string(),
-            ));
+) -> Result<(StatusCode, Json<models::ConfigReloadResponse>), AppError> {
+    use tracing::{info, warn};
+
+    let patch = crate::config::OperationalConfigPatch {
+        expected_version: req.expected_version,
+        log_level: req.log_level.clone(),
+        rate_limit_per_minute: req.rate_limit_per_minute,
+        rate_limit_key_per_minute: req.rate_limit_key_per_minute,
+        rate_limit_key_per_hour: req.rate_limit_key_per_hour,
+        rate_limit_key_per_day: req.rate_limit_key_per_day,
+        sse_keepalive_secs: req.sse_keepalive_secs,
+        slow_query_threshold_ms: req.slow_query_threshold_ms,
+        // Discard values immediately so secret/untrusted payloads never enter logs.
+        unknown_fields: req.extra.keys().cloned().collect(),
+    };
+
+    let outcome = state.config_reload.apply(&patch).map_err(|err| match err {
+        crate::config::ConfigReloadError::VersionConflict { expected, current } => {
+            AppError::conflict(format!(
+                "configuration version conflict: expected {expected}, current {current}"
+            ))
         }
-        updated_settings.push(format!("rate_limit_per_minute: {}", rate_limit));
+    })?;
+
+    if !outcome.applied {
+        let rejected_names: Vec<&str> = outcome
+            .rejected_updates
+            .iter()
+            .map(|r| r.field.as_str())
+            .collect();
+        crate::audit_logging::log_event(
+            &state.pool,
+            "CONFIG_RELOAD_REJECTED",
+            Some(&format!(
+                "Version {}: rejected fields [{}]",
+                outcome.config_version,
+                rejected_names.join(", ")
+            )),
+        )
+        .await
+        .ok();
+
+        warn!(
+            config_version = outcome.config_version,
+            rejected_fields = ?rejected_names,
+            "operational configuration reload rejected"
+        );
+
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(models::ConfigReloadResponse {
+                success: false,
+                config_version: outcome.config_version,
+                previous_version: outcome.previous_version,
+                reloaded_at: outcome.reloaded_at,
+                message: format!(
+                    "Configuration reload rejected ({} invalid or unsupported update(s)).",
+                    outcome.rejected_updates.len()
+                ),
+                updated_fields: Vec::new(),
+                rejected_updates: outcome.rejected_updates,
+            }),
+        ));
     }
 
-    // Issue #669 / #666: per-key rate limit hot-reload
+    // Apply process-level env var updates only after atomic validation succeeds.
     if let Some(v) = req.rate_limit_key_per_minute {
-        updated_settings.push(format!("rate_limit_key_per_minute: {}", v));
-        // 0 means "disable" — set the env var so the next config load picks it up
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_MINUTE");
         } else {
@@ -3378,7 +3438,6 @@ pub async fn reload_config(
         }
     }
     if let Some(v) = req.rate_limit_key_per_hour {
-        updated_settings.push(format!("rate_limit_key_per_hour: {}", v));
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_HOUR");
         } else {
@@ -3386,93 +3445,57 @@ pub async fn reload_config(
         }
     }
     if let Some(v) = req.rate_limit_key_per_day {
-        updated_settings.push(format!("rate_limit_key_per_day: {}", v));
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_DAY");
         } else {
             std::env::set_var("RATE_LIMIT_KEY_PER_DAY", v.to_string());
         }
     }
-    
     if let Some(ref log_level) = req.log_level {
-        // Validate log level is one of: trace, debug, info, warn, error
-        if !matches!(log_level.to_lowercase().as_str(), "trace" | "debug" | "info" | "warn" | "error") {
-            return Err(AppError::Validation(
-                "log_level must be one of: trace, debug, info, warn, error".to_string(),
-            ));
-        }
-        updated_settings.push(format!("log_level: {}", log_level));
-        // Note: Setting RUST_LOG at runtime requires re-initializing the tracing subscriber,
-        // which we don't do in this implementation. In production, you might use
-        // a tracing-reload crate or similar.
-        std::env::set_var("RUST_LOG", log_level);
+        std::env::set_var("RUST_LOG", log_level.trim().to_ascii_lowercase());
     }
-    
-    if let Some(ref sse_keepalive) = req.sse_keepalive_secs {
-        if *sse_keepalive < 1 || *sse_keepalive > 60 {
-            return Err(AppError::Validation(
-                "sse_keepalive_secs must be between 1 and 60".to_string(),
-            ));
-        }
-        updated_settings.push(format!("sse_keepalive_secs: {}", sse_keepalive));
-    }
-    
-    // Audit log the configuration change
-    if !updated_settings.is_empty() {
+
+    if !outcome.updated_fields.is_empty() {
         crate::audit_logging::log_event(
             &state.pool,
             "CONFIG_RELOAD",
-            Some(&format!("Updated: {}", updated_settings.join(", "))),
+            Some(&format!(
+                "Version {} -> {}: Updated {}",
+                outcome.previous_version,
+                outcome.config_version,
+                outcome.updated_fields.join(", ")
+            )),
         )
         .await
         .ok();
-        
+
         info!(
-            updated_fields = ?updated_settings,
+            previous_version = outcome.previous_version,
+            config_version = outcome.config_version,
+            updated_fields = ?outcome.updated_fields,
             "configuration reloaded dynamically"
         );
     }
-    
-    Ok(Json(models::ConfigReloadResponse {
-        success: true,
-        message: format!("Configuration reloaded. Updated {} settings.", updated_settings.len()),
-        updated_fields: updated_settings,
-    }))
+
+    Ok((
+        StatusCode::OK,
+        Json(models::ConfigReloadResponse {
+            success: true,
+            config_version: outcome.config_version,
+            previous_version: outcome.previous_version,
+            reloaded_at: outcome.reloaded_at,
+            message: format!(
+                "Configuration reloaded to version {}. Updated {} settings.",
+                outcome.config_version,
+                outcome.updated_fields.len()
+            ),
+            updated_fields: outcome.updated_fields,
+            rejected_updates: Vec::new(),
+        }),
+    ))
 }
 
-#[derive(serde::Deserialize, utoipa::ToSchema)]
-pub struct ConfigReloadRequest {
-    /// New log level: trace, debug, info, warn, error
-    #[serde(default)]
-    pub log_level: Option<String>,
-    
-    /// New rate limit per minute per IP
-    #[serde(default)]
-    pub rate_limit_per_minute: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per minute (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_minute: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per hour (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_hour: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per day (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_day: Option<u32>,
-    
-    /// New SSE keepalive interval in seconds (1-60)
-    #[serde(default)]
-    pub sse_keepalive_secs: Option<u64>,
-    
-    /// New slow query threshold in milliseconds
-    #[serde(default)]
-    pub slow_query_threshold_ms: Option<u64>,
-}
+pub use crate::models::ConfigReloadRequest;
 
 // ── Issue #618: Anonymization pipeline API handlers ──────────────────────────
 
@@ -3611,9 +3634,6 @@ pub async fn get_audit_logs(
     State(state): State<AppState>,
     Query(params): Query<AuditLogQueryParams>,
 ) -> Result<Json<Value>, AppError> {
-    // Clamp limit
-    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = params.offset.unwrap_or(0).max(0);
     let include_total = params.include_total.unwrap_or(false);
     let cursor_key: Option<(DateTime<Utc>, Uuid)> = params
         .cursor
@@ -3640,17 +3660,25 @@ pub async fn get_audit_logs(
         })
         .transpose()?;
 
-    if let (Some(f), Some(t)) = (from_dt, to_dt) {
-        if f >= t {
-            return Err(AppError::Validation(
-                "'from' must be before 'to'".to_string(),
-            ));
-        }
-    }
+    // Issue #1760: enforce bounded retention window and pagination limits.
+    let bounds_cfg = crate::audit_logging::AuditQueryBoundsConfig::from_config(&state.config);
+    let bounds = crate::audit_logging::resolve_audit_query_bounds(
+        Utc::now(),
+        from_dt,
+        to_dt,
+        params.limit,
+        params.offset,
+        cursor_key.is_some(),
+        &bounds_cfg,
+    )?;
 
-    // Build WHERE conditions with positional bind params
-    let mut conditions: Vec<String> = Vec::new();
-    let mut idx: i32 = 1;
+    // Build WHERE conditions with positional bind params.
+    // Always exclude expired audit records and enforce the bounded retention cutoff.
+    let mut conditions: Vec<String> = vec![
+        "(expires_at IS NULL OR expires_at > NOW())".to_string(),
+        "created_at >= $1".to_string(),
+    ];
+    let mut idx: i32 = 2;
 
     if params.event_type.is_some() {
         conditions.push(format!("event_type = ${idx}"));
@@ -3672,49 +3700,36 @@ pub async fn get_audit_logs(
         conditions.push(format!("success = ${idx}"));
         idx += 1;
     }
-    if from_dt.is_some() {
-        conditions.push(format!("created_at >= ${idx}"));
-        idx += 1;
-    }
-    if to_dt.is_some() {
+    if bounds.to.is_some() {
         conditions.push(format!("created_at <= ${idx}"));
         idx += 1;
     }
 
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
+    let where_clause = format!("WHERE {}", conditions.join(" AND "));
 
     // Count total matching rows only when requested (COUNT(*) is costly on large tables)
     let total: Option<i64> = if include_total {
         let count_sql = format!("SELECT COUNT(*) FROM audit_logs {where_clause}");
-        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql).bind(bounds.effective_from);
         if let Some(ref v) = params.event_type    { count_q = count_q.bind(v); }
         if let Some(ref v) = params.resource_type { count_q = count_q.bind(v); }
         if let Some(ref v) = params.user_email    { count_q = count_q.bind(v); }
         if let Some(ref v) = params.severity      { count_q = count_q.bind(v); }
         if let Some(v)     = params.success       { count_q = count_q.bind(v); }
-        if let Some(v)     = from_dt              { count_q = count_q.bind(v); }
-        if let Some(v)     = to_dt                { count_q = count_q.bind(v); }
+        if let Some(v)     = bounds.to            { count_q = count_q.bind(v); }
         Some(count_q.fetch_one(&state.pool).await?)
     } else {
         None
     };
 
-    // Fetch page: keyset cursor when given, offset kept for existing clients
-    let mut data_conditions: Vec<String> = conditions.clone();
+    // Fetch limit + 1 rows to compute exact `has_more` and `next_cursor`.
+    let mut data_conditions: Vec<String> = conditions;
     let mut data_idx: i32 = idx;
     if cursor_key.is_some() {
         data_conditions.push(format!("(created_at, id) < (${data_idx}, ${})", data_idx + 1));
         data_idx += 2;
     }
-    let data_where = if data_conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", data_conditions.join(" AND "))
-    };
+    let data_where = format!("WHERE {}", data_conditions.join(" AND "));
 
     let data_sql = format!(
         "SELECT id, event_type, action, resource_type, resource_id, \
@@ -3729,20 +3744,23 @@ pub async fn get_audit_logs(
         data_idx + 1
     );
 
-    let mut data_q = sqlx::query(&data_sql);
+    let mut data_q = sqlx::query(&data_sql).bind(bounds.effective_from);
     if let Some(ref v) = params.event_type    { data_q = data_q.bind(v); }
     if let Some(ref v) = params.resource_type { data_q = data_q.bind(v); }
     if let Some(ref v) = params.user_email    { data_q = data_q.bind(v); }
     if let Some(ref v) = params.severity      { data_q = data_q.bind(v); }
     if let Some(v)     = params.success       { data_q = data_q.bind(v); }
-    if let Some(v)     = from_dt              { data_q = data_q.bind(v); }
-    if let Some(v)     = to_dt                { data_q = data_q.bind(v); }
+    if let Some(v)     = bounds.to            { data_q = data_q.bind(v); }
     if let Some((created_at, id)) = cursor_key { data_q = data_q.bind(created_at).bind(id); }
-    data_q = data_q.bind(limit).bind(offset);
+    data_q = data_q.bind(bounds.limit + 1).bind(bounds.offset);
 
-    let rows = data_q.fetch_all(&state.pool).await?;
+    let mut rows = data_q.fetch_all(&state.pool).await?;
+    let has_more = rows.len() as i64 > bounds.limit;
+    if has_more {
+        rows.truncate(bounds.limit as usize);
+    }
 
-    let next_cursor: Option<String> = if rows.len() as i64 == limit {
+    let next_cursor: Option<String> = if has_more {
         rows.last().and_then(|row| {
             let created_at = row.try_get::<DateTime<Utc>, _>("created_at").ok()?;
             let id = row.try_get::<Uuid, _>("id").ok()?;
@@ -3784,11 +3802,15 @@ pub async fn get_audit_logs(
         .collect();
 
     Ok(Json(json!({
-        "data":        entries,
-        "total":       total,
-        "limit":       limit,
-        "offset":      offset,
-        "next_cursor": next_cursor,
+        "data":              entries,
+        "total":             total,
+        "limit":             bounds.limit,
+        "offset":            bounds.offset,
+        "has_more":          has_more,
+        "next_cursor":       next_cursor,
+        "retention_days":    bounds.retention_days,
+        "retention_cutoff":  bounds.retention_cutoff,
+        "retention_clamped": bounds.retention_clamped,
     })))
 }
 
