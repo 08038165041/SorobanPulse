@@ -13,6 +13,7 @@
 """  # noqa: E501
 
 # import models into model package
+from openapi_client.models.contract_identity import ContractIdentity
 from openapi_client.models.contract_summary import ContractSummary
 from openapi_client.models.event import Event
 from openapi_client.models.event_type import EventType

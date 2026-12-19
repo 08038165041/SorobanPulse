@@ -102,6 +102,17 @@ let config = ConfigBuilder::new()
 | Bloom filter memory estimated > 512 MB | dedup | Warning |
 | `RATE_LIMIT_PER_MINUTE = 0` in production | rate-limit | Warning |
 
+### Typed Validation Errors (Environment & TOML)
+
+`ConfigBuilder::from_env().build()` returns `ConfigError`, which preserves human-readable messages via `ConfigError::errors()` and exposes structured `ConfigValidationError` variants via `ConfigError::typed_errors()`:
+
+- `TomlReadError` / `TomlParseError`: I/O or syntax failures when loading `CONFIG_FILE` (a missing file remains non-fatal)
+- `InvalidTomlValueType`: non-scalar TOML entries (tables, arrays, datetimes) for scalar settings
+- `InvalidInteger` / `OutOfRange` / `InvalidBoolean` / `InvalidValue`: attributed to `ConfigSource::Environment`, `ConfigSource::TomlFile { path }`, or `ConfigSource::Default`
+- `SemanticViolation`: cross-field validation failures
+
+Values for sensitive keys (`*SECRET*`, `*PASSWORD*`, `*TOKEN*`, `*KEY*`, `*DATABASE_URL*`, `*AUTH*`, `*CREDENTIAL*`, `*DSN*`) are redacted (`<redacted>`) in error messages and never written to logs.
+
 ---
 
 ## Hot Reload
@@ -268,3 +279,21 @@ fn my_new_check() {
 - `config.toml.example` — TOML config file example
 - `docs/onboarding.md` — first-time setup guide
 - `docs/development-setup.md` — IDE and dev environment setup
+
+
+## Versioned Operational Configuration Reloads (#1753)
+
+`GET /v1/config` and `POST /v1/admin/config/reload` track a monotonically increasing
+`config_version` (starting at `1`) and `last_reloaded_at` timestamp:
+
+- **Optimistic concurrency**: Pass `expected_version` in `POST /v1/admin/config/reload`
+  to prevent concurrent overwrites; a mismatch returns `409 Conflict` (`CONFLICT`)
+  without mutating state.
+- **Atomic validation & rejected updates**: All requested fields are validated before
+  any runtime setting or environment variable is updated. Invalid, out-of-range,
+  immutable, or unknown fields leave the active configuration and `config_version`
+  unchanged and return `400 Bad Request` with a structured `rejected_updates` array
+  (`[{ "field": "...", "reason": "..." }]`). Raw secret values are never logged or echoed.
+- **Audit-log query bounds (#1760)**: Operators can tune `AUDIT_LOG_RETENTION_DAYS`
+  (default `90`, `1..=3650`), `AUDIT_LOG_MAX_PAGE_SIZE` (default `500`, `1..=1000`),
+  and `AUDIT_LOG_MAX_OFFSET` (default `10000`, `0..=100000`).

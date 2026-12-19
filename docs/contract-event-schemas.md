@@ -222,25 +222,57 @@ The event schema is tied to the Soroban protocol version. Breaking changes are a
 decoded and remain unchanged in `events`. `POST /v1/admin/token-transfers/backfill`
 decodes already-indexed events.
 
-## Versioned Contract Upgrade Registry
+## Human-Readable Composite ScVal Rendering (#1772)
 
-Contract WASM upgrade events are indexed into versioned registry records scoped strictly by `(network, contract_id)` with half-open ledger validity bounds `[valid_from_ledger, valid_to_ledger)`:
+`POST /v1/contracts/{contract_id}/scval/render` renders untrusted Soroban `ScVal`
+composite values (base64 XDR or stellar-xdr JSON) into predictable, bounded
+human-readable JSON and concise single-line display strings:
 
-- `POST /v1/admin/contracts/{contract_id}/upgrades`: validates untrusted RPC/on-chain upgrade payloads (`new_wasm_hash`, optional `previous_wasm_hash`, `tx_hash`, `ledger >= 1`, `network`, `schema_version`, and `spec`).
-  - Closes the prior open record at `ledger` and opens the new versioned record.
-  - Replaying the exact same `(network, contract_id, ledger, new_wasm_hash)` is idempotent (`status: "duplicate"`).
-  - Out-of-order ledgers or conflicting hashes at an already-indexed ledger return `400 Bad Request`.
-  - Stellar Asset Contracts (SACs) short-circuit with `status: "no_wasm_spec"`.
-  - Upgrades without a structured spec payload are explicitly tagged `spec_status: "unknown_spec"`.
-- `GET /v1/contracts/{contract_id}/upgrades`: returns all versioned registry records in ascending ledger order, or resolves a specific record via `?ledger=<n>` or `?schema_version=v<n>` (scoped by `?network=<net>`).
+- **Supported composites**: nested `Vec`, `Map` (preserving composite keys without
+  collisions), `Tuple`, `Option`, `ContractInstance` (WASM hash or `stellar_asset`
+  with storage summary), `Error`, `LedgerKeyNonce`, `LedgerKeyContractInstance`,
+  exact base-10 `U256`/`I256` decimals, ISO-8601 `Timepoint`, `Duration`, and
+  spec-aware `UdtStruct`, `UdtUnion`, `UdtEnum`, and `UdtErrorEnum` annotations.
+- **Safety bounds**: `max_depth` (default `16`, hard cap `64`), `max_elements`
+  (default `256`, hard cap `1024`), and `max_bytes_preview` (default `64`, hard
+  cap `4096`). Exceeded bounds emit explicit `"kind": "truncated"` descriptors
+  instead of panicking or overflowing the stack.
+- **Unknown data**: unrecognized payloads emit `"kind": "unknown"` with
+  `display: "<unknown scval>"` and never echo raw untrusted input.
 
-## Ledger-Range Filters on Contract Activity Summaries
+## Contract Metadata Revisions & Optimistic Concurrency (#1781)
 
-`GET /v1/contracts/{contract_id}/summary` supports optional inclusive ledger-range query parameters:
+Contract metadata records (`GET /v1/contracts/{contract_id}/metadata`,
+`POST /v1/admin/contracts/{contract_id}/metadata`) track a monotonically
+increasing `revision` (starting at `1`) and return a strong `ETag` header
+formatted as `"<contract_id>:<revision>"`:
 
-- `start_ledger` (positive integer, inclusive lower bound)
-- `end_ledger` (positive integer, inclusive upper bound, `>= start_ledger`)
-- `network` (optional validated network identifier)
-- `schema_version` (optional validated schema version such as `v1`)
+- Supply `expected_revision` in the JSON body or an `If-Match` header on updates.
+  - `expected_revision: 0` enforces create-only semantics.
+  - `expected_revision: N` (`N >= 1`) succeeds only when the stored revision is `N`.
+- Concurrent updates against a stale revision fail predictably with `409 Conflict`.
+- Historical snapshots are persisted in `contract_metadata_revisions` and
+  exposed via `GET /v1/contracts/{contract_id}/metadata/revisions`.
 
-When neither `start_ledger` nor `end_ledger` is provided, the endpoint preserves its existing cached / materialized-view (`mv_contract_summary`) behavior. When bounded, the summary bypasses the unfiltered cache, enforces a maximum closed span of `1,000,000` ledgers, and returns `applied_ledger_filter` alongside the activity counts.
+## Network-Aware Contract Identity (#1782)
+
+Contract endpoints and client models (`ContractSummary`, `ContractDetailSummary`,
+`ContractSearchResult`, `ContractExistsResponse`, `ContractMetadata`, and
+`GET /v1/contracts/{contract_id}/spec`) surface a normalized `network` and
+canonical `contract_identity`:
+
+```json
+{
+  "contract_id": "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+  "network": "mainnet",
+  "qualified_id": "mainnet:CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"
+}
+```
+
+- Network aliases (`public`/`pubnet` -> `mainnet`, `test` -> `testnet`,
+  `future` -> `futurenet`, `local` -> `standalone`) are normalized; unknown
+  environments fall back explicitly to `"unknown"`.
+- Cross-network cache keys are scoped by `qualified_id` (`<network>:<contract_id>`)
+  so contracts sharing a strkey across networks never collide.
+- TypeScript, Python, Go, and JavaScript SDK models include `ContractIdentity`
+  and optional `network` / `contract_identity` fields for full backward compatibility.

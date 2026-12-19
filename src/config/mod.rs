@@ -6,36 +6,153 @@ use url::Url;
 use secrecy::SecretString;
 
 pub mod reference;
+pub mod reload;
 mod builder;
 pub use builder::{ConfigBuilder, ConfigError, DatabaseSettings, Missing, RpcSettings, ServerSettings, Set};
+pub use reload::{
+    ConfigReloadError, ConfigReloadManager, ConfigReloadOutcome, OperationalConfigPatch,
+    OperationalConfigSnapshot, RejectedConfigUpdate,
+};
 
-/// Load an optional TOML config file. Returns an empty table if the file is
-/// absent or CONFIG_FILE is not set — never an error.
-fn load_config_file() -> toml::Table {
-    let path = match env::var("CONFIG_FILE") {
-        Ok(p) if !p.is_empty() => p,
-        _ => return toml::Table::new(),
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => contents.parse::<toml::Table>().unwrap_or_else(|e| {
-            eprintln!("Warning: failed to parse config file '{path}': {e}");
-            toml::Table::new()
+/// Format a raw configuration value safely for error reporting, redacting any
+/// sensitive key.
+fn redact_for_error(key: &str, raw: &str) -> String {
+    if is_sensitive_config_key(key) {
+        "<redacted>".to_string()
+    } else {
+        format!("{raw:?}")
+    }
+}
+
+/// Load a TOML configuration file from `path`, returning a typed
+/// [`ConfigValidationError`] on read or syntax failures.
+///
+/// A missing file (`ErrorKind::NotFound`) is intentionally treated as empty
+/// rather than an error so optional `CONFIG_FILE` paths remain backward
+/// compatible.
+pub fn load_config_file_checked(path: &str) -> Result<toml::Table, ConfigValidationError> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => contents.parse::<toml::Table>().map_err(|e| {
+            ConfigValidationError::TomlParseError {
+                path: path.to_string(),
+                message: e.to_string(),
+            }
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(e) => {
-            eprintln!("Warning: could not read config file '{path}': {e}");
-            toml::Table::new()
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(e) => Err(ConfigValidationError::TomlReadError {
+            path: path.to_string(),
+            message: e.to_string(),
+        }),
+    }
+}
+
+/// Convert a TOML scalar value (`string`, `integer`, `float`, `boolean`) into
+/// its string representation, returning [`ConfigValidationError::InvalidTomlValueType`]
+/// for structured or unsupported TOML types (`array`, `table`, `datetime`).
+pub fn lookup_toml_scalar(
+    key: &str,
+    file: &toml::Table,
+    path: &str,
+) -> Result<Option<String>, ConfigValidationError> {
+    let Some(val) = file.get(key) else {
+        return Ok(None);
+    };
+    match val {
+        toml::Value::String(s) => Ok(Some(s.clone())),
+        toml::Value::Integer(i) => Ok(Some(i.to_string())),
+        toml::Value::Float(f) => Ok(Some(f.to_string())),
+        toml::Value::Boolean(b) => Ok(Some(b.to_string())),
+        other => Err(ConfigValidationError::InvalidTomlValueType {
+            key: key.to_string(),
+            path: path.to_string(),
+            actual_type: other.type_str().to_string(),
+            expected_type: "string, integer, float, or boolean".to_string(),
+        }),
+    }
+}
+
+/// Validate that every entry in a loaded TOML config table has a supported
+/// scalar type. Any unsupported entries (tables, arrays, datetimes) are
+/// recorded as typed [`ConfigValidationError::InvalidTomlValueType`] errors.
+fn validate_toml_table_scalars(
+    file: &toml::Table,
+    path: &str,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) {
+    for key in file.keys() {
+        if let Err(err) = lookup_toml_scalar(key, file, path) {
+            errors.push(format!("  {err}"));
+            typed_errors.push(err);
         }
     }
 }
 
-/// Return the env var value if set, otherwise fall back to the TOML table.
+/// Load the optional TOML config file specified by `CONFIG_FILE`, collecting
+/// any typed read/parse errors instead of silently ignoring them.
+fn load_config_file_with_errors() -> (toml::Table, Option<String>, Vec<ConfigValidationError>) {
+    let path = match env::var("CONFIG_FILE") {
+        Ok(p) if !p.is_empty() => p,
+        _ => return (toml::Table::new(), None, Vec::new()),
+    };
+    match load_config_file_checked(&path) {
+        Ok(table) => (table, Some(path), Vec::new()),
+        Err(err) => (toml::Table::new(), Some(path), vec![err]),
+    }
+}
+
+/// Load an optional TOML config file. Returns an empty table if the file is
+/// absent or CONFIG_FILE is not set — never an error.
+fn load_config_file() -> toml::Table {
+    let (table, _path, errs) = load_config_file_with_errors();
+    for err in errs {
+        eprintln!("Warning: {err}");
+    }
+    table
+}
+
+/// Return the env var value if set, otherwise fall back to the TOML table
+/// (supporting string, integer, float, and boolean TOML scalars).
 fn env_or_file(key: &str, file: &toml::Table) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty()).or_else(|| {
-        file.get(key)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+        file.get(key).and_then(|v| match v {
+            toml::Value::String(s) => Some(s.clone()),
+            toml::Value::Integer(i) => Some(i.to_string()),
+            toml::Value::Float(f) => Some(f.to_string()),
+            toml::Value::Boolean(b) => Some(b.to_string()),
+            _ => None,
+        })
     })
+}
+
+/// Return `(value, source)` for a configuration key, preferring the process
+/// environment over `CONFIG_FILE` and falling back to `default`.
+fn env_or_file_sourced(
+    key: &str,
+    file: &toml::Table,
+    file_path: Option<&str>,
+    default: &str,
+) -> (String, ConfigSource) {
+    if let Ok(v) = env::var(key) {
+        if !v.is_empty() {
+            return (v, ConfigSource::Environment);
+        }
+    }
+    if let Some(v) = file.get(key).and_then(|v| match v {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        toml::Value::Float(f) => Some(f.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }) {
+        return (
+            v,
+            ConfigSource::TomlFile {
+                path: file_path.unwrap_or("<config.toml>").to_string(),
+            },
+        );
+    }
+    (default.to_string(), ConfigSource::Default)
 }
 
 /// Like `env_or_file` but returns a default string when neither source has the key.
@@ -64,6 +181,44 @@ fn parse_webhook_content_filter() -> Option<crate::content_filter::ContentFilter
             tracing::warn!(error = %e, "Ignoring unparseable WEBHOOK_CONTENT_FILTER");
             None
         }
+    }
+}
+
+/// Parse `STREAM_DEFAULT_FIELDS` (Issue #1767) into a validated, deduplicated
+/// list of allowlisted event field names. Unknown or malformed entries are
+/// ignored without logging raw untrusted values so startup remains safe.
+pub fn parse_stream_default_fields(raw: Option<String>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut rejected = 0usize;
+    for part in trimmed.split(',') {
+        let candidate = part.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if crate::models::PaginationParams::validate_column_name(candidate) {
+            if !fields.iter().any(|existing: &String| existing == candidate) {
+                fields.push(candidate.to_string());
+            }
+        } else {
+            rejected += 1;
+        }
+    }
+    if rejected > 0 {
+        tracing::warn!(
+            rejected_count = rejected,
+            accepted_count = fields.len(),
+            "Ignoring invalid field names in STREAM_DEFAULT_FIELDS"
+        );
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
     }
 }
 
@@ -770,6 +925,16 @@ pub struct Config {
     /// @description Number of events a slow SSE consumer may fall behind before being forcefully disconnected. 0 = disabled.
     pub sse_max_lag_before_disconnect: u64,
 
+    /// @env STREAM_DEFAULT_FIELDS
+    /// @default (none — full event payload)
+    /// @description Optional comma-separated default event field projection applied to streaming responses when the client omits the `fields` query parameter.
+    pub stream_default_fields: Option<Vec<String>>,
+
+    /// @env STREAM_MAX_PROJECTION_FIELDS
+    /// @default 16
+    /// @description Maximum number of event fields a client may request in a streaming `fields` projection (1–16).
+    pub stream_max_projection_fields: usize,
+
     /// @env INDEXER_IGNORE_CHECKPOINT
     /// @default false
     /// @description When true, the indexer ignores any persisted ledger checkpoint and always starts from START_LEDGER.
@@ -975,6 +1140,21 @@ pub struct Config {
     /// @description When true, responses include HTTP Link preload headers for contract schema/ABI and the /v1/push/* endpoints are enabled.
     pub enable_push_preload: bool,
 
+    /// @env AUDIT_LOG_RETENTION_DAYS
+    /// @default 90
+    /// @description Bounded retention window (in days, clamped to [1, 3650]) enforced on audit-log queries (Issue #1760).
+    pub audit_log_retention_days: u32,
+
+    /// @env AUDIT_LOG_MAX_PAGE_SIZE
+    /// @default 500
+    /// @description Maximum number of audit-log rows returned per page (clamped to [1, 1000]) (Issue #1760).
+    pub audit_log_max_page_size: i64,
+
+    /// @env AUDIT_LOG_MAX_OFFSET
+    /// @default 10000
+    /// @description Maximum permitted offset for legacy offset-based audit-log pagination (clamped to [0, 100000]) (Issue #1760).
+    pub audit_log_max_offset: i64,
+
     // Issue #1147: Helm pre-install/pre-upgrade migration Job
     /// When true (default), migrations run automatically on startup before
     /// the HTTP server and indexer start.  Set RUN_MIGRATIONS_ON_STARTUP=false
@@ -1004,6 +1184,38 @@ pub struct Config {
     pub kafka_batch_size: usize,
     /// Kafka producer linger time in milliseconds (default: 100ms).
     pub kafka_linger_ms: u64,
+
+    // Issue #1784: Kafka Schema Registry validation hooks
+    /// Optional Confluent-compatible Schema Registry base URL (e.g., "https://schema-registry.internal:8081").
+    pub kafka_schema_registry_url: Option<String>,
+    /// Per-request timeout in milliseconds for Schema Registry calls (default: 3000ms, clamped 100..=30000).
+    pub kafka_schema_registry_timeout_ms: u64,
+    /// Bounded retry count for transient Schema Registry errors (default: 2, clamped 0..=5).
+    pub kafka_schema_registry_max_retries: u32,
+    /// Maximum serialized Kafka event payload size in bytes accepted for schema validation (default: 1 MiB).
+    pub kafka_schema_registry_max_payload_bytes: usize,
+    /// When true, publish even if Schema Registry validation fails (default: false, fail-closed).
+    pub kafka_schema_registry_fail_open: bool,
+    /// Optional Basic Auth username for Schema Registry (never logged).
+    pub kafka_schema_registry_username: Option<String>,
+    /// Optional Basic Auth password/API secret for Schema Registry (never logged).
+    pub kafka_schema_registry_password: Option<String>,
+
+    // Issue #1751: Streaming Parquet export configuration
+    /// Number of rows per Parquet row group when streaming exports (default: 4096, clamped 1..=100000).
+    pub parquet_streaming_row_group_size: usize,
+    /// Bounded async channel capacity (in chunks) for streaming Parquet HTTP responses (default: 16, clamped 1..=256).
+    pub parquet_streaming_channel_capacity: usize,
+
+    // Issue #1757: Archive restore idempotency and reporting
+    /// Maximum number of archive restore reports retained in memory (default: 500, clamped 1..=10000).
+    pub archive_restore_history_limit: usize,
+
+    // Issue #1758: Bounded background job queue metrics
+    /// Maximum tracked queue depth per background job queue (default: 10000, clamped 1..=1000000).
+    pub background_job_queue_max_depth: usize,
+    /// Maximum number of distinct background job queues tracked for metrics (default: 128, clamped 1..=1024).
+    pub background_job_max_tracked_queues: usize,
 
     // Issue #841: SaaS Platform & Multi-Tenant Hosting
     /// Enable SaaS platform features including tenant management and billing integration
@@ -1163,6 +1375,8 @@ impl Default for Config {
             sse_replay_limit: 1000,
             sse_max_connections_per_ip: 5,
             sse_max_lag_before_disconnect: 0, // 0 = disabled
+            stream_default_fields: None,
+            stream_max_projection_fields: crate::models::PaginationParams::ALLOWED_FIELDS.len(),
             indexer_ignore_checkpoint: false,
             webhook_require_https: false,
             rpc_max_events_per_page: 200,
@@ -1219,6 +1433,9 @@ impl Default for Config {
             query_cache_ttl_secs: crate::query_cache::DEFAULT_TTL_SECS,
             query_cache_max_capacity: crate::query_cache::DEFAULT_MAX_CAPACITY,
             enable_push_preload: false,
+            audit_log_retention_days: 90,
+            audit_log_max_page_size: 500,
+            audit_log_max_offset: 10_000,
             run_migrations_on_startup: true,
             serve_dashboard: false,
             dashboard_dir: "web/dist".to_string(),
@@ -1227,6 +1444,18 @@ impl Default for Config {
             kafka_topic: None,
             kafka_batch_size: 16384,
             kafka_linger_ms: 100,
+            kafka_schema_registry_url: None,
+            kafka_schema_registry_timeout_ms: 3_000,
+            kafka_schema_registry_max_retries: 2,
+            kafka_schema_registry_max_payload_bytes: 1_048_576,
+            kafka_schema_registry_fail_open: false,
+            kafka_schema_registry_username: None,
+            kafka_schema_registry_password: None,
+            parquet_streaming_row_group_size: 4_096,
+            parquet_streaming_channel_capacity: 16,
+            archive_restore_history_limit: 500,
+            background_job_queue_max_depth: 10_000,
+            background_job_max_tracked_queues: 128,
             saas_enabled: false,
             billing_provider: None,
             billing_api_key: None,
@@ -1530,9 +1759,37 @@ where
     T: std::str::FromStr,
 {
     raw.parse::<T>().ok().or_else(|| {
+        let display_val = redact_for_error(var, raw);
         errors.push(format!(
-            "  {var}={raw:?} is not a valid integer. Expected a positive integer (e.g., {example})."
+            "  {var}={display_val} is not a valid integer. Expected a positive integer (e.g., {example})."
         ));
+        None
+    })
+}
+
+/// Parse an integer setting with explicit source attribution, recording both
+/// the human-readable message and a typed [`ConfigValidationError::InvalidInteger`].
+fn parse_int_sourced<T>(
+    var: &str,
+    raw: &str,
+    source: ConfigSource,
+    example: &str,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    raw.parse::<T>().ok().or_else(|| {
+        let display_val = redact_for_error(var, raw);
+        errors.push(format!(
+            "  {var}={display_val} ({source}) is not a valid integer. Expected a positive integer (e.g., {example})."
+        ));
+        typed_errors.push(ConfigValidationError::InvalidInteger {
+            key: var.to_string(),
+            source,
+            expected: format!("a positive integer (e.g., {example})"),
+        });
         None
     })
 }
@@ -1543,9 +1800,36 @@ fn parse_bool(var: &str, raw: &str, errors: &mut Vec<String>) -> Option<bool> {
         "true" | "1" | "yes" | "y" => Some(true),
         "false" | "0" | "no" | "n" => Some(false),
         _ => {
+            let display_val = redact_for_error(var, raw);
             errors.push(format!(
-                "  {var}={raw:?} is not a valid boolean. Expected true or false (e.g., true)."
+                "  {var}={display_val} is not a valid boolean. Expected true or false (e.g., true)."
             ));
+            None
+        }
+    }
+}
+
+/// Parse a boolean setting with explicit source attribution, recording both
+/// the human-readable message and a typed [`ConfigValidationError::InvalidBoolean`].
+fn parse_bool_sourced(
+    var: &str,
+    raw: &str,
+    source: ConfigSource,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "y" => Some(true),
+        "false" | "0" | "no" | "n" => Some(false),
+        _ => {
+            let display_val = redact_for_error(var, raw);
+            errors.push(format!(
+                "  {var}={display_val} ({source}) is not a valid boolean. Expected true or false (e.g., true)."
+            ));
+            typed_errors.push(ConfigValidationError::InvalidBoolean {
+                key: var.to_string(),
+                source,
+            });
             None
         }
     }
@@ -1566,15 +1850,72 @@ where
     match raw.parse::<T>() {
         Ok(v) if v >= min && v <= max => Some(v),
         Ok(v) => {
+            let display_val = if is_sensitive_config_key(var) {
+                "<redacted>".to_string()
+            } else {
+                v.to_string()
+            };
             errors.push(format!(
-                "  {var}={v} is out of range. Expected a value between {min} and {max} (e.g., {example})."
+                "  {var}={display_val} is out of range. Expected a value between {min} and {max} (e.g., {example})."
             ));
             None
         }
         Err(_) => {
+            let display_val = redact_for_error(var, raw);
             errors.push(format!(
-                "  {var}={raw:?} is not a valid integer. Expected a value between {min} and {max} (e.g., {example})."
+                "  {var}={display_val} is not a valid integer. Expected a value between {min} and {max} (e.g., {example})."
             ));
+            None
+        }
+    }
+}
+
+/// Parse a bounded integer setting with explicit source attribution, recording
+/// both the human-readable message and a typed [`ConfigValidationError`].
+#[allow(dead_code)]
+fn parse_int_range_sourced<T>(
+    var: &str,
+    raw: &str,
+    source: ConfigSource,
+    min: T,
+    max: T,
+    example: &str,
+    errors: &mut Vec<String>,
+    typed_errors: &mut Vec<ConfigValidationError>,
+) -> Option<T>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    match raw.parse::<T>() {
+        Ok(v) if v >= min && v <= max => Some(v),
+        Ok(v) => {
+            let display_val = if is_sensitive_config_key(var) {
+                "<redacted>".to_string()
+            } else {
+                v.to_string()
+            };
+            errors.push(format!(
+                "  {var}={display_val} ({source}) is out of range. Expected a value between {min} and {max} (e.g., {example})."
+            ));
+            typed_errors.push(ConfigValidationError::OutOfRange {
+                key: var.to_string(),
+                source,
+                min: min.to_string(),
+                max: max.to_string(),
+                expected: format!("a value between {min} and {max} (e.g., {example})"),
+            });
+            None
+        }
+        Err(_) => {
+            let display_val = redact_for_error(var, raw);
+            errors.push(format!(
+                "  {var}={display_val} ({source}) is not a valid integer. Expected a value between {min} and {max} (e.g., {example})."
+            ));
+            typed_errors.push(ConfigValidationError::InvalidInteger {
+                key: var.to_string(),
+                source,
+                expected: format!("a value between {min} and {max} (e.g., {example})"),
+            });
             None
         }
     }
@@ -1680,11 +2021,15 @@ impl Config {
     }
 
     /// Read every setting from the environment / `CONFIG_FILE`, collecting
-    /// parse errors instead of aborting. Cross-field and semantic validation
-    /// happens once, in [`ConfigBuilder::build`] (issue #1247).
-    fn read_env() -> (Self, Vec<String>) {
-        let file = load_config_file();
-        let mut errors: Vec<String> = Vec::new();
+    /// both human-readable and typed [`ConfigValidationError`]s instead of
+    /// aborting. Cross-field and semantic validation happens once, in
+    /// [`ConfigBuilder::build`] (issue #1247).
+    fn read_env_typed() -> (Self, Vec<String>, Vec<ConfigValidationError>) {
+        let (file, file_path, mut typed_errors) = load_config_file_with_errors();
+        let mut errors: Vec<String> = typed_errors.iter().map(|e| format!("  {e}")).collect();
+        if let Some(ref path) = file_path {
+            validate_toml_table_scalars(&file, path, &mut errors, &mut typed_errors);
+        }
 
         let environment =
             Environment::from_str(&env_or_file_or("ENVIRONMENT", &file, "development"));
@@ -1693,11 +2038,15 @@ impl Config {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
             .unwrap_or(false);
 
-        let start_ledger = parse_int::<u64>(
+        let (start_ledger_raw, start_ledger_src) =
+            env_or_file_sourced("START_LEDGER", &file, file_path.as_deref(), "0");
+        let start_ledger = parse_int_sourced::<u64>(
             "START_LEDGER",
-            &env_or_file_or("START_LEDGER", &file, "0"),
+            &start_ledger_raw,
+            start_ledger_src,
             "0",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(0);
 
@@ -1705,11 +2054,15 @@ impl Config {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
             .unwrap_or(false);
 
-        let port = parse_int::<u16>(
+        let (port_raw, port_src) =
+            env_or_file_sourced("PORT", &file, file_path.as_deref(), "3000");
+        let port = parse_int_sourced::<u16>(
             "PORT",
-            &env_or_file_or("PORT", &file, "3000"),
+            &port_raw,
+            port_src,
             "3000",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(3000);
 
@@ -1732,50 +2085,74 @@ impl Config {
             read_rpc_fallback_urls(),
         );
 
-        let db_max_connections = parse_int::<u32>(
+        let (db_max_raw, db_max_src) =
+            env_or_file_sourced("DB_MAX_CONNECTIONS", &file, file_path.as_deref(), "10");
+        let db_max_connections = parse_int_sourced::<u32>(
             "DB_MAX_CONNECTIONS",
-            &env_or_file_or("DB_MAX_CONNECTIONS", &file, "10"),
+            &db_max_raw,
+            db_max_src,
             "10",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(10);
 
-        let db_min_connections = parse_int::<u32>(
+        let (db_min_raw, db_min_src) =
+            env_or_file_sourced("DB_MIN_CONNECTIONS", &file, file_path.as_deref(), "2");
+        let db_min_connections = parse_int_sourced::<u32>(
             "DB_MIN_CONNECTIONS",
-            &env_or_file_or("DB_MIN_CONNECTIONS", &file, "2"),
+            &db_min_raw,
+            db_min_src,
             "2",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(2);
 
-        let db_idle_timeout_secs = parse_int::<u64>(
+        let (db_idle_raw, db_idle_src) =
+            env_or_file_sourced("DB_IDLE_TIMEOUT_SECS", &file, file_path.as_deref(), "600");
+        let db_idle_timeout_secs = parse_int_sourced::<u64>(
             "DB_IDLE_TIMEOUT_SECS",
-            &env_or_file_or("DB_IDLE_TIMEOUT_SECS", &file, "600"),
+            &db_idle_raw,
+            db_idle_src,
             "600",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(600);
 
-        let db_max_lifetime_secs = parse_int::<u64>(
+        let (db_life_raw, db_life_src) =
+            env_or_file_sourced("DB_MAX_LIFETIME_SECS", &file, file_path.as_deref(), "1800");
+        let db_max_lifetime_secs = parse_int_sourced::<u64>(
             "DB_MAX_LIFETIME_SECS",
-            &env_or_file_or("DB_MAX_LIFETIME_SECS", &file, "1800"),
+            &db_life_raw,
+            db_life_src,
             "1800",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(1800);
 
-        let db_test_before_acquire = parse_bool(
+        let (db_test_raw, db_test_src) =
+            env_or_file_sourced("DB_TEST_BEFORE_ACQUIRE", &file, file_path.as_deref(), "true");
+        let db_test_before_acquire = parse_bool_sourced(
             "DB_TEST_BEFORE_ACQUIRE",
-            &env_or_file_or("DB_TEST_BEFORE_ACQUIRE", &file, "true"),
+            &db_test_raw,
+            db_test_src,
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(true);
 
-        let rpc_connect_timeout_secs = parse_int::<u64>(
+        let (rpc_conn_raw, rpc_conn_src) =
+            env_or_file_sourced("RPC_CONNECT_TIMEOUT_SECS", &file, file_path.as_deref(), "5");
+        let rpc_connect_timeout_secs = parse_int_sourced::<u64>(
             "RPC_CONNECT_TIMEOUT_SECS",
-            &env_or_file_or("RPC_CONNECT_TIMEOUT_SECS", &file, "5"),
+            &rpc_conn_raw,
+            rpc_conn_src,
             "5",
             &mut errors,
+            &mut typed_errors,
         )
         .unwrap_or(5);
 
@@ -2334,6 +2711,11 @@ impl Config {
             sse_max_lag_before_disconnect: env_or_file("SSE_MAX_LAG_BEFORE_DISCONNECT", &file)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            stream_default_fields: parse_stream_default_fields(env_or_file("STREAM_DEFAULT_FIELDS", &file)),
+            stream_max_projection_fields: env_or_file("STREAM_MAX_PROJECTION_FIELDS", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, crate::models::PaginationParams::ALLOWED_FIELDS.len()))
+                .unwrap_or(crate::models::PaginationParams::ALLOWED_FIELDS.len()),
             max_ledger_range: parse_int::<u64>(
                 "MAX_LEDGER_RANGE",
                 &env_or_file_or("MAX_LEDGER_RANGE", &file, "100000"),
@@ -2499,6 +2881,18 @@ impl Config {
             enable_push_preload: env_or_file("ENABLE_PUSH_PRELOAD", &file)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
                 .unwrap_or(false),
+            audit_log_retention_days: env_or_file("AUDIT_LOG_RETENTION_DAYS", &file)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(90)
+                .clamp(1, 3650),
+            audit_log_max_page_size: env_or_file("AUDIT_LOG_MAX_PAGE_SIZE", &file)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(500)
+                .clamp(1, 1000),
+            audit_log_max_offset: env_or_file("AUDIT_LOG_MAX_OFFSET", &file)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(10_000)
+                .clamp(0, 100_000),
             // Issue #1147: set to false when using the Helm migration Job so
             // that application pods skip the startup migration step.
             run_migrations_on_startup: env_or_file("RUN_MIGRATIONS_ON_STARTUP", &file)
@@ -2525,6 +2919,57 @@ impl Config {
             kafka_linger_ms: env_or_file("KAFKA_LINGER_MS", &file)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100),
+            // Issue #1784: Kafka Schema Registry validation hooks
+            kafka_schema_registry_url: env_or_file("KAFKA_SCHEMA_REGISTRY_URL", &file),
+            kafka_schema_registry_timeout_ms: env_or_file("KAFKA_SCHEMA_REGISTRY_TIMEOUT_MS", &file)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(3_000)
+                .clamp(100, 30_000),
+            kafka_schema_registry_max_retries: env_or_file("KAFKA_SCHEMA_REGISTRY_MAX_RETRIES", &file)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(2)
+                .clamp(0, 5),
+            kafka_schema_registry_max_payload_bytes: env_or_file(
+                "KAFKA_SCHEMA_REGISTRY_MAX_PAYLOAD_BYTES",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1_048_576)
+            .clamp(1_024, 10_485_760),
+            kafka_schema_registry_fail_open: env_or_file("KAFKA_SCHEMA_REGISTRY_FAIL_OPEN", &file)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
+                .unwrap_or(false),
+            kafka_schema_registry_username: env_or_file("KAFKA_SCHEMA_REGISTRY_USERNAME", &file),
+            kafka_schema_registry_password: env_or_file("KAFKA_SCHEMA_REGISTRY_PASSWORD", &file),
+            // Issue #1751: Streaming Parquet export configuration
+            parquet_streaming_row_group_size: env_or_file("PARQUET_STREAMING_ROW_GROUP_SIZE", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4_096)
+                .clamp(1, 100_000),
+            parquet_streaming_channel_capacity: env_or_file(
+                "PARQUET_STREAMING_CHANNEL_CAPACITY",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 256),
+            // Issue #1757: Archive restore history limit
+            archive_restore_history_limit: env_or_file("ARCHIVE_RESTORE_HISTORY_LIMIT", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(500)
+                .clamp(1, 10_000),
+            // Issue #1758: Bounded background job queue metrics
+            background_job_queue_max_depth: env_or_file("BACKGROUND_JOB_QUEUE_MAX_DEPTH", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(10_000)
+                .clamp(1, 1_000_000),
+            background_job_max_tracked_queues: env_or_file(
+                "BACKGROUND_JOB_MAX_TRACKED_QUEUES",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(128)
+            .clamp(1, 1_024),
             // Issue #841: SaaS Platform
             saas_enabled: env_or_file("SAAS_ENABLED", &file)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
@@ -2564,6 +3009,12 @@ impl Config {
             correlation_window_secs,
             incident_detector_interval_secs,
         };
+        (config, errors, typed_errors)
+    }
+
+    #[allow(dead_code)]
+    fn read_env() -> (Self, Vec<String>) {
+        let (config, errors, _typed) = Self::read_env_typed();
         (config, errors)
     }
 }
@@ -3204,5 +3655,121 @@ mod tests {
         assert_eq!(clamp("1"), 10);
         assert_eq!(clamp("1000"), 300);
         assert_eq!(clamp("garbage"), 30);
+    }
+
+    // --- Issue #1762: typed validation errors for env and TOML config loading ---
+
+    #[test]
+    fn malformed_toml_returns_typed_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.toml");
+        std::fs::write(&path, "PORT = [unterminated\n").unwrap();
+        let err = load_config_file_checked(path.to_str().unwrap()).unwrap_err();
+        assert!(matches!(err, ConfigValidationError::TomlParseError { .. }));
+    }
+
+    #[test]
+    fn toml_non_scalar_value_returns_typed_type_error() {
+        let table: toml::Table = "PORT = [8080, 9090]\nNESTED = { a = 1 }\nOK = 42\n"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            lookup_toml_scalar("OK", &table, "config.toml").unwrap(),
+            Some("42".to_string())
+        );
+        let err = lookup_toml_scalar("PORT", &table, "config.toml").unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigValidationError::InvalidTomlValueType {
+                ref key,
+                ref actual_type,
+                ..
+            } if key == "PORT" && actual_type == "array"
+        ));
+        let err2 = lookup_toml_scalar("NESTED", &table, "config.toml").unwrap_err();
+        assert!(matches!(
+            err2,
+            ConfigValidationError::InvalidTomlValueType {
+                ref key,
+                ref actual_type,
+                ..
+            } if key == "NESTED" && actual_type == "table"
+        ));
+    }
+
+    #[test]
+    fn parse_sourced_helpers_emit_typed_errors_and_redact_secrets() {
+        let mut errors = Vec::new();
+        let mut typed = Vec::new();
+
+        let res = parse_int_sourced::<u16>(
+            "PORT",
+            "not-a-port",
+            ConfigSource::TomlFile {
+                path: "/etc/pulse.toml".to_string(),
+            },
+            "3000",
+            &mut errors,
+            &mut typed,
+        );
+        assert!(res.is_none());
+        assert!(matches!(
+            &typed[0],
+            ConfigValidationError::InvalidInteger {
+                key,
+                source: ConfigSource::TomlFile { path },
+                ..
+            } if key == "PORT" && path == "/etc/pulse.toml"
+        ));
+
+        let bool_res = parse_bool_sourced(
+            "DB_TEST_BEFORE_ACQUIRE",
+            "maybe",
+            ConfigSource::Environment,
+            &mut errors,
+            &mut typed,
+        );
+        assert!(bool_res.is_none());
+        assert!(matches!(
+            &typed[1],
+            ConfigValidationError::InvalidBoolean {
+                key,
+                source: ConfigSource::Environment,
+            } if key == "DB_TEST_BEFORE_ACQUIRE"
+        ));
+
+        let range_res = parse_int_range_sourced::<u32>(
+            "DB_MAX_CONNECTIONS",
+            "99999",
+            ConfigSource::Environment,
+            1,
+            500,
+            "10",
+            &mut errors,
+            &mut typed,
+        );
+        assert!(range_res.is_none());
+        assert!(matches!(
+            &typed[2],
+            ConfigValidationError::OutOfRange {
+                key,
+                source: ConfigSource::Environment,
+                ..
+            } if key == "DB_MAX_CONNECTIONS"
+        ));
+
+        // Ensure secret values are never leaked into error messages.
+        let mut secret_errors = Vec::new();
+        let mut secret_typed = Vec::new();
+        let _ = parse_int_sourced::<u64>(
+            "WEBHOOK_SECRET_TTL",
+            "super-secret-value-12345",
+            ConfigSource::Environment,
+            "60",
+            &mut secret_errors,
+            &mut secret_typed,
+        );
+        assert!(secret_errors[0].contains("<redacted>"));
+        assert!(!secret_errors[0].contains("super-secret-value-12345"));
     }
 }

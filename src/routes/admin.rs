@@ -28,6 +28,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/contracts/{contract_id}/upgrades", axum::routing::post(handlers::index_contract_upgrade))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
+        .route("/admin/contracts/metadata/schema", axum::routing::get(handlers::get_contract_metadata_schema))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))
         .route("/admin/events/contract/{contract_id}", axum::routing::delete(handlers::delete_contract_events))
         .route("/admin/indexer/pause", axum::routing::post(handlers::pause_indexer))
@@ -52,6 +53,14 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/audit-logs", axum::routing::get(handlers::get_audit_logs))
         .route("/admin/dsl/compile", axum::routing::post(crate::filter_dsl::compile_dsl_filter))
         .route("/admin/dsl/filters", axum::routing::post(crate::filter_dsl::save_dsl_filter).get(crate::filter_dsl::list_dsl_filters))
+        // Issue #1757: Idempotent and reportable archive restore endpoints
+        .route("/archive/query", axum::routing::get(handlers::query_archive))
+        .route("/archive/restore", axum::routing::post(handlers::restore_from_archive))
+        .route("/archive/restores", axum::routing::get(handlers::list_archive_restores))
+        .route(
+            "/archive/restores/{restore_id}",
+            axum::routing::get(handlers::get_archive_restore_report),
+        )
 }
 
 /// Issue #1258: scoped API key management. Always requires an admin
