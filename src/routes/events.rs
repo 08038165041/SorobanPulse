@@ -84,6 +84,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/accounts/{address}/events", axum::routing::get(crate::account_events::get_account_events))
         .route("/events/sep41", axum::routing::get(crate::sep41::get_sep41_events))
         .route("/contracts/{contract_id}/versions", axum::routing::get(crate::contract_versions::get_contract_versions))
+        // Issue #1768: contract upgrade history with ledger-bounded spec diffs
+        .route("/contracts/{contract_id}/upgrades", axum::routing::get(handlers::get_contract_upgrade_history))
         // Issue #1255: deployment record (deployer, WASM hash, label)
         .route("/contracts/{contract_id}", axum::routing::get(crate::contract_tracker::get_contract))
         // Issue #1253: contract spec auto-fetched from on-chain WASM

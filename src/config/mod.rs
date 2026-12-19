@@ -67,6 +67,44 @@ fn parse_webhook_content_filter() -> Option<crate::content_filter::ContentFilter
     }
 }
 
+/// Parse `STREAM_DEFAULT_FIELDS` (Issue #1767) into a validated, deduplicated
+/// list of allowlisted event field names. Unknown or malformed entries are
+/// ignored without logging raw untrusted values so startup remains safe.
+pub fn parse_stream_default_fields(raw: Option<String>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut rejected = 0usize;
+    for part in trimmed.split(',') {
+        let candidate = part.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if crate::models::PaginationParams::validate_column_name(candidate) {
+            if !fields.iter().any(|existing: &String| existing == candidate) {
+                fields.push(candidate.to_string());
+            }
+        } else {
+            rejected += 1;
+        }
+    }
+    if rejected > 0 {
+        tracing::warn!(
+            rejected_count = rejected,
+            accepted_count = fields.len(),
+            "Ignoring invalid field names in STREAM_DEFAULT_FIELDS"
+        );
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
 /// Shared operational state updated by the indexer and read by the /status handler.
 pub struct IndexerState {
     pub current_ledger: AtomicU64,
@@ -770,6 +808,16 @@ pub struct Config {
     /// @description Number of events a slow SSE consumer may fall behind before being forcefully disconnected. 0 = disabled.
     pub sse_max_lag_before_disconnect: u64,
 
+    /// @env STREAM_DEFAULT_FIELDS
+    /// @default (none — full event payload)
+    /// @description Optional comma-separated default event field projection applied to streaming responses when the client omits the `fields` query parameter.
+    pub stream_default_fields: Option<Vec<String>>,
+
+    /// @env STREAM_MAX_PROJECTION_FIELDS
+    /// @default 16
+    /// @description Maximum number of event fields a client may request in a streaming `fields` projection (1–16).
+    pub stream_max_projection_fields: usize,
+
     /// @env INDEXER_IGNORE_CHECKPOINT
     /// @default false
     /// @description When true, the indexer ignores any persisted ledger checkpoint and always starts from START_LEDGER.
@@ -1163,6 +1211,8 @@ impl Default for Config {
             sse_replay_limit: 1000,
             sse_max_connections_per_ip: 5,
             sse_max_lag_before_disconnect: 0, // 0 = disabled
+            stream_default_fields: None,
+            stream_max_projection_fields: crate::models::PaginationParams::ALLOWED_FIELDS.len(),
             indexer_ignore_checkpoint: false,
             webhook_require_https: false,
             rpc_max_events_per_page: 200,
@@ -2334,6 +2384,11 @@ impl Config {
             sse_max_lag_before_disconnect: env_or_file("SSE_MAX_LAG_BEFORE_DISCONNECT", &file)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            stream_default_fields: parse_stream_default_fields(env_or_file("STREAM_DEFAULT_FIELDS", &file)),
+            stream_max_projection_fields: env_or_file("STREAM_MAX_PROJECTION_FIELDS", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, crate::models::PaginationParams::ALLOWED_FIELDS.len()))
+                .unwrap_or(crate::models::PaginationParams::ALLOWED_FIELDS.len()),
             max_ledger_range: parse_int::<u64>(
                 "MAX_LEDGER_RANGE",
                 &env_or_file_or("MAX_LEDGER_RANGE", &file, "100000"),

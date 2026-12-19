@@ -32,10 +32,12 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -722,15 +724,460 @@ pub async fn run_worker(pool: PgPool, rpc_url: String) {
     }
 }
 
-type SpecRow = (Value, String, Option<String>, chrono::DateTime<chrono::Utc>);
+type SpecRow = (
+    Value,
+    String,
+    Option<String>,
+    chrono::DateTime<chrono::Utc>,
+    Option<String>,
+    bool,
+);
 
 async fn load_spec(pool: &PgPool, contract_id: &str) -> Result<Option<SpecRow>, AppError> {
     let contract_id = canonical_contract_id(contract_id)?;
-    sqlx::query_as("SELECT abi, source, wasm_hash, fetched_at FROM contract_abis WHERE contract_id = $1")
-        .bind(&contract_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(AppError::from)
+    sqlx::query_as(
+        "SELECT abi, source, wasm_hash, fetched_at, abi_hash, is_valid \
+         FROM contract_abis WHERE contract_id = $1",
+    )
+    .bind(&contract_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)
+}
+
+// ============================================================================
+// Issue #1768: Contract upgrade history with ledger-bounded spec diffs
+// ============================================================================
+
+/// Inclusive ledger bounds used to scope contract upgrade history queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UpgradeHistoryBounds {
+    pub from_ledger: Option<i64>,
+    pub to_ledger: Option<i64>,
+}
+
+/// Validate untrusted `from_ledger` / `to_ledger` query parameters for upgrade history.
+pub fn validate_ledger_bounds(
+    from_ledger: Option<i64>,
+    to_ledger: Option<i64>,
+) -> Result<UpgradeHistoryBounds, AppError> {
+    if let Some(from) = from_ledger {
+        if from < 0 {
+            return Err(AppError::BadRequest(
+                "from_ledger must be non-negative".into(),
+            ));
+        }
+    }
+    if let Some(to) = to_ledger {
+        if to < 0 {
+            return Err(AppError::BadRequest(
+                "to_ledger must be non-negative".into(),
+            ));
+        }
+    }
+    if let (Some(from), Some(to)) = (from_ledger, to_ledger) {
+        if from > to {
+            return Err(AppError::BadRequest(
+                "from_ledger must be <= to_ledger".into(),
+            ));
+        }
+    }
+    Ok(UpgradeHistoryBounds {
+        from_ledger,
+        to_ledger,
+    })
+}
+
+/// A single modified entry between two consecutive contract specs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SpecEntryChange {
+    pub kind: String,
+    pub name: String,
+    pub change: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+/// Summary counts for a spec diff between two contract versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SpecDiffSummary {
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    /// True when any existing entry was removed or modified.
+    pub breaking: bool,
+}
+
+/// Structured diff between two contract ABI/spec JSON arrays.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SpecDiff {
+    pub added: Vec<Value>,
+    pub removed: Vec<Value>,
+    pub modified: Vec<SpecEntryChange>,
+    pub summary: SpecDiffSummary,
+}
+
+/// Index untrusted spec JSON into a deterministic map keyed by `(kind, name)`.
+/// Non-array inputs or entries missing valid string `kind`/`name` are ignored
+/// safely so malformed RPC/cache data never causes panics.
+fn index_spec_entries(spec: &Value) -> BTreeMap<(String, String), Value> {
+    let mut indexed = BTreeMap::new();
+    let Some(entries) = spec.as_array() else {
+        return indexed;
+    };
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(kind) = obj.get("kind").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if kind.is_empty() || name.is_empty() {
+            continue;
+        }
+        indexed.insert((kind.to_string(), name.to_string()), entry.clone());
+    }
+    indexed
+}
+
+/// Compute a deterministic diff between `before` and `after` contract specs.
+pub fn diff_specs(before: &Value, after: &Value) -> SpecDiff {
+    let before_map = index_spec_entries(before);
+    let after_map = index_spec_entries(after);
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+
+    for (key, after_val) in &after_map {
+        match before_map.get(key) {
+            None => added.push(after_val.clone()),
+            Some(before_val) if before_val != after_val => {
+                modified.push(SpecEntryChange {
+                    kind: key.0.clone(),
+                    name: key.1.clone(),
+                    change: "modified".to_string(),
+                    before: Some(before_val.clone()),
+                    after: Some(after_val.clone()),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    for (key, before_val) in &before_map {
+        if !after_map.contains_key(key) {
+            removed.push(before_val.clone());
+        }
+    }
+
+    let summary = SpecDiffSummary {
+        added_count: added.len(),
+        removed_count: removed.len(),
+        modified_count: modified.len(),
+        breaking: !removed.is_empty() || !modified.is_empty(),
+    };
+
+    SpecDiff {
+        added,
+        removed,
+        modified,
+        summary,
+    }
+}
+
+/// Chronological input record used to construct a contract's upgrade history.
+#[derive(Debug, Clone)]
+pub struct UpgradeVersionInput {
+    pub wasm_hash: String,
+    pub first_seen_ledger: Option<i64>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub is_upgrade: bool,
+    pub spec: Option<Value>,
+}
+
+/// One version in a contract's upgrade history, bounded by ledger validity
+/// windows and carrying a spec diff against the immediately preceding version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ContractUpgradeRecord {
+    pub wasm_hash: String,
+    pub previous_wasm_hash: Option<String>,
+    pub version: String,
+    pub valid_from_ledger: Option<i64>,
+    pub valid_to_ledger: Option<i64>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub is_upgrade: bool,
+    pub spec_status: String,
+    pub diff: Option<SpecDiff>,
+}
+
+fn version_overlaps_bounds(
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    bounds: UpgradeHistoryBounds,
+) -> bool {
+    if let Some(from_bound) = bounds.from_ledger {
+        if let Some(to) = valid_to {
+            if to <= from_bound {
+                return false;
+            }
+        }
+    }
+    if let Some(to_bound) = bounds.to_ledger {
+        if let Some(from) = valid_from {
+            if from > to_bound {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Build a ledger-bounded upgrade history with spec diffs from chronological
+/// contract version observations.
+///
+/// Diffs are always computed against the immediately preceding version even if
+/// that predecessor falls before `bounds.from_ledger`, so the first upgrade in
+/// a bounded window retains an accurate spec diff.
+pub fn build_upgrade_history(
+    versions: &[UpgradeVersionInput],
+    bounds: UpgradeHistoryBounds,
+) -> Vec<ContractUpgradeRecord> {
+    let mut records = Vec::new();
+    for (idx, current) in versions.iter().enumerate() {
+        let valid_from = current.first_seen_ledger;
+        let valid_to = versions.get(idx + 1).and_then(|next| next.first_seen_ledger);
+        let prev = idx.checked_sub(1).and_then(|i| versions.get(i));
+
+        let spec_status = match (&current.spec, prev.and_then(|p| p.spec.as_ref())) {
+            (Some(_), Some(_)) => "available",
+            (Some(_), None) if idx == 0 => "available",
+            (Some(_), None) => "previous_spec_unavailable",
+            (None, _) => "missing",
+        }
+        .to_string();
+
+        let diff = match (prev.and_then(|p| p.spec.as_ref()), current.spec.as_ref()) {
+            (Some(prev_spec), Some(curr_spec)) => Some(diff_specs(prev_spec, curr_spec)),
+            _ => None,
+        };
+
+        if version_overlaps_bounds(valid_from, valid_to, bounds) {
+            records.push(ContractUpgradeRecord {
+                wasm_hash: current.wasm_hash.clone(),
+                previous_wasm_hash: prev.map(|p| p.wasm_hash.clone()),
+                version: format!("v{}", idx + 1),
+                valid_from_ledger: valid_from,
+                valid_to_ledger: valid_to,
+                observed_at: current.observed_at,
+                is_upgrade: current.is_upgrade || idx > 0,
+                spec_status,
+                diff,
+            });
+        }
+    }
+    records
+}
+
+// ============================================================================
+// Issue #1769: ABI source provenance and verification status
+// ============================================================================
+
+/// Canonical origin of a stored contract ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AbiSourceKind {
+    Onchain,
+    Manual,
+    Unknown,
+}
+
+impl AbiSourceKind {
+    /// Normalize an untrusted or database `source` label into a canonical kind.
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("onchain" | "on_chain" | "wasm") => Self::Onchain,
+            Some("manual" | "registered" | "admin" | "uploaded") => Self::Manual,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Verification status of a contract ABI surfaced in API responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AbiVerificationStatus {
+    /// Fetched from on-chain WASM `contractspecv0` with matching hash & valid schema.
+    Verified,
+    /// Structurally valid ABI registered manually (not verified against on-chain WASM).
+    Unverified,
+    /// Failed structural validation, marked invalid, or failed ABI hash integrity check.
+    Invalid,
+    /// Provenance metadata is missing or unrecognized.
+    Unknown,
+}
+
+/// Provenance and verification metadata recorded in ABI and contract spec API responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AbiProvenance {
+    pub source: AbiSourceKind,
+    pub verification_status: AbiVerificationStatus,
+    pub verified: bool,
+    pub abi_hash: String,
+    pub wasm_hash: Option<String>,
+    pub network: String,
+    pub fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Compute canonical SHA-256 hex hash of an ABI JSON value.
+pub fn compute_abi_hash(abi: &Value) -> String {
+    hex::encode(Sha256::digest(abi.to_string()))
+}
+
+/// Build validated [`AbiProvenance`] from stored/untrusted ABI metadata.
+///
+/// Treats all inputs as untrusted:
+/// * Validates ABI structure via [`crate::abi::validate_abi`].
+/// * Verifies `stored_abi_hash` against the computed SHA-256 digest when present.
+/// * Preserves explicit `Unknown` behavior when source metadata is unrecognized.
+pub fn build_abi_provenance(
+    abi: &Value,
+    raw_source: Option<&str>,
+    stored_abi_hash: Option<&str>,
+    is_valid: Option<bool>,
+    wasm_hash: Option<String>,
+    network: &str,
+    fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> AbiProvenance {
+    let source = AbiSourceKind::from_raw(raw_source);
+    let computed_hash = compute_abi_hash(abi);
+    let clean_wasm_hash = wasm_hash
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    let structurally_valid = crate::abi::validate_abi(abi).is_ok();
+    let hash_matches = stored_abi_hash
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map_or(true, |expected| expected.eq_ignore_ascii_case(&computed_hash));
+
+    let verification_status = if is_valid == Some(false) || !structurally_valid || !hash_matches {
+        AbiVerificationStatus::Invalid
+    } else {
+        match source {
+            AbiSourceKind::Onchain if clean_wasm_hash.is_some() => AbiVerificationStatus::Verified,
+            AbiSourceKind::Onchain => AbiVerificationStatus::Unverified,
+            AbiSourceKind::Manual => AbiVerificationStatus::Unverified,
+            AbiSourceKind::Unknown => AbiVerificationStatus::Unknown,
+        }
+    };
+
+    AbiProvenance {
+        source,
+        verification_status,
+        verified: verification_status == AbiVerificationStatus::Verified,
+        abi_hash: computed_hash,
+        wasm_hash: clean_wasm_hash,
+        network: network.trim().to_string(),
+        fetched_at,
+    }
+}
+
+// ============================================================================
+// Issue #1779: Stable cursor pagination for contract summary searches
+// ============================================================================
+
+/// Maximum byte length accepted for an untrusted contract search cursor.
+const MAX_CONTRACT_SEARCH_CURSOR_LEN: usize = 512;
+
+/// Keyset cursor for `GET /v1/contracts/search` ordered by
+/// `(event_count DESC, contract_id ASC)`.
+///
+/// Bound to both the normalized search prefix (`query`) and the active
+/// `network` so cursors cannot be replayed across different queries or chains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractSearchCursor {
+    pub event_count: i64,
+    pub contract_id: String,
+    pub query: String,
+    pub network: String,
+}
+
+/// Encode a [`ContractSearchCursor`] into an opaque URL-safe base64 token.
+pub fn encode_contract_search_cursor(cursor: &ContractSearchCursor) -> String {
+    let bytes = serde_json::to_vec(cursor).unwrap_or_default();
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Decode and validate an untrusted cursor token for `GET /v1/contracts/search`.
+pub fn decode_contract_search_cursor(
+    raw: &str,
+    expected_query: &str,
+    expected_network: &str,
+) -> Result<ContractSearchCursor, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CONTRACT_SEARCH_CURSOR_LEN {
+        return Err(AppError::Validation("invalid search cursor".into()));
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| AppError::Validation("invalid search cursor".into()))?;
+    let cursor: ContractSearchCursor = serde_json::from_slice(&decoded)
+        .map_err(|_| AppError::Validation("invalid search cursor".into()))?;
+
+    if cursor.event_count < 0 {
+        return Err(AppError::Validation("invalid search cursor".into()));
+    }
+    let canonical_id = canonical_contract_id(&cursor.contract_id)
+        .map_err(|_| AppError::Validation("invalid search cursor".into()))?;
+    if cursor.query != expected_query {
+        return Err(AppError::Validation(
+            "search cursor does not match query".into(),
+        ));
+    }
+    if cursor.network != expected_network {
+        return Err(AppError::Validation(
+            "search cursor does not match network".into(),
+        ));
+    }
+
+    Ok(ContractSearchCursor {
+        event_count: cursor.event_count,
+        contract_id: canonical_id,
+        query: cursor.query,
+        network: cursor.network,
+    })
+}
+
+/// Slice a `limit + 1` keyset-fetched page into `(page_items, next_cursor, has_more)`.
+pub fn finalize_contract_search_page<T>(
+    mut rows: Vec<T>,
+    limit: usize,
+    extract_key: impl Fn(&T) -> (i64, &str),
+    query: &str,
+    network: &str,
+) -> (Vec<T>, Option<String>, bool) {
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| {
+            let (event_count, contract_id) = extract_key(last);
+            encode_contract_search_cursor(&ContractSearchCursor {
+                event_count,
+                contract_id: contract_id.to_string(),
+                query: query.to_string(),
+                network: network.to_string(),
+            })
+        })
+    } else {
+        None
+    };
+    (rows, next_cursor, has_more)
 }
 
 /// Validated server rate-limit reset metadata surfaced to SDK clients so
@@ -841,7 +1288,17 @@ pub async fn get_contract_spec(
             }
         }
     }
-    let (spec, source, wasm_hash, fetched_at) = row.ok_or(AppError::NotFound)?;
+    let (spec, source, wasm_hash, fetched_at, abi_hash, is_valid) = row.ok_or(AppError::NotFound)?;
+    let network = chain_identity(&state.config.stellar_rpc_url);
+    let provenance = build_abi_provenance(
+        &spec,
+        Some(&source),
+        abi_hash.as_deref(),
+        Some(is_valid),
+        wasm_hash.clone(),
+        &network,
+        Some(fetched_at),
+    );
     let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok());
     let reset_at = headers.get("x-ratelimit-reset").and_then(|v| v.to_str().ok());
     let rate_limit_reset = rate_limit_reset_from_headers(retry_after, reset_at).map(|r| r.to_json());
@@ -851,6 +1308,8 @@ pub async fn get_contract_spec(
         "wasm_hash": wasm_hash,
         "fetched_at": fetched_at,
         "spec": spec,
+        "verification_status": provenance.verification_status,
+        "provenance": provenance,
         "rate_limit_reset": rate_limit_reset,
     })))
 }
@@ -1020,5 +1479,224 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    // ── Issue #1768: Upgrade history & ledger-bounded spec diffs ────────────
+
+    #[test]
+    fn validate_ledger_bounds_rejects_negative_and_inverted_ranges() {
+        assert!(validate_ledger_bounds(Some(-1), None).is_err());
+        assert!(validate_ledger_bounds(None, Some(-5)).is_err());
+        assert!(validate_ledger_bounds(Some(200), Some(100)).is_err());
+        assert_eq!(
+            validate_ledger_bounds(Some(100), Some(200)).unwrap(),
+            UpgradeHistoryBounds {
+                from_ledger: Some(100),
+                to_ledger: Some(200),
+            }
+        );
+    }
+
+    #[test]
+    fn diff_specs_identifies_added_removed_modified_and_handles_untrusted_json() {
+        let v1 = json!([
+            {"kind": "function", "name": "transfer", "inputs": [{"name": "amount", "type": "i128"}], "outputs": ["()"]},
+            {"kind": "function", "name": "deprecated_fn", "inputs": [], "outputs": ["()"]},
+            {"kind": "event", "name": "Transfer", "inputs": [{"name": "amount", "type": "i128"}]}
+        ]);
+        let v2 = json!([
+            {"kind": "function", "name": "transfer", "inputs": [{"name": "amount", "type": "u128"}], "outputs": ["()"]},
+            {"kind": "function", "name": "mint", "inputs": [], "outputs": ["()"]},
+            {"kind": "event", "name": "Transfer", "inputs": [{"name": "amount", "type": "i128"}]}
+        ]);
+
+        let diff = diff_specs(&v1, &v2);
+        assert_eq!(diff.summary.added_count, 1);
+        assert_eq!(diff.summary.removed_count, 1);
+        assert_eq!(diff.summary.modified_count, 1);
+        assert!(diff.summary.breaking);
+        assert_eq!(diff.added[0]["name"], "mint");
+        assert_eq!(diff.removed[0]["name"], "deprecated_fn");
+        assert_eq!(diff.modified[0].name, "transfer");
+
+        // Malformed/non-array untrusted inputs never panic.
+        let bad_diff = diff_specs(&json!({"not": "an array"}), &json!([null, 42, {"kind": "event"}]));
+        assert_eq!(bad_diff.summary.added_count, 0);
+        assert_eq!(bad_diff.summary.removed_count, 0);
+        assert!(!bad_diff.summary.breaking);
+    }
+
+    #[test]
+    fn build_upgrade_history_respects_ledger_bounds_and_preserves_predecessor_diff() {
+        let v1_spec = json!([
+            {"kind": "function", "name": "transfer", "inputs": [], "outputs": ["()"]}
+        ]);
+        let v2_spec = json!([
+            {"kind": "function", "name": "transfer", "inputs": [], "outputs": ["()"]},
+            {"kind": "function", "name": "burn", "inputs": [], "outputs": ["()"]}
+        ]);
+        let v3_spec = json!([
+            {"kind": "function", "name": "transfer", "inputs": [], "outputs": ["()"]}
+        ]);
+
+        let versions = vec![
+            UpgradeVersionInput {
+                wasm_hash: "h1".into(),
+                first_seen_ledger: Some(100),
+                observed_at: None,
+                is_upgrade: false,
+                spec: Some(v1_spec),
+            },
+            UpgradeVersionInput {
+                wasm_hash: "h2".into(),
+                first_seen_ledger: Some(200),
+                observed_at: None,
+                is_upgrade: true,
+                spec: Some(v2_spec),
+            },
+            UpgradeVersionInput {
+                wasm_hash: "h3".into(),
+                first_seen_ledger: Some(300),
+                observed_at: None,
+                is_upgrade: true,
+                spec: Some(v3_spec),
+            },
+        ];
+
+        // Window [200, 250] should return only v2, with its diff computed against v1!
+        let bounded = build_upgrade_history(
+            &versions,
+            UpgradeHistoryBounds {
+                from_ledger: Some(200),
+                to_ledger: Some(250),
+            },
+        );
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].wasm_hash, "h2");
+        assert_eq!(bounded[0].previous_wasm_hash.as_deref(), Some("h1"));
+        assert_eq!(bounded[0].valid_from_ledger, Some(200));
+        assert_eq!(bounded[0].valid_to_ledger, Some(300));
+        let diff = bounded[0].diff.as_ref().unwrap();
+        assert_eq!(diff.summary.added_count, 1);
+        assert!(!diff.summary.breaking);
+    }
+
+    // ── Issue #1769: ABI source provenance & verification status ────────────
+
+    #[test]
+    fn abi_provenance_classifies_onchain_manual_tampered_and_unknown() {
+        let valid_abi = spec_to_abi(&sample_spec());
+        let expected_hash = compute_abi_hash(&valid_abi);
+
+        let onchain = build_abi_provenance(
+            &valid_abi,
+            Some("onchain"),
+            Some(&expected_hash),
+            Some(true),
+            Some("deadbeef".into()),
+            "testnet",
+            None,
+        );
+        assert_eq!(onchain.source, AbiSourceKind::Onchain);
+        assert_eq!(onchain.verification_status, AbiVerificationStatus::Verified);
+        assert!(onchain.verified);
+        assert_eq!(onchain.network, "testnet");
+
+        let manual = build_abi_provenance(
+            &valid_abi,
+            Some("registered"),
+            Some(&expected_hash),
+            Some(true),
+            None,
+            "mainnet",
+            None,
+        );
+        assert_eq!(manual.source, AbiSourceKind::Manual);
+        assert_eq!(manual.verification_status, AbiVerificationStatus::Unverified);
+        assert!(!manual.verified);
+
+        // Tampered hash -> Invalid
+        let tampered = build_abi_provenance(
+            &valid_abi,
+            Some("onchain"),
+            Some("0000000000000000"),
+            Some(true),
+            Some("deadbeef".into()),
+            "testnet",
+            None,
+        );
+        assert_eq!(tampered.verification_status, AbiVerificationStatus::Invalid);
+        assert!(!tampered.verified);
+
+        // Unknown source -> explicit Unknown
+        let unknown = build_abi_provenance(
+            &valid_abi,
+            Some("third-party-untrusted"),
+            None,
+            Some(true),
+            None,
+            "testnet",
+            None,
+        );
+        assert_eq!(unknown.source, AbiSourceKind::Unknown);
+        assert_eq!(unknown.verification_status, AbiVerificationStatus::Unknown);
+        assert!(!unknown.verified);
+    }
+
+    // ── Issue #1779: Stable cursor pagination for contract searches ─────────
+
+    #[test]
+    fn contract_search_cursor_round_trips_and_enforces_query_and_network_scope() {
+        let cid = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let cursor = ContractSearchCursor {
+            event_count: 42,
+            contract_id: cid.to_string(),
+            query: "CA7Q".to_string(),
+            network: "testnet".to_string(),
+        };
+        let encoded = encode_contract_search_cursor(&cursor);
+
+        let decoded = decode_contract_search_cursor(&encoded, "CA7Q", "testnet").unwrap();
+        assert_eq!(decoded, cursor);
+
+        // Mismatched query or network is rejected.
+        assert!(decode_contract_search_cursor(&encoded, "CB7Q", "testnet").is_err());
+        assert!(decode_contract_search_cursor(&encoded, "CA7Q", "mainnet").is_err());
+        // Malformed or oversized cursors are rejected.
+        assert!(decode_contract_search_cursor("not-valid-base64!!!", "CA7Q", "testnet").is_err());
+        assert!(decode_contract_search_cursor("", "CA7Q", "testnet").is_err());
+    }
+
+    #[test]
+    fn finalize_contract_search_page_sets_has_more_and_next_cursor_deterministically() {
+        let rows = vec![
+            (10i64, "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"),
+            (10i64, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"),
+            (5i64, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"),
+        ];
+        let (page, next_cursor, has_more) = finalize_contract_search_page(
+            rows,
+            2,
+            |r| (r.0, r.1),
+            "CAAA",
+            "testnet",
+        );
+        assert_eq!(page.len(), 2);
+        assert!(has_more);
+        let decoded = decode_contract_search_cursor(next_cursor.as_deref().unwrap(), "CAAA", "testnet").unwrap();
+        assert_eq!(decoded.event_count, 10);
+        assert_eq!(decoded.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM");
+
+        // Exact boundary (no extra row) -> has_more = false, next_cursor = None
+        let (last_page, no_cursor, more) = finalize_contract_search_page(
+            vec![(5i64, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4")],
+            2,
+            |r| (r.0, r.1),
+            "CAAA",
+            "testnet",
+        );
+        assert_eq!(last_page.len(), 1);
+        assert!(!more);
+        assert!(no_cursor.is_none());
     }
 }

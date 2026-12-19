@@ -91,6 +91,7 @@ Set `RATE_LIMIT_PER_MINUTE=0` to disable rate limiting entirely.
         handlers::get_contract_metadata,
         crate::contract_tracker::get_contract,
         crate::contract_specs::get_contract_spec,
+        handlers::get_contract_upgrade_history,
         handlers::anonymize_event,
         handlers::pause_indexer,
         handlers::resume_indexer,

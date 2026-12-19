@@ -221,3 +221,29 @@ The event schema is tied to the Soroban protocol version. Breaking changes are a
 `next_cursor`) and `limit`. Amounts are decimal strings. Unknown events are not
 decoded and remain unchanged in `events`. `POST /v1/admin/token-transfers/backfill`
 decodes already-indexed events.
+
+## Contract Upgrade History and Spec Diffs
+
+`GET /v1/contracts/{contract_id}/upgrades` returns chronological WASM upgrade history
+bounded by optional `from_ledger` and `to_ledger` query parameters (`limit` 1–100, default 50).
+Each upgrade record includes its ledger validity window (`valid_from_ledger`, `valid_to_ledger`),
+network-scoped `spec_status` (`available`, `previous_spec_unavailable`, `missing`, or
+`no_wasm_spec` for Stellar Asset Contracts), and a structured `diff` (`added`, `removed`,
+`modified`, and `summary.breaking`) computed against the immediately preceding version.
+
+## ABI Source Provenance and Verification Status
+
+Contract ABI and spec endpoints (`/v1/contracts/{contract_id}/spec`,
+`/v1/contracts/{contract_id}/abi/cached`, and `/v1/admin/contracts/{contract_id}/abi`)
+include `verification_status` (`verified`, `unverified`, `invalid`, or `unknown`) and a
+`provenance` object (`source`, `verification_status`, `verified`, `abi_hash`, `wasm_hash`,
+`network`, `fetched_at`). On-chain WASM specs with matching SHA-256 digests report `verified`;
+manually registered valid ABIs report `unverified`; hash mismatches or invalid schemas report
+`invalid`; unrecognized sources report `unknown`.
+
+## Stable Cursor Pagination for Contract Searches
+
+`GET /v1/contracts/search?q=<prefix>&limit=<n>&cursor=<token>` orders matching contracts
+deterministically by `(event_count DESC, contract_id ASC)` and returns `next_cursor` and
+`has_more`. Cursors are URL-safe base64 tokens bound to both the normalized search prefix and
+active network; mismatched or malformed cursors are rejected with `400 Bad Request`.

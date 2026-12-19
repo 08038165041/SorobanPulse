@@ -324,6 +324,9 @@ pub struct MultiStreamParams {
     pub contract_ids: Option<String>,
     /// Filter by event type: contract, diagnostic, system
     pub event_type: Option<EventType>,
+    /// Comma-separated list of event fields to include in each streamed event (Issue #1767).
+    #[serde(default)]
+    pub fields: Option<String>,
 }
 
 /// Standard error response body returned by all error responses.
@@ -691,6 +694,9 @@ pub struct ContractSearchParams {
     /// Prefix to search for (minimum 4 characters).
     pub q: Option<String>,
     pub limit: Option<i64>,
+    /// Opaque keyset cursor returned by a previous page for stable pagination (Issue #1779).
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Aggregate statistics for indexed events.

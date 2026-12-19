@@ -233,13 +233,22 @@ pub async fn register_contract_abi(
         crate::metrics::record_abi_validation_failure(&contract_id);
         return Err(AppError::Validation(e));
     }
+    let abi_hash = crate::contract_specs::compute_abi_hash(&abi);
     sqlx::query(
-        "INSERT INTO contract_abis (contract_id, abi, updated_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (contract_id) DO UPDATE SET abi = EXCLUDED.abi, updated_at = NOW()",
+        "INSERT INTO contract_abis (contract_id, abi, abi_hash, is_valid, source, fetched_at, updated_at)
+         VALUES ($1, $2, $3, true, 'manual', NOW(), NOW())
+         ON CONFLICT (contract_id) DO UPDATE SET
+             abi = EXCLUDED.abi,
+             abi_hash = EXCLUDED.abi_hash,
+             is_valid = true,
+             source = 'manual',
+             wasm_hash = NULL,
+             fetched_at = NOW(),
+             updated_at = NOW()",
     )
     .bind(&contract_id)
     .bind(&abi)
+    .bind(&abi_hash)
     .execute(&state.pool)
     .await?;
 
@@ -258,9 +267,24 @@ pub async fn register_contract_abi(
         crate::abi::decode_existing_events(pool, backfill_contract_id, backfill_abi).await;
     });
 
-    Ok(Json(
-        json!({ "contract_id": contract_id, "status": "registered" }),
-    ))
+    let network = crate::contract_specs::chain_identity(&state.config.stellar_rpc_url);
+    let provenance = crate::contract_specs::build_abi_provenance(
+        &abi,
+        Some("manual"),
+        Some(&abi_hash),
+        Some(true),
+        None,
+        &network,
+        Some(Utc::now()),
+    );
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "status": "registered",
+        "source": provenance.source,
+        "verification_status": provenance.verification_status,
+        "provenance": provenance,
+    })))
 }
 
 #[utoipa::path(
@@ -282,16 +306,44 @@ pub async fn get_contract_abi(
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
-    let row = sqlx::query("SELECT abi, created_at, updated_at FROM contract_abis WHERE contract_id = $1")
-        .bind(&contract_id)
-        .fetch_optional(&state.read_pool)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let row = sqlx::query(
+        "SELECT abi, created_at, updated_at, source, abi_hash, is_valid, wasm_hash, fetched_at \
+         FROM contract_abis WHERE contract_id = $1",
+    )
+    .bind(&contract_id)
+    .fetch_optional(&state.read_pool)
+    .await?
+    .ok_or(AppError::NotFound)?;
 
     let abi: Value = row.try_get("abi")?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
-    Ok(Json(json!({ "contract_id": contract_id, "abi": abi, "created_at": created_at, "updated_at": updated_at })))
+    let source: Option<String> = row.try_get("source").ok();
+    let abi_hash: Option<String> = row.try_get("abi_hash").ok().flatten();
+    let is_valid: Option<bool> = row.try_get("is_valid").ok();
+    let wasm_hash: Option<String> = row.try_get("wasm_hash").ok().flatten();
+    let fetched_at: Option<DateTime<Utc>> = row.try_get("fetched_at").ok();
+
+    let network = crate::contract_specs::chain_identity(&state.config.stellar_rpc_url);
+    let provenance = crate::contract_specs::build_abi_provenance(
+        &abi,
+        source.as_deref(),
+        abi_hash.as_deref(),
+        is_valid,
+        wasm_hash,
+        &network,
+        fetched_at,
+    );
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "abi": abi,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "source": provenance.source,
+        "verification_status": provenance.verification_status,
+        "provenance": provenance,
+    })))
 }
 
 /// Admin: create or update a contract's label/metadata (#1066).
@@ -631,7 +683,10 @@ pub async fn get_contract_summary(
 
 /// GET /v1/contracts/search?q=prefix
 ///
-/// Returns contract IDs matching the given prefix (minimum 4 characters).
+/// Returns contract IDs matching the given prefix (minimum 4 characters) with
+/// stable keyset cursor pagination ordered by `(event_count DESC, contract_id ASC)`
+/// (Issue #1779).
+///
 /// The prefix is canonicalized (trimmed, upper-cased) before the lookup so that
 /// case variants match the same registry entries.
 /// Uses a `LIKE 'prefix%'` query against the existing `contract_id` index.
@@ -642,10 +697,11 @@ pub async fn get_contract_summary(
     params(
         ("q" = String, Query, description = "Contract ID prefix to search for (minimum 4 characters; normalized: trimmed and upper-cased)"),
         ("limit" = Option<i64>, Query, description = "Maximum results to return (1–100, default 20)"),
+        ("cursor" = Option<String>, Query, description = "Opaque keyset cursor returned by the previous page"),
     ),
     responses(
-        (status = 200, description = "Matching contract IDs with event counts", body = Vec<crate::models::ContractSearchResult>),
-        (status = 400, description = "Prefix too short (< 4 chars) or missing", body = ErrorResponse),
+        (status = 200, description = "Matching contract IDs with event counts and stable cursor pagination", body = Vec<crate::models::ContractSearchResult>),
+        (status = 400, description = "Prefix too short (< 4 chars), missing, or invalid cursor", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
@@ -669,25 +725,165 @@ pub async fn get_contracts_search(
     }
 
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let like_pattern = format!("{}%", prefix);
+    let network = crate::contract_specs::chain_identity(&state.config.stellar_rpc_url);
+    let decoded_cursor = match params.cursor.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            crate::contract_specs::decode_contract_search_cursor(raw, &prefix, &network)?,
+        ),
+        _ => None,
+    };
 
-    let rows = crate::warehouse::execute_with_timeout(
+    let like_pattern = format!("{}%", prefix);
+    let fetch_limit = limit + 1;
+    let cursor_count = decoded_cursor.as_ref().map(|c| c.event_count);
+    let cursor_contract_id = decoded_cursor.as_ref().map(|c| c.contract_id.as_str());
+
+    let raw_rows = crate::warehouse::execute_with_timeout(
         &state.read_pool,
         "contracts_search",
         sqlx::query_as::<_, ContractSearchResult>(
-            "SELECT contract_id, COUNT(*) AS event_count, MAX(timestamp) AS last_event_at \
-             FROM events WHERE contract_id LIKE $1 \
-             GROUP BY contract_id ORDER BY event_count DESC LIMIT $2",
+            "SELECT contract_id, event_count, last_event_at FROM ( \
+                 SELECT contract_id, COUNT(*) AS event_count, MAX(timestamp) AS last_event_at \
+                 FROM events WHERE contract_id LIKE $1 \
+                 GROUP BY contract_id \
+             ) s \
+             WHERE ($2::bigint IS NULL OR (s.event_count < $2 OR (s.event_count = $2 AND s.contract_id > $3))) \
+             ORDER BY s.event_count DESC, s.contract_id ASC \
+             LIMIT $4",
         )
         .bind(&like_pattern)
-        .bind(limit),
+        .bind(cursor_count)
+        .bind(cursor_contract_id)
+        .bind(fetch_limit),
     )
     .await?;
+
+    let (rows, next_cursor, has_more) = crate::contract_specs::finalize_contract_search_page(
+        raw_rows,
+        limit as usize,
+        |r| (r.event_count, r.contract_id.as_str()),
+        &prefix,
+        &network,
+    );
 
     Ok(Json(json!({
         "data": rows,
         "query": prefix,
         "limit": limit,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    })))
+}
+
+/// Query parameters for `GET /v1/contracts/{contract_id}/upgrades` (Issue #1768).
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractUpgradeHistoryParams {
+    /// Inclusive lower ledger bound for upgrade history filtering.
+    pub from_ledger: Option<i64>,
+    /// Inclusive upper ledger bound for upgrade history filtering.
+    pub to_ledger: Option<i64>,
+    /// Maximum upgrade records to return (1–100, default 50).
+    pub limit: Option<i64>,
+}
+
+/// `GET /v1/contracts/{contract_id}/upgrades`
+///
+/// Exposes chronological contract WASM upgrade history with ledger-bounded
+/// spec diffs (Issue #1768). Preserves network boundaries when resolving cached
+/// specs and handles Stellar Asset Contracts explicitly without RPC lookups.
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/upgrades",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+        ("from_ledger" = Option<i64>, Query, description = "Inclusive lower ledger bound"),
+        ("to_ledger" = Option<i64>, Query, description = "Inclusive upper ledger bound"),
+        ("limit" = Option<i64>, Query, description = "Maximum upgrade records to return (1–100, default 50)"),
+    ),
+    responses(
+        (status = 200, description = "Contract upgrade history with ledger-bounded spec diffs", body = serde_json::Value),
+        (status = 400, description = "Invalid contract_id or ledger bounds", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_upgrade_history(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(params): Query<ContractUpgradeHistoryParams>,
+) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let bounds = crate::contract_specs::validate_ledger_bounds(
+        params.from_ledger,
+        params.to_ledger,
+    )?;
+    let limit = params.limit.unwrap_or(50).clamp(1, 100) as usize;
+    let network = crate::contract_specs::chain_identity(&state.config.stellar_rpc_url);
+
+    if crate::contract_specs::is_sac_address(&contract_id) {
+        return Ok(Json(json!({
+            "contract_id": contract_id,
+            "network": network,
+            "spec_status": "no_wasm_spec",
+            "from_ledger": bounds.from_ledger,
+            "to_ledger": bounds.to_ledger,
+            "total_upgrades": 0,
+            "upgrades": [],
+        })));
+    }
+
+    let version_rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_upgrade_history",
+        sqlx::query(
+            "SELECT wasm_hash, first_seen_ledger, observed_at, is_upgrade \
+             FROM contract_versions \
+             WHERE contract_id = $1 \
+             ORDER BY COALESCE(first_seen_ledger, 0) ASC, id ASC",
+        )
+        .bind(&contract_id),
+    )
+    .await?;
+
+    let mut version_inputs = Vec::with_capacity(version_rows.len());
+    for row in version_rows {
+        let wasm_hash: String = row.try_get("wasm_hash")?;
+        let first_seen_ledger: Option<i64> = row.try_get("first_seen_ledger")?;
+        let observed_at: Option<DateTime<Utc>> = row.try_get("observed_at").ok();
+        let is_upgrade: bool = row.try_get("is_upgrade")?;
+
+        let cache_key = crate::contract_specs::spec_cache_key(&network, &wasm_hash);
+        let spec: Option<Value> = sqlx::query_scalar(
+            "SELECT spec FROM contract_spec_cache WHERE wasm_hash = $1",
+        )
+        .bind(&cache_key)
+        .fetch_optional(&state.read_pool)
+        .await
+        .ok()
+        .flatten();
+
+        version_inputs.push(crate::contract_specs::UpgradeVersionInput {
+            wasm_hash,
+            first_seen_ledger,
+            observed_at,
+            is_upgrade,
+            spec,
+        });
+    }
+
+    let mut upgrades = crate::contract_specs::build_upgrade_history(&version_inputs, bounds);
+    let total_upgrades = upgrades.len();
+    if upgrades.len() > limit {
+        upgrades.truncate(limit);
+    }
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "network": network,
+        "from_ledger": bounds.from_ledger,
+        "to_ledger": bounds.to_ledger,
+        "total_upgrades": total_upgrades,
+        "upgrades": upgrades,
     })))
 }
 
@@ -920,11 +1116,50 @@ pub async fn get_contract_abi_cached(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
     // Issue #1711: the ABI cache lookup is chain-scoped; the chain identity is
     // part of the cache key so cross-network ABIs are never returned.
     match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
-        Some(abi) => Ok(Json(json!({ "contract_id": contract_id, "abi": abi }))),
+        Some(abi) => {
+            let meta_row = sqlx::query(
+                "SELECT source, abi_hash, is_valid, wasm_hash, fetched_at \
+                 FROM contract_abis WHERE contract_id = $1",
+            )
+            .bind(&contract_id)
+            .fetch_optional(&state.read_pool)
+            .await
+            .ok()
+            .flatten();
+
+            let (source, abi_hash, is_valid, wasm_hash, fetched_at) = match meta_row {
+                Some(row) => (
+                    row.try_get::<String, _>("source").ok(),
+                    row.try_get::<Option<String>, _>("abi_hash").ok().flatten(),
+                    row.try_get::<bool, _>("is_valid").ok(),
+                    row.try_get::<Option<String>, _>("wasm_hash").ok().flatten(),
+                    row.try_get::<DateTime<Utc>, _>("fetched_at").ok(),
+                ),
+                None => (None, None, None, None, None),
+            };
+
+            let network = crate::contract_specs::chain_identity(&state.config.stellar_rpc_url);
+            let provenance = crate::contract_specs::build_abi_provenance(
+                &abi,
+                source.as_deref(),
+                abi_hash.as_deref(),
+                is_valid,
+                wasm_hash,
+                &network,
+                fetched_at,
+            );
+
+            Ok(Json(json!({
+                "contract_id": contract_id,
+                "abi": abi,
+                "verification_status": provenance.verification_status,
+                "provenance": provenance,
+            })))
+        }
         None => Err(AppError::NotFound),
     }
 }
@@ -1123,5 +1358,36 @@ mod tests {
     async fn invalidate_contract_specs_ignores_blank_ids() {
         crate::contract_specs::invalidate_contract_specs("   ").await;
         assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
+
+    #[test]
+    fn upgrade_history_bounds_validation_and_sac_detection() {
+        assert!(crate::contract_specs::validate_ledger_bounds(Some(500), Some(100)).is_err());
+        assert!(crate::contract_specs::validate_ledger_bounds(Some(100), Some(500)).is_ok());
+        assert!(crate::contract_specs::is_sac_address(
+            "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA"
+        ));
+    }
+
+    #[test]
+    fn contract_search_cursor_rejects_cross_query_and_cross_network_replay() {
+        let cursor = crate::contract_specs::ContractSearchCursor {
+            event_count: 100,
+            contract_id: "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA".to_string(),
+            query: "CA7Q".to_string(),
+            network: "testnet".to_string(),
+        };
+        let token = crate::contract_specs::encode_contract_search_cursor(&cursor);
+        assert!(
+            crate::contract_specs::decode_contract_search_cursor(&token, "CA7Q", "testnet").is_ok()
+        );
+        assert!(
+            crate::contract_specs::decode_contract_search_cursor(&token, "CA7Q", "mainnet")
+                .is_err()
+        );
+        assert!(
+            crate::contract_specs::decode_contract_search_cursor(&token, "CDLZ", "testnet")
+                .is_err()
+        );
     }
 }
