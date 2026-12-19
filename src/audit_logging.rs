@@ -320,60 +320,208 @@ impl AuditLogQuery {
     }
 }
 
-/// Query audit logs from the database
+/// Default bounded retention window for audit-log queries (days).
+pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: u32 = 90;
+/// Default maximum page size for audit-log queries.
+pub const DEFAULT_AUDIT_LOG_MAX_PAGE_SIZE: i64 = 500;
+/// Default maximum legacy offset for audit-log queries.
+pub const DEFAULT_AUDIT_LOG_MAX_OFFSET: i64 = 10_000;
+
+/// Operator-configured bounds for audit-log retention and pagination (Issue #1760).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditQueryBoundsConfig {
+    pub retention_days: u32,
+    pub max_page_size: i64,
+    pub max_offset: i64,
+}
+
+impl Default for AuditQueryBoundsConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+            max_page_size: DEFAULT_AUDIT_LOG_MAX_PAGE_SIZE,
+            max_offset: DEFAULT_AUDIT_LOG_MAX_OFFSET,
+        }
+    }
+}
+
+impl AuditQueryBoundsConfig {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            retention_days: config.audit_log_retention_days.clamp(1, 3650),
+            max_page_size: config.audit_log_max_page_size.clamp(1, 1000),
+            max_offset: config.audit_log_max_offset.clamp(0, 100_000),
+        }
+    }
+}
+
+/// Validated, bounded retention and pagination parameters for an audit-log query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedAuditQueryBounds {
+    /// Effective inclusive lower timestamp bound (never older than `retention_cutoff`).
+    pub effective_from: DateTime<Utc>,
+    /// Optional inclusive upper timestamp bound.
+    pub to: Option<DateTime<Utc>>,
+    /// Earliest timestamp accessible under the configured retention window.
+    pub retention_cutoff: DateTime<Utc>,
+    /// Configured retention window in days.
+    pub retention_days: u32,
+    /// `true` when the caller supplied a `from` earlier than `retention_cutoff` and it was clamped.
+    pub retention_clamped: bool,
+    /// Validated page size (`1..=max_page_size`).
+    pub limit: i64,
+    /// Validated offset (`0..=max_offset`), guaranteed `0` when a cursor is present.
+    pub offset: i64,
+}
+
+/// Validate and resolve bounded retention and pagination parameters for audit-log queries.
+pub fn resolve_audit_query_bounds(
+    now: DateTime<Utc>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    has_cursor: bool,
+    cfg: &AuditQueryBoundsConfig,
+) -> Result<ResolvedAuditQueryBounds, crate::error::AppError> {
+    let retention_days = cfg.retention_days.clamp(1, 3650);
+    let max_page_size = cfg.max_page_size.clamp(1, 1000);
+    let max_offset = cfg.max_offset.clamp(0, 100_000);
+    let retention_cutoff = now - chrono::Duration::days(i64::from(retention_days));
+
+    if let Some(l) = limit {
+        if l < 1 {
+            return Err(crate::error::AppError::validation(
+                "'limit' must be >= 1",
+            ));
+        }
+    }
+    let resolved_limit = limit.unwrap_or(100).min(max_page_size);
+
+    let resolved_offset = match offset {
+        Some(o) if o < 0 => {
+            return Err(crate::error::AppError::validation(
+                "'offset' must be >= 0",
+            ));
+        }
+        Some(o) if o > max_offset => {
+            return Err(crate::error::AppError::validation(format!(
+                "'offset' cannot exceed {max_offset}; use 'cursor' for deep pagination"
+            )));
+        }
+        Some(o) => o,
+        None => 0,
+    };
+
+    if has_cursor && resolved_offset > 0 {
+        return Err(crate::error::AppError::validation(
+            "cannot combine 'cursor' with a non-zero 'offset'",
+        ));
+    }
+
+    if let (Some(f), Some(t)) = (from, to) {
+        if f >= t {
+            return Err(crate::error::AppError::validation(
+                "'from' must be before 'to'",
+            ));
+        }
+    }
+
+    if let Some(t) = to {
+        if t < retention_cutoff {
+            return Err(crate::error::AppError::validation(format!(
+                "'to' precedes the audit-log retention cutoff ({})",
+                retention_cutoff.to_rfc3339()
+            )));
+        }
+    }
+
+    let (effective_from, retention_clamped) = match from {
+        Some(f) if f < retention_cutoff => (retention_cutoff, true),
+        Some(f) => (f, false),
+        None => (retention_cutoff, false),
+    };
+
+    if let Some(t) = to {
+        if effective_from >= t {
+            return Err(crate::error::AppError::validation(
+                "'from' must be before 'to'",
+            ));
+        }
+    }
+
+    Ok(ResolvedAuditQueryBounds {
+        effective_from,
+        to,
+        retention_cutoff,
+        retention_days,
+        retention_clamped,
+        limit: resolved_limit,
+        offset: resolved_offset,
+    })
+}
+
+/// Query audit logs from the database with bounded retention and pagination.
 pub async fn query_audit_logs(
     pool: &PgPool,
     query: &AuditLogQuery,
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
-    let mut sql = "SELECT * FROM audit_logs WHERE 1=1".to_string();
-    let mut params: Vec<String> = Vec::new();
+    let bounds = resolve_audit_query_bounds(
+        Utc::now(),
+        query.from_date,
+        query.to_date,
+        query.limit,
+        query.offset,
+        false,
+        &AuditQueryBoundsConfig::default(),
+    )
+    .unwrap_or_else(|_| {
+        let cutoff = Utc::now() - chrono::Duration::days(i64::from(DEFAULT_AUDIT_LOG_RETENTION_DAYS));
+        ResolvedAuditQueryBounds {
+            effective_from: cutoff,
+            to: query.to_date,
+            retention_cutoff: cutoff,
+            retention_days: DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+            retention_clamped: true,
+            limit: query.limit.unwrap_or(100).clamp(1, DEFAULT_AUDIT_LOG_MAX_PAGE_SIZE),
+            offset: query.offset.unwrap_or(0).clamp(0, DEFAULT_AUDIT_LOG_MAX_OFFSET),
+        }
+    });
 
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT to_jsonb(a.*) FROM audit_logs a WHERE (a.expires_at IS NULL OR a.expires_at > NOW()) AND a.created_at >= ",
+    );
+    qb.push_bind(bounds.effective_from);
+
+    if let Some(to_date) = bounds.to {
+        qb.push(" AND a.created_at <= ").push_bind(to_date);
+    }
     if let Some(event_type) = &query.event_type {
-        sql.push_str(" AND event_type = $1");
-        params.push(event_type.clone());
+        qb.push(" AND a.event_type = ").push_bind(event_type);
     }
-
     if let Some(resource_type) = &query.resource_type {
-        let param_idx = params.len() + 1;
-        sql.push_str(&format!(" AND resource_type = ${}", param_idx));
-        params.push(resource_type.clone());
+        qb.push(" AND a.resource_type = ").push_bind(resource_type);
     }
-
     if let Some(user_email) = &query.user_email {
-        let param_idx = params.len() + 1;
-        sql.push_str(&format!(" AND user_email = ${}", param_idx));
-        params.push(user_email.clone());
+        qb.push(" AND a.user_email = ").push_bind(user_email);
     }
-
+    if let Some(api_key_hash) = &query.api_key_hash {
+        qb.push(" AND a.api_key_hash = ").push_bind(api_key_hash);
+    }
     if let Some(severity) = &query.severity {
-        let param_idx = params.len() + 1;
-        sql.push_str(&format!(" AND severity = ${}", param_idx));
-        params.push(severity.clone());
+        qb.push(" AND a.severity = ").push_bind(severity);
     }
-
     if query.success_only == Some(true) {
-        sql.push_str(" AND success = true");
+        qb.push(" AND a.success = true");
     }
 
-    if let Some(from_date) = query.from_date {
-        let param_idx = params.len() + 1;
-        sql.push_str(&format!(" AND created_at >= ${}", param_idx));
-        // For now, this is a simplified approach
-    }
+    qb.push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ")
+        .push_bind(bounds.limit)
+        .push(" OFFSET ")
+        .push_bind(bounds.offset);
 
-    sql.push_str(" ORDER BY created_at DESC");
-
-    if let Some(limit) = query.limit {
-        sql.push_str(&format!(" LIMIT {}", limit));
-    } else {
-        sql.push_str(" LIMIT 100"); // Default limit
-    }
-
-    if let Some(offset) = query.offset {
-        sql.push_str(&format!(" OFFSET {}", offset));
-    }
-
-    let rows = sqlx::query_as::<_, serde_json::Value>(&sql)
+    let rows = qb
+        .build_query_scalar::<serde_json::Value>()
         .fetch_all(pool)
         .await?;
 
@@ -445,5 +593,64 @@ mod tests {
             .with_client_ip(&client_ip);
 
         assert_eq!(entry.ip_address, Some("203.0.113.7".parse().unwrap()));
+    }
+
+    #[test]
+    fn resolve_bounds_defaults_from_to_retention_cutoff() {
+        let now = Utc::now();
+        let cfg = AuditQueryBoundsConfig {
+            retention_days: 30,
+            max_page_size: 250,
+            max_offset: 5_000,
+        };
+        let bounds = resolve_audit_query_bounds(now, None, None, None, None, false, &cfg)
+            .expect("default bounds should succeed");
+
+        assert_eq!(bounds.retention_days, 30);
+        assert_eq!(bounds.effective_from, now - chrono::Duration::days(30));
+        assert!(!bounds.retention_clamped);
+        assert_eq!(bounds.limit, 100);
+        assert_eq!(bounds.offset, 0);
+    }
+
+    #[test]
+    fn resolve_bounds_clamps_from_older_than_retention() {
+        let now = Utc::now();
+        let cfg = AuditQueryBoundsConfig {
+            retention_days: 90,
+            max_page_size: 500,
+            max_offset: 10_000,
+        };
+        let old_from = now - chrono::Duration::days(365);
+        let bounds = resolve_audit_query_bounds(now, Some(old_from), None, Some(1000), None, false, &cfg)
+            .expect("old from should clamp cleanly");
+
+        assert!(bounds.retention_clamped);
+        assert_eq!(bounds.effective_from, bounds.retention_cutoff);
+        assert_eq!(bounds.limit, 500);
+    }
+
+    #[test]
+    fn resolve_bounds_rejects_to_before_retention_and_invalid_pagination() {
+        let now = Utc::now();
+        let cfg = AuditQueryBoundsConfig::default();
+
+        // 'to' older than retention cutoff
+        let old_to = now - chrono::Duration::days(120);
+        assert!(resolve_audit_query_bounds(now, None, Some(old_to), None, None, false, &cfg).is_err());
+
+        // limit <= 0
+        assert!(resolve_audit_query_bounds(now, None, None, Some(0), None, false, &cfg).is_err());
+        assert!(resolve_audit_query_bounds(now, None, None, Some(-5), None, false, &cfg).is_err());
+
+        // offset < 0 or > max_offset
+        assert!(resolve_audit_query_bounds(now, None, None, None, Some(-1), false, &cfg).is_err());
+        assert!(resolve_audit_query_bounds(now, None, None, None, Some(10_001), false, &cfg).is_err());
+
+        // cursor + non-zero offset
+        assert!(resolve_audit_query_bounds(now, None, None, None, Some(10), true, &cfg).is_err());
+
+        // cursor + offset 0 is allowed
+        assert!(resolve_audit_query_bounds(now, None, None, Some(50), Some(0), true, &cfg).is_ok());
     }
 }

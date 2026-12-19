@@ -651,6 +651,14 @@ pub struct ContractSummary {
     /// Name from the contract labels registry, if registered (Issue #1255).
     #[sqlx(default)]
     pub label: Option<String>,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 /// Detailed per-contract summary returned by GET /v1/contracts/:contract_id/summary.
@@ -665,6 +673,12 @@ pub struct ContractDetailSummary {
     pub event_type_breakdown: EventTypeBreakdown,
     /// Whether the data was served from the materialized view (true) or a live query (false).
     pub from_cache: bool,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 #[derive(Debug, Serialize, Clone, utoipa::ToSchema)]
@@ -686,6 +700,14 @@ pub struct ContractSearchResult {
     pub contract_id: String,
     pub event_count: i64,
     pub last_event_at: Option<DateTime<Utc>>,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 /// Query parameters for GET /v1/contracts/search

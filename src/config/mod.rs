@@ -6,8 +6,13 @@ use url::Url;
 use secrecy::SecretString;
 
 pub mod reference;
+pub mod reload;
 mod builder;
 pub use builder::{ConfigBuilder, ConfigError, DatabaseSettings, Missing, RpcSettings, ServerSettings, Set};
+pub use reload::{
+    ConfigReloadError, ConfigReloadManager, ConfigReloadOutcome, OperationalConfigPatch,
+    OperationalConfigSnapshot, RejectedConfigUpdate,
+};
 
 /// Load an optional TOML config file. Returns an empty table if the file is
 /// absent or CONFIG_FILE is not set — never an error.
@@ -1023,6 +1028,21 @@ pub struct Config {
     /// @description When true, responses include HTTP Link preload headers for contract schema/ABI and the /v1/push/* endpoints are enabled.
     pub enable_push_preload: bool,
 
+    /// @env AUDIT_LOG_RETENTION_DAYS
+    /// @default 90
+    /// @description Bounded retention window (in days, clamped to [1, 3650]) enforced on audit-log queries (Issue #1760).
+    pub audit_log_retention_days: u32,
+
+    /// @env AUDIT_LOG_MAX_PAGE_SIZE
+    /// @default 500
+    /// @description Maximum number of audit-log rows returned per page (clamped to [1, 1000]) (Issue #1760).
+    pub audit_log_max_page_size: i64,
+
+    /// @env AUDIT_LOG_MAX_OFFSET
+    /// @default 10000
+    /// @description Maximum permitted offset for legacy offset-based audit-log pagination (clamped to [0, 100000]) (Issue #1760).
+    pub audit_log_max_offset: i64,
+
     // Issue #1147: Helm pre-install/pre-upgrade migration Job
     /// When true (default), migrations run automatically on startup before
     /// the HTTP server and indexer start.  Set RUN_MIGRATIONS_ON_STARTUP=false
@@ -1269,6 +1289,9 @@ impl Default for Config {
             query_cache_ttl_secs: crate::query_cache::DEFAULT_TTL_SECS,
             query_cache_max_capacity: crate::query_cache::DEFAULT_MAX_CAPACITY,
             enable_push_preload: false,
+            audit_log_retention_days: 90,
+            audit_log_max_page_size: 500,
+            audit_log_max_offset: 10_000,
             run_migrations_on_startup: true,
             serve_dashboard: false,
             dashboard_dir: "web/dist".to_string(),
@@ -2554,6 +2577,18 @@ impl Config {
             enable_push_preload: env_or_file("ENABLE_PUSH_PRELOAD", &file)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
                 .unwrap_or(false),
+            audit_log_retention_days: env_or_file("AUDIT_LOG_RETENTION_DAYS", &file)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(90)
+                .clamp(1, 3650),
+            audit_log_max_page_size: env_or_file("AUDIT_LOG_MAX_PAGE_SIZE", &file)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(500)
+                .clamp(1, 1000),
+            audit_log_max_offset: env_or_file("AUDIT_LOG_MAX_OFFSET", &file)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(10_000)
+                .clamp(0, 100_000),
             // Issue #1147: set to false when using the Helm migration Job so
             // that application pods skip the startup migration step.
             run_migrations_on_startup: env_or_file("RUN_MIGRATIONS_ON_STARTUP", &file)

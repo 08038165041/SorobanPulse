@@ -21,6 +21,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
+from openapi_client.models.contract_identity import ContractIdentity
 from openapi_client.models.event_type import EventType
 from typing import Optional, Set
 from typing_extensions import Self
@@ -38,7 +39,9 @@ class Event(BaseModel):
     ledger: StrictInt
     timestamp: datetime
     tx_hash: StrictStr
-    __properties: ClassVar[List[str]] = ["contract_id", "created_at", "event_data", "event_type", "id", "ledger", "timestamp", "tx_hash"]
+    network: Optional[StrictStr] = None
+    contract_identity: Optional[ContractIdentity] = None
+    __properties: ClassVar[List[str]] = ["contract_id", "created_at", "event_data", "event_type", "id", "ledger", "timestamp", "tx_hash", "network", "contract_identity"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -103,7 +106,9 @@ class Event(BaseModel):
             "id": obj.get("id"),
             "ledger": obj.get("ledger"),
             "timestamp": obj.get("timestamp"),
-            "tx_hash": obj.get("tx_hash")
+            "tx_hash": obj.get("tx_hash"),
+            "network": obj.get("network"),
+            "contract_identity": ContractIdentity.from_dict(obj["contract_identity"]) if obj.get("contract_identity") is not None else None,
         })
         return _obj
 

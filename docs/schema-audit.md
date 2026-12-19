@@ -196,3 +196,18 @@ the application layer to enable pruning — a future optimisation opportunity.
 
 **Recommendation: Keep monthly partitioning.** It is the correct granularity for
 time-range queries and retention management (drop old partitions cleanly).
+
+
+## Generated Database Schema Drift Report in CI (#1755)
+
+The `.github/workflows/migrations.yml` workflow runs `scripts/schema-drift-report.sh`
+against a live PostgreSQL instance after migration round-trip verification:
+
+- Compares normalized `pg_dump --schema-only` output from an initial migration apply
+  against a full down-and-reapply cycle.
+- Emits `target/schema-drift/schema-drift-report.md` (published to `$GITHUB_STEP_SUMMARY`)
+  and `target/schema-drift/schema-drift-report.json` (uploaded as the
+  `database-schema-drift-report` CI artifact).
+- Developers can also compare any two SQL snapshots or migration directories locally
+  using `cargo run --features dev-tools --bin schema_drift_report -- --expected <path> --actual <path>`,
+  which also checks the `events` table against `crate::warehouse::schema_mapping::event_columns()`.
