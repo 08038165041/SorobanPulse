@@ -407,3 +407,59 @@ Monitor events in CloudWatch:
 1. Use EventBridge rule with CloudWatch Logs target
 2. Create metric filters for important events
 3. Set up alarms on event patterns
+
+## Documented Event-Envelope Examples by Target (#1786)
+
+SorobanPulse exposes canonical, bounded EventBridge event-envelope examples, rule patterns, and `InputTransformer` templates via:
+
+```http
+GET /v1/integrations/eventbridge/envelope-examples
+GET /v1/integrations/eventbridge/envelope-examples?target=lambda
+```
+
+Supported `target` values: `lambda`, `sqs`, `sns`, `kinesis`, `step_functions`, `http_api_destination`. Unknown target values fail explicitly with `400 Bad Request`.
+
+### Canonical EventBridge Envelope (`envelope_version: "1.0"`)
+
+All EventBridge `detail` payloads are bounded to `256 KiB` (`MAX_EVENTBRIDGE_DETAIL_BYTES`) and scrubbed of credential-like keys (`secret`, `authorization`, `access_key`, `session_token`):
+
+```json
+{
+  "version": "0",
+  "id": "7bf73129-1428-4cd3-a780-95db273d1602",
+  "detail-type": "SorobanEvent",
+  "source": "soroban-pulse",
+  "account": "123456789012",
+  "time": "2026-01-15T12:34:56Z",
+  "region": "us-east-1",
+  "resources": [
+    "arn:aws:events:us-east-1:123456789012:event-bus/soroban-events"
+  ],
+  "detail": {
+    "envelope_version": "1.0",
+    "network": "mainnet",
+    "event_id": "0000123456789-0000000001",
+    "contract_id": "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+    "event_type": "Transfer",
+    "ledger": 54218910,
+    "tx_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "topic": ["transfer", "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"],
+    "data": {
+      "amount": "2500000000",
+      "asset": "USDC"
+    },
+    "timestamp": "2026-01-15T12:34:56Z"
+  }
+}
+```
+
+### Target-Specific Delivery Guidance
+
+| Target | Recommended Transform / Key | Reliability & Security Controls |
+|---|---|---|
+| `lambda` | Deliver full envelope as Lambda event | Attach SQS DLQ; cap `MaximumRetryAttempts` (e.g. `3`) and `MaximumEventAgeInSeconds` (`3600`). |
+| `sqs` | `InputTransformer` extracting `event_id`, `contract_id`, `ledger`, `data` | Attach SQS redrive policy (`maxReceiveCount: 5`); for FIFO map `$.detail.contract_id` to `MessageGroupId`. |
+| `sns` | `InputTransformer` producing concise alert text | Scope topic policy with `aws:SourceArn` to the EventBridge rule. |
+| `kinesis` | `KinesisParameters.PartitionKeyPath = "$.detail.contract_id"` | Preserves per-contract shard ordering; respects 256 KiB payload bound. |
+| `step_functions` | `InputTransformer` mapping `tx_hash`, `contract_id`, `amount` | Use `$.detail.event_id` as an idempotency key; attach a target DLQ for throttled executions. |
+| `http_api_destination` | `InputTransformer` wrapping `delivery_id`, `published_at`, `event` | Store auth headers in an EventBridge Connection (Secrets Manager), never inside `detail`. |

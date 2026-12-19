@@ -1266,3 +1266,485 @@ mod teams_tests {
         assert!(validate_teams_webhook_url("not a url").is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1785: SQS dead-letter replay visibility and operator controls
+// ---------------------------------------------------------------------------
+
+/// Query parameters for listing SQS dead-letter deliveries.
+#[derive(Debug, Default, Deserialize)]
+pub struct SqsDlqListQuery {
+    /// Optional status filter: `pending`, `replaying`, `replayed`, `exhausted`, `discarded`.
+    pub status: Option<String>,
+    /// Maximum number of deliveries to return (clamped to `1..=100`, default `50`).
+    pub limit: Option<usize>,
+    /// Pagination offset (default `0`).
+    pub offset: Option<usize>,
+}
+
+/// Request body for operator-triggered SQS dead-letter replay.
+#[derive(Debug, Deserialize)]
+pub struct SqsDlqReplayRequest {
+    /// Dead-letter delivery IDs to replay (bounded to `1..=50`).
+    pub delivery_ids: Vec<Uuid>,
+    /// Optional upper bound on attempts (clamped to `1..=5`).
+    pub max_attempts: Option<u32>,
+    /// When `true`, compute replay eligibility without mutating delivery state.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Request body for operator-triggered SQS dead-letter discard.
+#[derive(Debug, Deserialize)]
+pub struct SqsDlqDiscardRequest {
+    /// Dead-letter delivery IDs to discard (bounded to `1..=50`).
+    pub delivery_ids: Vec<Uuid>,
+    /// Optional operator audit note (sanitized and bounded to 256 chars).
+    pub reason: Option<String>,
+}
+
+/// Validate a batch of SQS DLQ delivery IDs against operator bounds.
+pub fn validate_sqs_dlq_batch(delivery_ids: &[Uuid]) -> Result<(), (StatusCode, String)> {
+    if delivery_ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "delivery_ids must contain at least one delivery ID".to_string(),
+        ));
+    }
+    if delivery_ids.len() > crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_BATCH {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "delivery_ids exceeds maximum batch size of {}",
+                crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_BATCH
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /v1/subscriptions/{id}/integrations/sqs/dlq`
+///
+/// List SQS dead-letter deliveries for a subscription with aggregate visibility
+/// counts. Queue URLs and provider failure reasons are sanitized so credentials
+/// and AWS SigV4 signing data are never exposed.
+pub async fn list_sqs_dlq_deliveries(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Query(query): Query<SqsDlqListQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let status_filter = match query.status.as_deref() {
+        Some(raw) => Some(
+            crate::notification_pipeline::SqsDlqDeliveryStatus::parse_status(raw)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        ),
+        None => None,
+    };
+
+    let limit = query
+        .limit
+        .unwrap_or(50)
+        .clamp(1, crate::notification_pipeline::MAX_SQS_DLQ_LIST_LIMIT) as i64;
+    let offset = query.offset.unwrap_or(0) as i64;
+
+    let rows = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            Option<String>,
+            String,
+            i32,
+            i32,
+            i32,
+            String,
+            chrono::DateTime<chrono::Utc>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT id, queue_url, event_id, failure_reason, payload_bytes,
+                replay_attempts, max_replay_attempts, status,
+                first_failed_at, last_replay_at, last_replay_error, operator_note
+         FROM sqs_dlq_deliveries
+         WHERE subscription_id = $1
+           AND ($2::text IS NULL OR status = $2)
+         ORDER BY first_failed_at DESC
+         LIMIT $3 OFFSET $4",
+    )
+    .bind(subscription_id)
+    .bind(status_filter.map(|s| s.as_str()))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| {
+        error!(
+            error = %crate::notification_pipeline::sanitize_provider_error(&e.to_string()),
+            subscription_id = %subscription_id,
+            "Failed to list SQS dead-letter deliveries"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to list SQS dead-letter deliveries".to_string(),
+        )
+    })?;
+
+    let records: Vec<crate::notification_pipeline::SqsDlqDeliveryRecord> = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                queue_url,
+                event_id,
+                failure_reason,
+                payload_bytes,
+                replay_attempts,
+                max_replay_attempts,
+                status_raw,
+                first_failed_at,
+                last_replay_at,
+                last_replay_error,
+                operator_note,
+            )| {
+                let status =
+                    crate::notification_pipeline::SqsDlqDeliveryStatus::parse_status(&status_raw)
+                        .unwrap_or(crate::notification_pipeline::SqsDlqDeliveryStatus::Pending);
+                let queue_url_redacted =
+                    crate::notification_pipeline::sanitize_sqs_queue_url(&queue_url)
+                        .unwrap_or_else(|_| "[redacted-queue-url]".to_string());
+                crate::notification_pipeline::SqsDlqDeliveryRecord {
+                    id,
+                    subscription_id,
+                    queue_url_redacted,
+                    event_id,
+                    failure_reason: crate::notification_pipeline::sanitize_provider_error(
+                        &failure_reason,
+                    ),
+                    payload_bytes: usize::try_from(payload_bytes).unwrap_or(0),
+                    replay_attempts: u32::try_from(replay_attempts).unwrap_or(0),
+                    max_replay_attempts: u32::try_from(max_replay_attempts)
+                        .unwrap_or(crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_ATTEMPTS)
+                        .clamp(1, crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_ATTEMPTS),
+                    status,
+                    first_failed_at,
+                    last_replay_at,
+                    last_replay_error: last_replay_error
+                        .as_deref()
+                        .map(crate::notification_pipeline::sanitize_provider_error),
+                    operator_note,
+                }
+            },
+        )
+        .collect();
+
+    let summary = crate::notification_pipeline::SqsDlqReplayController::summarize(&records);
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "subscription_id": subscription_id,
+            "summary": summary,
+            "deliveries": records,
+            "limit": limit,
+            "offset": offset,
+        })),
+    ))
+}
+
+/// `POST /v1/subscriptions/{id}/integrations/sqs/dlq/replay`
+///
+/// Operator control to replay (or dry-run evaluate) a bounded batch of SQS
+/// dead-letter deliveries. Enforces `MAX_SQS_DLQ_REPLAY_BATCH`,
+/// `MAX_SQS_DLQ_REPLAY_ATTEMPTS`, and `MAX_SQS_DLQ_PAYLOAD_BYTES`.
+pub async fn replay_sqs_dlq_deliveries(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<SqsDlqReplayRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    validate_sqs_dlq_batch(&req.delivery_ids)?;
+    let max_attempts = req
+        .max_attempts
+        .unwrap_or(crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_ATTEMPTS)
+        .clamp(1, crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_ATTEMPTS);
+
+    let rows = sqlx::query_as::<_, (Uuid, String, i32, i32, String)>(
+        "SELECT id, status, replay_attempts, payload_bytes, payload
+         FROM sqs_dlq_deliveries
+         WHERE subscription_id = $1 AND id = ANY($2)",
+    )
+    .bind(subscription_id)
+    .bind(&req.delivery_ids)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| {
+        error!(
+            error = %crate::notification_pipeline::sanitize_provider_error(&e.to_string()),
+            subscription_id = %subscription_id,
+            "Failed to load SQS dead-letter deliveries for replay"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load SQS dead-letter deliveries".to_string(),
+        )
+    })?;
+
+    let mut results = Vec::with_capacity(rows.len());
+    let mut queued_count = 0usize;
+    let mut skipped_count = 0usize;
+
+    for (id, status_raw, attempts_i32, _payload_bytes, payload) in rows {
+        let status = crate::notification_pipeline::SqsDlqDeliveryStatus::parse_status(&status_raw)
+            .unwrap_or(crate::notification_pipeline::SqsDlqDeliveryStatus::Pending);
+        let attempts = u32::try_from(attempts_i32).unwrap_or(0);
+
+        if status == crate::notification_pipeline::SqsDlqDeliveryStatus::Replayed
+            || status == crate::notification_pipeline::SqsDlqDeliveryStatus::Discarded
+        {
+            skipped_count += 1;
+            results.push(json!({
+                "delivery_id": id,
+                "eligible": false,
+                "status": status.as_str(),
+                "reason": "delivery already finalized",
+            }));
+            continue;
+        }
+
+        if attempts >= max_attempts {
+            skipped_count += 1;
+            if !req.dry_run {
+                let _ = sqlx::query(
+                    "UPDATE sqs_dlq_deliveries SET status = 'exhausted' WHERE id = $1 AND subscription_id = $2",
+                )
+                .bind(id)
+                .bind(subscription_id)
+                .execute(&pool)
+                .await;
+            }
+            results.push(json!({
+                "delivery_id": id,
+                "eligible": false,
+                "status": "exhausted",
+                "reason": format!("replay attempt limit ({max_attempts}) reached"),
+            }));
+            continue;
+        }
+
+        if let Err(payload_err) = crate::notification_pipeline::validate_sqs_dlq_payload(&payload) {
+            skipped_count += 1;
+            results.push(json!({
+                "delivery_id": id,
+                "eligible": false,
+                "status": status.as_str(),
+                "reason": payload_err,
+            }));
+            continue;
+        }
+
+        queued_count += 1;
+        if !req.dry_run {
+            let next_attempt = attempts.saturating_add(1) as i32;
+            sqlx::query(
+                "UPDATE sqs_dlq_deliveries
+                 SET status = 'replaying',
+                     replay_attempts = $1,
+                     last_replay_at = CURRENT_TIMESTAMP
+                 WHERE id = $2 AND subscription_id = $3",
+            )
+            .bind(next_attempt)
+            .bind(id)
+            .bind(subscription_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| {
+                error!(
+                    error = %crate::notification_pipeline::sanitize_provider_error(&e.to_string()),
+                    delivery_id = %id,
+                    "Failed to update SQS dead-letter delivery replay state"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to schedule SQS dead-letter replay".to_string(),
+                )
+            })?;
+        }
+
+        results.push(json!({
+            "delivery_id": id,
+            "eligible": true,
+            "status": if req.dry_run { status.as_str() } else { "replaying" },
+            "attempt": attempts.saturating_add(1),
+        }));
+    }
+
+    info!(
+        subscription_id = %subscription_id,
+        dry_run = req.dry_run,
+        queued = queued_count,
+        skipped = skipped_count,
+        "Processed SQS dead-letter replay request"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "subscription_id": subscription_id,
+            "dry_run": req.dry_run,
+            "max_attempts": max_attempts,
+            "queued": queued_count,
+            "skipped": skipped_count,
+            "results": results,
+        })),
+    ))
+}
+
+/// `POST /v1/subscriptions/{id}/integrations/sqs/dlq/discard`
+///
+/// Operator control to discard poisoned or obsolete SQS dead-letter deliveries
+/// so they are excluded from future replay runs.
+pub async fn discard_sqs_dlq_deliveries(
+    State(pool): State<PgPool>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<SqsDlqDiscardRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    validate_sqs_dlq_batch(&req.delivery_ids)?;
+    let sanitized_note: Option<String> = req.reason.as_deref().map(|raw| {
+        crate::notification_pipeline::sanitize_provider_error(raw)
+            .chars()
+            .take(256)
+            .collect()
+    });
+
+    let result = sqlx::query(
+        "UPDATE sqs_dlq_deliveries
+         SET status = 'discarded',
+             operator_note = COALESCE($1, operator_note)
+         WHERE subscription_id = $2
+           AND id = ANY($3)
+           AND status <> 'replayed'",
+    )
+    .bind(&sanitized_note)
+    .bind(subscription_id)
+    .bind(&req.delivery_ids)
+    .execute(&pool)
+    .await
+    .map_err(|e| {
+        error!(
+            error = %crate::notification_pipeline::sanitize_provider_error(&e.to_string()),
+            subscription_id = %subscription_id,
+            "Failed to discard SQS dead-letter deliveries"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to discard SQS dead-letter deliveries".to_string(),
+        )
+    })?;
+
+    info!(
+        subscription_id = %subscription_id,
+        discarded = result.rows_affected(),
+        "Discarded SQS dead-letter deliveries"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "subscription_id": subscription_id,
+            "discarded": result.rows_affected(),
+        })),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1786: Documented EventBridge event-envelope examples endpoint
+// ---------------------------------------------------------------------------
+
+/// Query parameters for retrieving documented EventBridge target envelope examples.
+#[derive(Debug, Default, Deserialize)]
+pub struct EventBridgeEnvelopeExamplesQuery {
+    /// Optional target kind filter (`lambda`, `sqs`, `sns`, `kinesis`,
+    /// `step_functions`, `http_api_destination`).
+    pub target: Option<String>,
+}
+
+/// `GET /v1/integrations/eventbridge/envelope-examples`
+///
+/// Returns documented, bounded EventBridge event-envelope examples, rule
+/// patterns, and optional input transformers for supported AWS EventBridge
+/// targets. Never exposes credentials, real account IDs, or signing material.
+pub async fn get_eventbridge_envelope_examples(
+    Query(query): Query<EventBridgeEnvelopeExamplesQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let supported_targets: Vec<&str> =
+        crate::notification_pipeline::EventBridgeTargetKind::all()
+            .iter()
+            .map(|t| t.as_str())
+            .collect();
+
+    if let Some(raw_target) = query.target.as_deref() {
+        let target = crate::notification_pipeline::EventBridgeTargetKind::parse_target(raw_target)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let example = crate::notification_pipeline::eventbridge_target_example(target);
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "envelope_version": crate::notification_pipeline::EVENTBRIDGE_ENVELOPE_VERSION,
+                "max_detail_bytes": crate::notification_pipeline::MAX_EVENTBRIDGE_DETAIL_BYTES,
+                "supported_targets": supported_targets,
+                "example": example,
+            })),
+        ));
+    }
+
+    let examples = crate::notification_pipeline::all_eventbridge_target_examples();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "envelope_version": crate::notification_pipeline::EVENTBRIDGE_ENVELOPE_VERSION,
+            "max_detail_bytes": crate::notification_pipeline::MAX_EVENTBRIDGE_DETAIL_BYTES,
+            "supported_targets": supported_targets,
+            "examples": examples,
+        })),
+    ))
+}
+
+#[cfg(test)]
+mod sqs_and_eventbridge_handler_tests {
+    use super::*;
+
+    #[test]
+    fn validate_sqs_dlq_batch_enforces_lower_and_upper_bounds() {
+        assert!(validate_sqs_dlq_batch(&[]).is_err());
+        let ok_ids = vec![Uuid::new_v4()];
+        assert!(validate_sqs_dlq_batch(&ok_ids).is_ok());
+        let too_many: Vec<Uuid> = (0..=crate::notification_pipeline::MAX_SQS_DLQ_REPLAY_BATCH)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        let err = validate_sqs_dlq_batch(&too_many).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn eventbridge_envelope_examples_handler_returns_all_or_filtered_target() {
+        let all_resp = get_eventbridge_envelope_examples(Query(EventBridgeEnvelopeExamplesQuery {
+            target: None,
+        }))
+        .await;
+        assert!(all_resp.is_ok());
+
+        let lambda_resp =
+            get_eventbridge_envelope_examples(Query(EventBridgeEnvelopeExamplesQuery {
+                target: Some("lambda".to_string()),
+            }))
+            .await;
+        assert!(lambda_resp.is_ok());
+
+        let bad_resp = get_eventbridge_envelope_examples(Query(EventBridgeEnvelopeExamplesQuery {
+            target: Some("not-a-target".to_string()),
+        }))
+        .await;
+        assert!(bad_resp.is_err());
+    }
+}

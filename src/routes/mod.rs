@@ -414,6 +414,7 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
+        .route("/admin/contracts/metadata/schema", axum::routing::get(handlers::get_contract_metadata_schema))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))
         .route("/admin/indexer/pause", axum::routing::post(handlers::pause_indexer))
         .route("/admin/indexer/resume", axum::routing::post(handlers::resume_indexer))
@@ -531,6 +532,7 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
         .route("/admin/contracts/metadata/import", axum::routing::post(handlers::bulk_import_contract_metadata))
+        .route("/admin/contracts/metadata/schema", axum::routing::get(handlers::get_contract_metadata_schema))
         .route("/admin/events/{id}/anonymize", axum::routing::post(handlers::anonymize_event))
         .route("/admin/events/contract/{contract_id}", axum::routing::delete(handlers::delete_contract_events))
         .route("/admin/indexer/pause", axum::routing::post(handlers::pause_indexer))
@@ -574,6 +576,12 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/subscriptions/{id}/integrations/pagerduty/incidents", axum::routing::get(crate::integration_handlers::list_pagerduty_incidents))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/acknowledge", axum::routing::post(crate::integration_handlers::acknowledge_pagerduty_incident))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/resolve", axum::routing::post(crate::integration_handlers::resolve_pagerduty_incident))
+        // Issue #1785: SQS dead-letter replay visibility and operator controls
+        .route("/subscriptions/{id}/integrations/sqs/dlq", axum::routing::get(crate::integration_handlers::list_sqs_dlq_deliveries))
+        .route("/subscriptions/{id}/integrations/sqs/dlq/replay", axum::routing::post(crate::integration_handlers::replay_sqs_dlq_deliveries))
+        .route("/subscriptions/{id}/integrations/sqs/dlq/discard", axum::routing::post(crate::integration_handlers::discard_sqs_dlq_deliveries))
+        // Issue #1786: Documented EventBridge event-envelope examples
+        .route("/integrations/eventbridge/envelope-examples", axum::routing::get(crate::integration_handlers::get_eventbridge_envelope_examples))
         // Issue #487: email open tracking (public – email clients fetch the pixel)
         .route("/notifications/email/track/{token}", get(handlers::track_email_open))
         // Issue #487: email open stats (admin)

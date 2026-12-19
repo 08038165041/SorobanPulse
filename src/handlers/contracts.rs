@@ -367,33 +367,152 @@ pub async fn get_contract_metadata(
     Ok(Json(metadata))
 }
 
+/// Query parameters for bulk contract metadata registry imports (#1774, #1775).
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct BulkImportMetadataParams {
+    /// When `true`, validate entries and return a dry-run diff preview without
+    /// persisting changes or invalidating caches.
+    #[serde(default)]
+    pub preview: bool,
+    /// Versioned JSON Schema to validate entries against (default: `"v1"`,
+    /// supported: `"v1"`, `"v2"`).
+    pub schema_version: Option<String>,
+    /// Optional target network boundary (`mainnet`, `testnet`, `futurenet`,
+    /// `standalone`). Entries declaring a different network are rejected.
+    pub network: Option<String>,
+}
+
+/// Query parameters for retrieving the versioned contract metadata JSON Schema (#1774).
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractMetadataSchemaParams {
+    /// Schema version to retrieve (default: `"v1"`, supported: `"v1"`, `"v2"`).
+    pub version: Option<String>,
+}
+
+/// Admin: retrieve the versioned JSON Schema used for contract metadata imports (#1774).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/contracts/metadata/schema",
+    tag = "admin",
+    params(
+        ("version" = Option<String>, Query, description = "Metadata schema version (default: v1; supported: v1, v2)"),
+    ),
+    responses(
+        (status = 200, description = "Versioned JSON Schema for imported contract metadata", body = serde_json::Value),
+        (status = 400, description = "Unsupported or invalid schema version", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_metadata_schema(
+    Query(params): Query<ContractMetadataSchemaParams>,
+) -> Result<Json<Value>, AppError> {
+    let requested = params
+        .version
+        .as_deref()
+        .unwrap_or(crate::contract_specs::DEFAULT_CONTRACT_METADATA_SCHEMA_VERSION);
+    let canonical = crate::contract_specs::validate_schema_version(requested)?;
+    let schema = crate::contract_specs::contract_metadata_schema(&canonical)?;
+    Ok(Json(json!({
+        "schema_version": canonical,
+        "supported_versions": crate::contract_specs::supported_metadata_schema_versions(),
+        "schema": schema,
+    })))
+}
+
 /// Admin: bulk import contract labels from a JSON array of
-/// `{contract_id, name, description, project_url, source_repo, tags, verified}` (#1066).
+/// `{contract_id, name, description, project_url, source_repo, tags, verified}` (#1066, #1774, #1775).
 ///
-/// Each `contract_id` is canonicalized before validation and import so that
-/// case/whitespace variants map to the same registry entry.
+/// Every entry is validated against the requested versioned JSON Schema
+/// (`schema_version=v1` by default, or `v2` with `network` and `spec_version`
+/// boundary fields), and each `contract_id` is canonicalized before lookup or
+/// write. When `preview=true`, no database writes or cache invalidations occur
+/// and a deterministic dry-run diff report is returned instead.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/contracts/metadata/import",
+    tag = "admin",
+    params(
+        ("preview" = Option<bool>, Query, description = "Dry-run preview mode: validate and diff without writing"),
+        ("schema_version" = Option<String>, Query, description = "Metadata JSON schema version (default: v1; supported: v1, v2)"),
+        ("network" = Option<String>, Query, description = "Optional network boundary (mainnet, testnet, futurenet, standalone)"),
+    ),
+    request_body(content = Vec<Value>, description = "Array of contract metadata entries", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Import result or dry-run preview report", body = serde_json::Value),
+        (status = 400, description = "Schema validation failure or unsupported schema version", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
 pub async fn bulk_import_contract_metadata(
     State(state): State<AppState>,
+    Query(params): Query<BulkImportMetadataParams>,
     Json(entries): Json<Vec<Value>>,
 ) -> Result<Json<Value>, AppError> {
-    let mut parsed = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let raw_contract_id = entry
-            .get("contract_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::Validation("missing contract_id".into()))?;
-        let contract_id = canonical_contract_id(raw_contract_id)?;
-        let input: crate::contract_metadata::UpsertContractMetadata =
-            serde_json::from_value(entry)
-                .map_err(|e| AppError::Validation(format!("invalid metadata entry: {e}")))?;
-        parsed.push((contract_id, input));
+    if params.preview {
+        // Collect candidate canonical contract IDs for a single read-only batch lookup.
+        let mut candidate_ids = Vec::with_capacity(entries.len());
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        for entry in &entries {
+            if let Some(raw_id) = entry.get("contract_id").and_then(Value::as_str) {
+                if let Ok(canonical) = crate::contract_specs::canonical_contract_id(raw_id) {
+                    if seen.insert(canonical.clone()) {
+                        candidate_ids.push(canonical);
+                    }
+                }
+            }
+        }
+        let existing_rows =
+            crate::contract_metadata::get_contract_metadata_batch(&state.read_pool, &candidate_ids)
+                .await?;
+        let existing_map: std::collections::HashMap<_, _> = existing_rows
+            .into_iter()
+            .map(|row| (row.contract_id.clone(), row))
+            .collect();
+
+        let preview = crate::contract_specs::build_bulk_import_preview(
+            &entries,
+            &existing_map,
+            params.schema_version.as_deref(),
+            params.network.as_deref(),
+        )?;
+        return Ok(Json(serde_json::to_value(preview)?));
     }
+
+    let (validated, report) = crate::contract_specs::validate_imported_metadata_batch(
+        &entries,
+        params.schema_version.as_deref(),
+        params.network.as_deref(),
+    )?;
+
+    if !report.valid {
+        let summary = report
+            .errors
+            .iter()
+            .take(5)
+            .map(|e| format!("entry[{}].{}: {}", e.index, e.field, e.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(AppError::Validation(format!(
+            "contract metadata schema ({}) validation failed for {} of {} entries: {}",
+            report.schema_version, report.invalid_count, report.total_entries, summary
+        )));
+    }
+
+    let parsed: Vec<(String, crate::contract_metadata::UpsertContractMetadata)> = validated
+        .into_iter()
+        .map(|item| (item.contract_id, item.metadata))
+        .collect();
+    let imported_ids: Vec<String> = parsed.iter().map(|(id, _)| id.clone()).collect();
     let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
     // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
-    for (contract_id, _) in &parsed {
+    for contract_id in &imported_ids {
         crate::contract_specs::invalidate_contract_specs(contract_id).await;
     }
-    Ok(Json(json!({ "imported": count })))
+    Ok(Json(json!({
+        "imported": count,
+        "schema_version": report.schema_version,
+        "preview": false,
+    })))
 }
 
 #[utoipa::path(
@@ -1123,5 +1242,51 @@ mod tests {
     async fn invalidate_contract_specs_ignores_blank_ids() {
         crate::contract_specs::invalidate_contract_specs("   ").await;
         assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
+
+    #[tokio::test]
+    async fn get_contract_metadata_schema_returns_v1_and_v2_and_rejects_unknown() {
+        let v1 = get_contract_metadata_schema(Query(ContractMetadataSchemaParams {
+            version: None,
+        }))
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(v1["schema_version"], "v1");
+        assert_eq!(v1["schema"]["additionalProperties"], false);
+
+        let v2 = get_contract_metadata_schema(Query(ContractMetadataSchemaParams {
+            version: Some("v2".to_string()),
+        }))
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(v2["schema_version"], "v2");
+        assert!(v2["schema"]["properties"]["network"].is_object());
+        assert!(v2["schema"]["properties"]["spec_version"].is_object());
+
+        let unknown = get_contract_metadata_schema(Query(ContractMetadataSchemaParams {
+            version: Some("v99".to_string()),
+        }))
+        .await;
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn bulk_import_params_default_preserves_existing_write_behavior() {
+        let params: BulkImportMetadataParams = serde_json::from_value(json!({})).unwrap();
+        assert!(!params.preview);
+        assert!(params.schema_version.is_none());
+        assert!(params.network.is_none());
+
+        let preview_params: BulkImportMetadataParams = serde_json::from_value(json!({
+            "preview": true,
+            "schema_version": "v2",
+            "network": "mainnet"
+        }))
+        .unwrap();
+        assert!(preview_params.preview);
+        assert_eq!(preview_params.schema_version.as_deref(), Some("v2"));
+        assert_eq!(preview_params.network.as_deref(), Some("mainnet"));
     }
 }

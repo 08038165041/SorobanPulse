@@ -32,6 +32,8 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+use jsonschema::{Draft, JSONSchema};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -855,6 +857,750 @@ pub async fn get_contract_spec(
     })))
 }
 
+// ============================================================================
+// Issues #1774 & #1775: Versioned JSON Schema validation & preview mode for
+// bulk contract metadata registry imports.
+// ============================================================================
+
+/// Supported versioned JSON Schema identifiers for imported contract metadata.
+pub const CONTRACT_METADATA_SCHEMA_V1: &str = "v1";
+pub const CONTRACT_METADATA_SCHEMA_V2: &str = "v2";
+pub const DEFAULT_CONTRACT_METADATA_SCHEMA_VERSION: &str = CONTRACT_METADATA_SCHEMA_V1;
+
+/// Upper bound on the number of entries accepted in a single bulk import call.
+pub const MAX_BULK_IMPORT_ENTRIES: usize = 500;
+
+/// Supported Stellar network boundaries for contract metadata imports.
+const ALLOWED_METADATA_NETWORKS: [&str; 4] = ["mainnet", "testnet", "futurenet", "standalone"];
+
+/// Return the list of supported contract metadata import schema versions.
+pub fn supported_metadata_schema_versions() -> &'static [&'static str] {
+    &[CONTRACT_METADATA_SCHEMA_V1, CONTRACT_METADATA_SCHEMA_V2]
+}
+
+/// Normalize and validate an untrusted network identifier against the known
+/// Stellar network boundary list without echoing raw untrusted input.
+pub fn normalize_metadata_network(raw: &str) -> Result<String, AppError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if ALLOWED_METADATA_NETWORKS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(AppError::BadRequest(
+            "invalid network: expected one of mainnet, testnet, futurenet, standalone".into(),
+        ))
+    }
+}
+
+/// Return the versioned Draft-07 JSON Schema document used to validate
+/// imported contract metadata entries.
+///
+/// Unknown or unsupported versions fail explicitly rather than falling back
+/// silently to another version.
+pub fn contract_metadata_schema(version: &str) -> Result<Value, AppError> {
+    let canonical = validate_schema_version(version)?;
+    match canonical.as_str() {
+        CONTRACT_METADATA_SCHEMA_V1 => Ok(json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://sorobanpulse.io/schemas/contract-metadata/v1.json",
+            "title": "SorobanPulse Contract Metadata Import Entry (v1)",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["contract_id", "name"],
+            "properties": {
+                "contract_id": {
+                    "type": "string",
+                    "minLength": 56,
+                    "maxLength": 72
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                },
+                "description": {
+                    "type": ["string", "null"],
+                    "maxLength": 2048
+                },
+                "project_url": {
+                    "type": ["string", "null"],
+                    "maxLength": 512
+                },
+                "source_repo": {
+                    "type": ["string", "null"],
+                    "maxLength": 512
+                },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                    }
+                },
+                "verified": {
+                    "type": "boolean"
+                },
+                "schema_version": {
+                    "type": ["string", "null"],
+                    "maxLength": 16
+                }
+            }
+        })),
+        CONTRACT_METADATA_SCHEMA_V2 => Ok(json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://sorobanpulse.io/schemas/contract-metadata/v2.json",
+            "title": "SorobanPulse Contract Metadata Import Entry (v2)",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["contract_id", "name"],
+            "properties": {
+                "contract_id": {
+                    "type": "string",
+                    "minLength": 56,
+                    "maxLength": 72
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                },
+                "description": {
+                    "type": ["string", "null"],
+                    "maxLength": 2048
+                },
+                "project_url": {
+                    "type": ["string", "null"],
+                    "maxLength": 512
+                },
+                "source_repo": {
+                    "type": ["string", "null"],
+                    "maxLength": 512
+                },
+                "tags": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                    }
+                },
+                "verified": {
+                    "type": "boolean"
+                },
+                "schema_version": {
+                    "type": ["string", "null"],
+                    "maxLength": 16
+                },
+                "network": {
+                    "type": ["string", "null"],
+                    "enum": ["mainnet", "testnet", "futurenet", "standalone", null]
+                },
+                "spec_version": {
+                    "type": ["string", "null"],
+                    "maxLength": 16
+                }
+            }
+        })),
+        _ => Err(AppError::BadRequest(
+            "unsupported contract metadata schema version: supported versions are v1, v2".into(),
+        )),
+    }
+}
+
+fn compiled_metadata_schema(version: &str) -> Result<&'static JSONSchema, AppError> {
+    static V1_SCHEMA: OnceLock<Result<JSONSchema, String>> = OnceLock::new();
+    static V2_SCHEMA: OnceLock<Result<JSONSchema, String>> = OnceLock::new();
+
+    let canonical = validate_schema_version(version)?;
+    let cell = match canonical.as_str() {
+        CONTRACT_METADATA_SCHEMA_V1 => &V1_SCHEMA,
+        CONTRACT_METADATA_SCHEMA_V2 => &V2_SCHEMA,
+        _ => {
+            return Err(AppError::BadRequest(
+                "unsupported contract metadata schema version: supported versions are v1, v2"
+                    .into(),
+            ));
+        }
+    };
+
+    let compiled = cell.get_or_init(|| {
+        let schema_doc = contract_metadata_schema(&canonical)
+            .map_err(|e| format!("failed to build metadata schema {canonical}: {e}"))?;
+        JSONSchema::options()
+            .with_draft(Draft::Draft7)
+            .compile(&schema_doc)
+            .map_err(|e| format!("failed to compile metadata schema {canonical}: {e}"))
+    });
+
+    compiled
+        .as_ref()
+        .map_err(|e| AppError::Internal(e.clone()))
+}
+
+/// Structured validation error for a single imported contract metadata entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MetadataSchemaValidationError {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
+    pub field: String,
+    pub message: String,
+}
+
+/// A validated, canonicalized contract metadata entry ready for persistence or diffing.
+#[derive(Debug, Clone)]
+pub struct ValidatedMetadataEntry {
+    pub index: usize,
+    pub contract_id: String,
+    pub schema_version: String,
+    pub network: Option<String>,
+    pub spec_version: Option<String>,
+    pub metadata: crate::contract_metadata::UpsertContractMetadata,
+}
+
+/// Aggregate schema validation summary for a batch of imported metadata entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct MetadataValidationReport {
+    pub schema_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    pub valid: bool,
+    pub total_entries: usize,
+    pub valid_count: usize,
+    pub invalid_count: usize,
+    pub errors: Vec<MetadataSchemaValidationError>,
+}
+
+/// Planned action for a single entry in a bulk contract metadata import preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkImportAction {
+    Create,
+    Update,
+    Unchanged,
+    Invalid,
+}
+
+/// Per-field before/after diff surfaced in bulk import preview responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FieldDiff {
+    pub field: String,
+    pub before: Value,
+    pub after: Value,
+}
+
+/// Per-entry result in a bulk contract metadata import preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BulkImportPreviewItem {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
+    pub action: BulkImportAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<FieldDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<MetadataSchemaValidationError>,
+}
+
+/// Aggregate counts for a bulk contract metadata import preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BulkImportPreviewSummary {
+    pub total: usize,
+    pub to_create: usize,
+    pub to_update: usize,
+    pub unchanged: usize,
+    pub invalid: usize,
+}
+
+/// Full dry-run preview report for bulk contract metadata imports (#1775).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BulkImportPreviewReport {
+    pub preview: bool,
+    pub schema_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    pub valid: bool,
+    pub summary: BulkImportPreviewSummary,
+    pub items: Vec<BulkImportPreviewItem>,
+}
+
+fn validate_optional_http_url(raw: Option<&str>, field: &str) -> Result<(), String> {
+    let Some(value) = raw else {
+        return Ok(());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} must not be empty when provided"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("{field} must be a valid absolute http or https URL"))?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Ok(()),
+        _ => Err(format!("{field} must use the http or https scheme with a valid host")),
+    }
+}
+
+/// Validate a single untrusted contract metadata JSON entry against a versioned
+/// JSON Schema, enforcing contract_id canonicalization (CRC16 strkey checksum),
+/// URL safety, spec-version boundaries, and optional network boundaries.
+pub fn validate_imported_metadata_entry(
+    entry: &Value,
+    index: usize,
+    schema_version: &str,
+    expected_network: Option<&str>,
+) -> Result<ValidatedMetadataEntry, Vec<MetadataSchemaValidationError>> {
+    let canonical_version = match validate_schema_version(schema_version) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(vec![MetadataSchemaValidationError {
+                index,
+                contract_id: None,
+                field: "schema_version".into(),
+                message: e.to_string(),
+            }]);
+        }
+    };
+    let compiled = match compiled_metadata_schema(&canonical_version) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(vec![MetadataSchemaValidationError {
+                index,
+                contract_id: None,
+                field: "schema_version".into(),
+                message: e.to_string(),
+            }]);
+        }
+    };
+
+    let mut errors = Vec::new();
+
+    // 1. Validate against the versioned Draft-07 JSON Schema.
+    if let Err(schema_errors) = compiled.validate(entry) {
+        for err in schema_errors {
+            let path = err.instance_path.to_string();
+            let field = if path.is_empty() {
+                "$".to_string()
+            } else {
+                path.trim_start_matches('/').replace('/', ".")
+            };
+            errors.push(MetadataSchemaValidationError {
+                index,
+                contract_id: None,
+                field,
+                message: err.to_string(),
+            });
+        }
+    }
+
+    // 2. Canonicalize and checksum-validate contract_id.
+    let canonical_id = match entry.get("contract_id").and_then(Value::as_str) {
+        Some(raw) => match canonical_contract_id(raw) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                errors.push(MetadataSchemaValidationError {
+                    index,
+                    contract_id: None,
+                    field: "contract_id".into(),
+                    message: e.to_string(),
+                });
+                None
+            }
+        },
+        None => None,
+    };
+
+    // 3. Enforce per-entry schema_version boundary if explicitly declared.
+    if let Some(declared_raw) = entry.get("schema_version").and_then(Value::as_str) {
+        match validate_schema_version(declared_raw) {
+            Ok(declared) if declared != canonical_version => {
+                errors.push(MetadataSchemaValidationError {
+                    index,
+                    contract_id: canonical_id.clone(),
+                    field: "schema_version".into(),
+                    message: format!(
+                        "entry schema_version '{}' does not match requested import schema version '{}'",
+                        declared, canonical_version
+                    ),
+                });
+            }
+            Err(e) => {
+                errors.push(MetadataSchemaValidationError {
+                    index,
+                    contract_id: canonical_id.clone(),
+                    field: "schema_version".into(),
+                    message: e.to_string(),
+                });
+            }
+            Ok(_) => {}
+        }
+    }
+
+    // 4. Enforce network boundary (v2 field and optional request-level network).
+    let entry_network = match entry.get("network").and_then(Value::as_str) {
+        Some(raw_net) => match normalize_metadata_network(raw_net) {
+            Ok(net) => {
+                if let Some(expected) = expected_network {
+                    if net != expected {
+                        errors.push(MetadataSchemaValidationError {
+                            index,
+                            contract_id: canonical_id.clone(),
+                            field: "network".into(),
+                            message: format!(
+                                "entry network '{}' does not match target network boundary '{}'",
+                                net, expected
+                            ),
+                        });
+                    }
+                }
+                Some(net)
+            }
+            Err(e) => {
+                errors.push(MetadataSchemaValidationError {
+                    index,
+                    contract_id: canonical_id.clone(),
+                    field: "network".into(),
+                    message: e.to_string(),
+                });
+                None
+            }
+        },
+        None => expected_network.map(ToOwned::to_owned),
+    };
+
+    // 5. Enforce spec_version boundary if provided (v2).
+    let entry_spec_version = match entry.get("spec_version").and_then(Value::as_str) {
+        Some(raw_spec) => match validate_schema_version(raw_spec) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errors.push(MetadataSchemaValidationError {
+                    index,
+                    contract_id: canonical_id.clone(),
+                    field: "spec_version".into(),
+                    message: e.to_string(),
+                });
+                None
+            }
+        },
+        None => None,
+    };
+
+    // 6. Validate name is not blank whitespace and URLs are safe http(s) URLs.
+    if let Some(name) = entry.get("name").and_then(Value::as_str) {
+        if name.trim().is_empty() {
+            errors.push(MetadataSchemaValidationError {
+                index,
+                contract_id: canonical_id.clone(),
+                field: "name".into(),
+                message: "name must not be blank".into(),
+            });
+        }
+    }
+    if let Err(msg) = validate_optional_http_url(
+        entry.get("project_url").and_then(Value::as_str),
+        "project_url",
+    ) {
+        errors.push(MetadataSchemaValidationError {
+            index,
+            contract_id: canonical_id.clone(),
+            field: "project_url".into(),
+            message: msg,
+        });
+    }
+    if let Err(msg) = validate_optional_http_url(
+        entry.get("source_repo").and_then(Value::as_str),
+        "source_repo",
+    ) {
+        errors.push(MetadataSchemaValidationError {
+            index,
+            contract_id: canonical_id.clone(),
+            field: "source_repo".into(),
+            message: msg,
+        });
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let contract_id = match canonical_id {
+        Some(id) => id,
+        None => {
+            return Err(vec![MetadataSchemaValidationError {
+                index,
+                contract_id: None,
+                field: "contract_id".into(),
+                message: "missing contract_id".into(),
+            }]);
+        }
+    };
+
+    let metadata: crate::contract_metadata::UpsertContractMetadata =
+        serde_json::from_value(entry.clone()).map_err(|e| {
+            vec![MetadataSchemaValidationError {
+                index,
+                contract_id: Some(contract_id.clone()),
+                field: "$".into(),
+                message: format!("invalid metadata entry: {e}"),
+            }]
+        })?;
+
+    Ok(ValidatedMetadataEntry {
+        index,
+        contract_id,
+        schema_version: canonical_version,
+        network: entry_network,
+        spec_version: entry_spec_version,
+        metadata,
+    })
+}
+
+/// Validate an entire bulk import batch against the specified versioned JSON
+/// Schema and optional network boundary, detecting duplicate canonical contract
+/// IDs and enforcing `MAX_BULK_IMPORT_ENTRIES`.
+pub fn validate_imported_metadata_batch(
+    entries: &[Value],
+    schema_version: Option<&str>,
+    expected_network: Option<&str>,
+) -> Result<(Vec<ValidatedMetadataEntry>, MetadataValidationReport), AppError> {
+    if entries.len() > MAX_BULK_IMPORT_ENTRIES {
+        return Err(AppError::Validation(format!(
+            "bulk import exceeds maximum of {MAX_BULK_IMPORT_ENTRIES} entries per request"
+        )));
+    }
+    let resolved_version = match schema_version {
+        Some(raw) => validate_schema_version(raw)?,
+        None => DEFAULT_CONTRACT_METADATA_SCHEMA_VERSION.to_string(),
+    };
+    // Ensure the requested schema version is supported up front.
+    let _ = compiled_metadata_schema(&resolved_version)?;
+
+    let resolved_network = match expected_network {
+        Some(raw) => Some(normalize_metadata_network(raw)?),
+        None => None,
+    };
+
+    let mut validated = Vec::with_capacity(entries.len());
+    let mut errors = Vec::new();
+    let mut seen_ids = HashSet::with_capacity(entries.len());
+    let mut invalid_count = 0usize;
+
+    for (index, entry) in entries.iter().enumerate() {
+        match validate_imported_metadata_entry(
+            entry,
+            index,
+            &resolved_version,
+            resolved_network.as_deref(),
+        ) {
+            Ok(item) => {
+                if !seen_ids.insert(item.contract_id.clone()) {
+                    invalid_count += 1;
+                    errors.push(MetadataSchemaValidationError {
+                        index,
+                        contract_id: Some(item.contract_id),
+                        field: "contract_id".into(),
+                        message: "duplicate contract_id in bulk import payload".into(),
+                    });
+                } else {
+                    validated.push(item);
+                }
+            }
+            Err(entry_errors) => {
+                invalid_count += 1;
+                errors.extend(entry_errors);
+            }
+        }
+    }
+
+    let report = MetadataValidationReport {
+        schema_version: resolved_version,
+        network: resolved_network,
+        valid: invalid_count == 0,
+        total_entries: entries.len(),
+        valid_count: validated.len(),
+        invalid_count,
+        errors,
+    };
+    Ok((validated, report))
+}
+
+/// Compute the deterministic field-by-field diff between an existing stored
+/// `ContractMetadata` row and an incoming `UpsertContractMetadata` payload.
+pub fn diff_contract_metadata(
+    existing: &crate::contract_metadata::ContractMetadata,
+    incoming: &crate::contract_metadata::UpsertContractMetadata,
+) -> Vec<FieldDiff> {
+    let mut diffs = Vec::new();
+    if existing.name != incoming.name {
+        diffs.push(FieldDiff {
+            field: "name".into(),
+            before: json!(existing.name),
+            after: json!(incoming.name),
+        });
+    }
+    if existing.description != incoming.description {
+        diffs.push(FieldDiff {
+            field: "description".into(),
+            before: json!(existing.description),
+            after: json!(incoming.description),
+        });
+    }
+    if existing.project_url != incoming.project_url {
+        diffs.push(FieldDiff {
+            field: "project_url".into(),
+            before: json!(existing.project_url),
+            after: json!(incoming.project_url),
+        });
+    }
+    if existing.source_repo != incoming.source_repo {
+        diffs.push(FieldDiff {
+            field: "source_repo".into(),
+            before: json!(existing.source_repo),
+            after: json!(incoming.source_repo),
+        });
+    }
+    if existing.tags != incoming.tags {
+        diffs.push(FieldDiff {
+            field: "tags".into(),
+            before: json!(existing.tags),
+            after: json!(incoming.tags),
+        });
+    }
+    if existing.verified != incoming.verified {
+        diffs.push(FieldDiff {
+            field: "verified".into(),
+            before: json!(existing.verified),
+            after: json!(incoming.verified),
+        });
+    }
+    diffs
+}
+
+/// Build a dry-run preview report for a bulk contract metadata import (#1775).
+///
+/// Validates every entry against the requested versioned JSON Schema and
+/// compares valid entries against `existing` registry records to classify each
+/// item as `create`, `update`, `unchanged`, or `invalid` without mutating state.
+pub fn build_bulk_import_preview(
+    entries: &[Value],
+    existing: &HashMap<String, crate::contract_metadata::ContractMetadata>,
+    schema_version: Option<&str>,
+    expected_network: Option<&str>,
+) -> Result<BulkImportPreviewReport, AppError> {
+    if entries.len() > MAX_BULK_IMPORT_ENTRIES {
+        return Err(AppError::Validation(format!(
+            "bulk import exceeds maximum of {MAX_BULK_IMPORT_ENTRIES} entries per request"
+        )));
+    }
+    let resolved_version = match schema_version {
+        Some(raw) => validate_schema_version(raw)?,
+        None => DEFAULT_CONTRACT_METADATA_SCHEMA_VERSION.to_string(),
+    };
+    let _ = compiled_metadata_schema(&resolved_version)?;
+
+    let resolved_network = match expected_network {
+        Some(raw) => Some(normalize_metadata_network(raw)?),
+        None => None,
+    };
+
+    let mut items = Vec::with_capacity(entries.len());
+    let mut seen_ids = HashSet::with_capacity(entries.len());
+    let mut to_create = 0usize;
+    let mut to_update = 0usize;
+    let mut unchanged = 0usize;
+    let mut invalid = 0usize;
+
+    for (index, entry) in entries.iter().enumerate() {
+        match validate_imported_metadata_entry(
+            entry,
+            index,
+            &resolved_version,
+            resolved_network.as_deref(),
+        ) {
+            Ok(validated) => {
+                if !seen_ids.insert(validated.contract_id.clone()) {
+                    invalid += 1;
+                    items.push(BulkImportPreviewItem {
+                        index,
+                        contract_id: Some(validated.contract_id.clone()),
+                        action: BulkImportAction::Invalid,
+                        changes: Vec::new(),
+                        errors: vec![MetadataSchemaValidationError {
+                            index,
+                            contract_id: Some(validated.contract_id),
+                            field: "contract_id".into(),
+                            message: "duplicate contract_id in bulk import payload".into(),
+                        }],
+                    });
+                    continue;
+                }
+
+                match existing.get(&validated.contract_id) {
+                    None => {
+                        to_create += 1;
+                        items.push(BulkImportPreviewItem {
+                            index,
+                            contract_id: Some(validated.contract_id),
+                            action: BulkImportAction::Create,
+                            changes: Vec::new(),
+                            errors: Vec::new(),
+                        });
+                    }
+                    Some(current) => {
+                        let changes = diff_contract_metadata(current, &validated.metadata);
+                        if changes.is_empty() {
+                            unchanged += 1;
+                            items.push(BulkImportPreviewItem {
+                                index,
+                                contract_id: Some(validated.contract_id),
+                                action: BulkImportAction::Unchanged,
+                                changes: Vec::new(),
+                                errors: Vec::new(),
+                            });
+                        } else {
+                            to_update += 1;
+                            items.push(BulkImportPreviewItem {
+                                index,
+                                contract_id: Some(validated.contract_id),
+                                action: BulkImportAction::Update,
+                                changes,
+                                errors: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(entry_errors) => {
+                invalid += 1;
+                let contract_id = entry_errors.iter().find_map(|e| e.contract_id.clone());
+                items.push(BulkImportPreviewItem {
+                    index,
+                    contract_id,
+                    action: BulkImportAction::Invalid,
+                    changes: Vec::new(),
+                    errors: entry_errors,
+                });
+            }
+        }
+    }
+
+    Ok(BulkImportPreviewReport {
+        preview: true,
+        schema_version: resolved_version,
+        network: resolved_network,
+        valid: invalid == 0,
+        summary: BulkImportPreviewSummary {
+            total: entries.len(),
+            to_create,
+            to_update,
+            unchanged,
+            invalid,
+        },
+        items,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,5 +1766,220 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    // ── Issues #1774 & #1775: Versioned metadata schema & preview tests ─────
+
+    const VALID_CONTRACT_ID_A: &str = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+    const VALID_CONTRACT_ID_B: &str = "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA";
+    const VALID_CONTRACT_ID_C: &str = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+
+    #[test]
+    fn metadata_schema_v1_accepts_valid_minimal_and_full_fixtures() {
+        let fixtures = vec![
+            json!({
+                "contract_id": VALID_CONTRACT_ID_A,
+                "name": "Soroban Token"
+            }),
+            json!({
+                "contract_id": format!("  {}  ", VALID_CONTRACT_ID_B.to_lowercase()),
+                "name": "Native XLM SAC",
+                "description": "Stellar Asset Contract for native XLM",
+                "project_url": "https://stellar.org",
+                "source_repo": "https://github.com/stellar/rs-soroban-env",
+                "tags": ["sac", "native", "token"],
+                "verified": true,
+                "schema_version": "v1"
+            }),
+        ];
+
+        let (validated, report) =
+            validate_imported_metadata_batch(&fixtures, Some("v1"), None).unwrap();
+        assert!(report.valid);
+        assert_eq!(report.schema_version, "v1");
+        assert_eq!(report.valid_count, 2);
+        assert_eq!(report.invalid_count, 0);
+        assert_eq!(validated[0].contract_id, VALID_CONTRACT_ID_A);
+        assert_eq!(validated[1].contract_id, VALID_CONTRACT_ID_B);
+    }
+
+    #[test]
+    fn metadata_schema_v1_rejects_unknown_fields_and_v2_only_fields() {
+        let entries = vec![
+            json!({
+                "contract_id": VALID_CONTRACT_ID_A,
+                "name": "Token",
+                "unknown_extra_field": "untrusted"
+            }),
+            json!({
+                "contract_id": VALID_CONTRACT_ID_B,
+                "name": "Token V2 Field In V1",
+                "network": "mainnet"
+            }),
+        ];
+
+        let (validated, report) =
+            validate_imported_metadata_batch(&entries, Some("v1"), None).unwrap();
+        assert!(!report.valid);
+        assert_eq!(validated.len(), 0);
+        assert_eq!(report.invalid_count, 2);
+        assert!(report.errors.len() >= 2);
+    }
+
+    #[test]
+    fn metadata_schema_v2_enforces_network_and_spec_version_boundaries() {
+        let valid_v2 = vec![json!({
+            "contract_id": VALID_CONTRACT_ID_A,
+            "name": "Mainnet DEX Router",
+            "network": "mainnet",
+            "spec_version": "v2",
+            "schema_version": "v2",
+            "tags": ["dex"]
+        })];
+        let (validated, report) =
+            validate_imported_metadata_batch(&valid_v2, Some("v2"), Some("mainnet")).unwrap();
+        assert!(report.valid);
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].network.as_deref(), Some("mainnet"));
+        assert_eq!(validated[0].spec_version.as_deref(), Some("v2"));
+
+        // Network mismatch must be rejected
+        let mismatched = vec![json!({
+            "contract_id": VALID_CONTRACT_ID_A,
+            "name": "Testnet Router",
+            "network": "testnet",
+            "spec_version": "v1"
+        })];
+        let (_, mismatch_report) =
+            validate_imported_metadata_batch(&mismatched, Some("v2"), Some("mainnet")).unwrap();
+        assert!(!mismatch_report.valid);
+        assert!(mismatch_report
+            .errors
+            .iter()
+            .any(|e| e.field == "network" && e.message.contains("does not match")));
+
+        // Invalid spec_version ("v0") must be rejected
+        let bad_spec = vec![json!({
+            "contract_id": VALID_CONTRACT_ID_A,
+            "name": "Bad Spec",
+            "spec_version": "v0"
+        })];
+        let (_, spec_report) =
+            validate_imported_metadata_batch(&bad_spec, Some("v2"), None).unwrap();
+        assert!(!spec_report.valid);
+        assert!(spec_report.errors.iter().any(|e| e.field == "spec_version"));
+    }
+
+    #[test]
+    fn metadata_schema_rejects_unsupported_version_and_unsafe_urls() {
+        let err = contract_metadata_schema("v99").unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        let err = validate_imported_metadata_batch(&[], Some("not-a-version"), None).unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        let entries = vec![json!({
+            "contract_id": VALID_CONTRACT_ID_A,
+            "name": "Bad URL",
+            "project_url": "javascript:alert(1)",
+            "source_repo": "ftp://example.com/repo"
+        })];
+        let (_, report) = validate_imported_metadata_batch(&entries, None, None).unwrap();
+        assert!(!report.valid);
+        assert!(report.errors.iter().any(|e| e.field == "project_url"));
+        assert!(report.errors.iter().any(|e| e.field == "source_repo"));
+    }
+
+    #[test]
+    fn metadata_schema_rejects_duplicate_canonical_contract_ids() {
+        let entries = vec![
+            json!({ "contract_id": VALID_CONTRACT_ID_A, "name": "First" }),
+            json!({
+                "contract_id": format!(" {} ", VALID_CONTRACT_ID_A.to_lowercase()),
+                "name": "Duplicate"
+            }),
+        ];
+        let (validated, report) =
+            validate_imported_metadata_batch(&entries, Some("v1"), None).unwrap();
+        assert!(!report.valid);
+        assert_eq!(validated.len(), 1);
+        assert_eq!(report.invalid_count, 1);
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.field == "contract_id" && e.message.contains("duplicate")));
+    }
+
+    #[test]
+    fn bulk_import_preview_classifies_create_update_unchanged_and_invalid() {
+        let mut existing = HashMap::new();
+        existing.insert(
+            VALID_CONTRACT_ID_A.to_string(),
+            crate::contract_metadata::ContractMetadata {
+                contract_id: VALID_CONTRACT_ID_A.to_string(),
+                name: "Old Name".to_string(),
+                description: Some("Old desc".to_string()),
+                project_url: None,
+                source_repo: None,
+                tags: vec!["defi".to_string()],
+                verified: false,
+            },
+        );
+        existing.insert(
+            VALID_CONTRACT_ID_B.to_string(),
+            crate::contract_metadata::ContractMetadata {
+                contract_id: VALID_CONTRACT_ID_B.to_string(),
+                name: "Unchanged Contract".to_string(),
+                description: None,
+                project_url: None,
+                source_repo: None,
+                tags: vec![],
+                verified: true,
+            },
+        );
+
+        let entries = vec![
+            // Update
+            json!({
+                "contract_id": VALID_CONTRACT_ID_A,
+                "name": "New Name",
+                "description": "Old desc",
+                "tags": ["defi", "v2"],
+                "verified": true
+            }),
+            // Unchanged
+            json!({
+                "contract_id": VALID_CONTRACT_ID_B,
+                "name": "Unchanged Contract",
+                "verified": true
+            }),
+            // Create
+            json!({
+                "contract_id": VALID_CONTRACT_ID_C,
+                "name": "Brand New Contract"
+            }),
+            // Invalid (bad checksum)
+            json!({
+                "contract_id": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "name": "Bad Checksum"
+            }),
+        ];
+
+        let preview = build_bulk_import_preview(&entries, &existing, Some("v1"), None).unwrap();
+        assert!(preview.preview);
+        assert!(!preview.valid);
+        assert_eq!(preview.summary.total, 4);
+        assert_eq!(preview.summary.to_update, 1);
+        assert_eq!(preview.summary.unchanged, 1);
+        assert_eq!(preview.summary.to_create, 1);
+        assert_eq!(preview.summary.invalid, 1);
+
+        assert_eq!(preview.items[0].action, BulkImportAction::Update);
+        assert_eq!(preview.items[0].changes.len(), 3); // name, tags, verified
+        assert_eq!(preview.items[1].action, BulkImportAction::Unchanged);
+        assert!(preview.items[1].changes.is_empty());
+        assert_eq!(preview.items[2].action, BulkImportAction::Create);
+        assert_eq!(preview.items[3].action, BulkImportAction::Invalid);
+        assert!(!preview.items[3].errors.is_empty());
     }
 }
