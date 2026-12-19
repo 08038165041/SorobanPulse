@@ -231,6 +231,11 @@ path = "src/bin/schema_cli.rs"
 required-features = ["dev-tools"]
 
 [[bin]]
+name = "schema_drift_report"
+path = "src/bin/schema_drift_report.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
 name = "seed"
 path = "src/bin/seed.rs"
 required-features = ["dev-tools"]

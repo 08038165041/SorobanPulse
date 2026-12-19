@@ -262,11 +262,11 @@ pub async fn stream_events(
     Query(params): Query<StreamParams>,
     headers: axum::http::HeaderMap,
     extensions: axum::http::Extensions,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     let tenant_id = extract_tenant_id(&extensions).map(|s| s.to_owned());
     let client_ip = extract_client_ip(&headers);
     let scval_format = crate::scval_format::parse_format(params.format.as_deref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e, "code": "VALIDATION_ERROR" }))))?;
+        .map_err(AppError::Validation)?;
     stream_events_internal(State(state), params.contract_id, params.fields, params.event_type, headers, tenant_id, client_ip, scval_format)
         .await
 }
@@ -294,15 +294,12 @@ pub async fn stream_events_by_contract(
     Query(params): Query<StreamParams>,
     headers: axum::http::HeaderMap,
     extensions: axum::http::Extensions,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
-    validate_contract_id(&contract_id).map_err(|e| {
-        let (status, body) = e.into_response_parts();
-        (status, body)
-    })?;
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
+    validate_contract_id(&contract_id)?;
     let tenant_id = extract_tenant_id(&extensions).map(|s| s.to_owned());
     let client_ip = extract_client_ip(&headers);
     let scval_format = crate::scval_format::parse_format(params.format.as_deref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e, "code": "VALIDATION_ERROR" }))))?;
+        .map_err(AppError::Validation)?;
     stream_events_internal(State(state), Some(contract_id), params.fields, params.event_type, headers, tenant_id, client_ip, scval_format)
         .await
 }
@@ -329,31 +326,24 @@ pub async fn stream_events_multi(
     Query(params): Query<crate::models::MultiStreamParams>,
     headers: axum::http::HeaderMap,
     extensions: axum::http::Extensions,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     let tenant_id = extract_tenant_id(&extensions).map(|s| s.to_owned());
     let client_ip = extract_client_ip(&headers);
     let event_type_filter = params.event_type;
     let raw = params.contract_ids.unwrap_or_default();
     if raw.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "contract_ids must not be empty", "code": "VALIDATION_ERROR" })),
-        ));
+        return Err(AppError::validation("contract_ids must not be empty"));
     }
 
     let ids: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).collect();
 
     // Validate number of contract IDs does not exceed limit
     if ids.len() > state.config.sse_multi_max_contract_ids {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("too many contract IDs (max {})", state.config.sse_multi_max_contract_ids),
-                "code": "VALIDATION_ERROR",
-                "limit": state.config.sse_multi_max_contract_ids,
-                "provided": ids.len(),
-            })),
-        ));
+        return Err(AppError::validation(format!(
+            "too many contract IDs (max {}, provided {})",
+            state.config.sse_multi_max_contract_ids,
+            ids.len()
+        )));
     }
 
     // Record histogram metric for contract IDs per connection
@@ -367,13 +357,17 @@ pub async fn stream_events_multi(
         .collect();
 
     if !invalid.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid contract_id(s)",
-                "code": "VALIDATION_ERROR",
-                "invalid_ids": invalid,
-            })),
+        let details = invalid
+            .into_iter()
+            .map(|id| crate::error::ValidationErrorDetail {
+                instance_path: "/contract_ids".to_string(),
+                schema_path: "contract_id".to_string(),
+                message: format!("invalid contract_id: {id}"),
+            })
+            .collect();
+        return Err(AppError::ValidationWithDetails(
+            "invalid contract_id(s)".to_string(),
+            details,
         ));
     }
 
@@ -382,10 +376,7 @@ pub async fn stream_events_multi(
         .sse_connections
         .load(std::sync::atomic::Ordering::Relaxed);
     if current_connections >= state.sse_max_connections {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "too many SSE connections", "code": "SSE_LIMIT_EXCEEDED" })),
-        ));
+        return Err(AppError::sse_limit_exceeded());
     }
 
     // #453: Per-IP connection limit check
@@ -397,14 +388,7 @@ pub async fn stream_events_multi(
             .map(|v| *v)
             .unwrap_or(0);
         if current_ip_count >= max_per_ip {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "too many SSE connections from this IP",
-                    "code": "SSE_IP_LIMIT_EXCEEDED",
-                    "limit": max_per_ip,
-                })),
-            ));
+            return Err(AppError::sse_ip_limit_exceeded(max_per_ip));
         }
         *state.sse_connections_per_ip.entry(client_ip.clone()).or_insert(0) += 1;
         let new_ip_count = state.sse_connections_per_ip.get(&client_ip).map(|v| *v).unwrap_or(0);
@@ -699,19 +683,13 @@ pub(super) async fn stream_events_internal(
     tenant_id: Option<String>,
     client_ip: String,
     scval_format: crate::scval_format::ScValFormat,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     // Check if we've reached the max SSE connections limit
     let current_connections = state
         .sse_connections
         .load(std::sync::atomic::Ordering::Relaxed);
     if current_connections >= state.sse_max_connections {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "too many SSE connections",
-                "code": "SSE_LIMIT_EXCEEDED"
-            })),
-        ));
+        return Err(AppError::sse_limit_exceeded());
     }
 
     // #453: Per-IP connection limit check
@@ -723,14 +701,7 @@ pub(super) async fn stream_events_internal(
             .map(|v| *v)
             .unwrap_or(0);
         if current_ip_count >= max_per_ip {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "too many SSE connections from this IP",
-                    "code": "SSE_IP_LIMIT_EXCEEDED",
-                    "limit": max_per_ip,
-                })),
-            ));
+            return Err(AppError::sse_ip_limit_exceeded(max_per_ip));
         }
         // Increment per-IP counter
         *state.sse_connections_per_ip.entry(client_ip.clone()).or_insert(0) += 1;
@@ -762,8 +733,7 @@ pub(super) async fn stream_events_internal(
                 if *entry > 0 { *entry -= 1; }
             }
             state.sse_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            let body = json!({ "error": e.to_string(), "code": "VALIDATION_ERROR" });
-            (StatusCode::BAD_REQUEST, Json(body))
+            e
         })?;
     }
 
@@ -3399,25 +3369,17 @@ pub async fn get_events_diff(
 pub async fn replay_events(
     State(state): State<AppState>,
     Json(request): Json<models::ReplayRequest>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<Value>), AppError> {
     // Validate ledger range
     if request.from_ledger > request.to_ledger {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "from_ledger must be <= to_ledger"
-            })),
-        ));
+        return Err(AppError::validation("from_ledger must be <= to_ledger"));
     }
 
     // Validate range size (max 10,000 ledgers)
     let range_size = request.to_ledger.saturating_sub(request.from_ledger) + 1;
     if range_size > 10_000 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "ledger range cannot exceed 10,000 ledgers"
-            })),
+        return Err(AppError::validation(
+            "ledger range cannot exceed 10,000 ledgers",
         ));
     }
 
@@ -3427,11 +3389,8 @@ pub async fn replay_events(
         .is_active_indexer
         .load(std::sync::atomic::Ordering::Relaxed);
     if !is_active {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "replay endpoint only available on active indexer"
-            })),
+        return Err(AppError::forbidden(
+            "replay endpoint only available on active indexer",
         ));
     }
 
@@ -3439,58 +3398,39 @@ pub async fn replay_events(
     let from = request.from_ledger as i64;
     let to = request.to_ledger as i64;
 
-    let warning: Option<String> =
-        match get_indexed_ledger_range(&state.pool).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-        })? {
-            (None, None) => {
-                // No events indexed at all — any range is entirely outside.
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": "requested range is entirely outside the indexed window: no events have been indexed yet"
-                    })),
-                ));
+    let warning: Option<String> = match get_indexed_ledger_range(&state.pool).await? {
+        (None, None) => {
+            // No events indexed at all — any range is entirely outside.
+            return Err(AppError::validation(
+                "requested range is entirely outside the indexed window: no events have been indexed yet",
+            ));
+        }
+        (Some(min_indexed), Some(max_indexed)) => {
+            // Entirely before the indexed window.
+            if to < min_indexed {
+                return Err(AppError::validation(format!(
+                    "requested range [{from}, {to}] is entirely before the indexed window [{min_indexed}, {max_indexed}]"
+                )));
             }
-            (Some(min_indexed), Some(max_indexed)) => {
-                // Entirely before the indexed window.
-                if to < min_indexed {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "error": format!(
-                                "requested range [{from}, {to}] is entirely before the indexed window [{min_indexed}, {max_indexed}]"
-                            )
-                        })),
-                    ));
-                }
-                // Entirely after the indexed window (future ledgers).
-                if from > max_indexed {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "error": format!(
-                                "requested range [{from}, {to}] is entirely after the indexed window [{min_indexed}, {max_indexed}]"
-                            )
-                        })),
-                    ));
-                }
-                // Partial overlap — warn the caller.
-                if from < min_indexed || to > max_indexed {
-                    Some(format!(
-                        "requested range [{from}, {to}] is partially outside the indexed window [{min_indexed}, {max_indexed}]; only ledgers [{}, {}] will be replayed",
-                        from.max(min_indexed),
-                        to.min(max_indexed),
-                    ))
-                } else {
-                    None
-                }
+            // Entirely after the indexed window (future ledgers).
+            if from > max_indexed {
+                return Err(AppError::validation(format!(
+                    "requested range [{from}, {to}] is entirely after the indexed window [{min_indexed}, {max_indexed}]"
+                )));
             }
-            _ => None,
-        };
+            // Partial overlap — warn the caller.
+            if from < min_indexed || to > max_indexed {
+                Some(format!(
+                    "requested range [{from}, {to}] is partially outside the indexed window [{min_indexed}, {max_indexed}]; only ledgers [{}, {}] will be replayed",
+                    from.max(min_indexed),
+                    to.min(max_indexed),
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
 
     // Record the replay job metric
     crate::metrics::record_replay_job();

@@ -7,6 +7,9 @@ on:
       - "migrations/**"
       - "scripts/migration-roundtrip.sh"
       - "scripts/check-migrations.sh"
+      - "scripts/schema-drift-report.sh"
+      - "src/warehouse/schema_drift.rs"
+      - "src/bin/schema_drift_report.rs"
       - ".github/workflows/migrations.yml"
       - ".github/workflows/ci.yml"
   pull_request:
@@ -14,6 +17,9 @@ on:
       - "migrations/**"
       - "scripts/migration-roundtrip.sh"
       - "scripts/check-migrations.sh"
+      - "scripts/schema-drift-report.sh"
+      - "src/warehouse/schema_drift.rs"
+      - "src/bin/schema_drift_report.rs"
       - ".github/workflows/migrations.yml"
       - ".github/workflows/ci.yml"
 
@@ -50,3 +56,16 @@ jobs:
         run: bash scripts/check-migrations.sh
       - name: Run migration round trip
         run: bash scripts/migration-roundtrip.sh migrations
+      - name: Generate database schema drift report
+        run: |
+          bash scripts/schema-drift-report.sh --fail-on-drift --output-dir target/schema-drift migrations
+          cat target/schema-drift/schema-drift-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload schema drift report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-schema-drift-report
+          path: |
+            target/schema-drift/schema-drift-report.md
+            target/schema-drift/schema-drift-report.json
+          retention-days: 14

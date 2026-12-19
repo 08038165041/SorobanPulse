@@ -6,6 +6,7 @@
 
 pub mod bigquery;
 pub mod snowflake;
+pub mod schema_drift;
 pub mod schema_mapping;
 pub mod incremental;
 pub mod transform;
