@@ -51,6 +51,14 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/admin/audit-logs", axum::routing::get(handlers::get_audit_logs))
         .route("/admin/dsl/compile", axum::routing::post(crate::filter_dsl::compile_dsl_filter))
         .route("/admin/dsl/filters", axum::routing::post(crate::filter_dsl::save_dsl_filter).get(crate::filter_dsl::list_dsl_filters))
+        // Issue #1757: Idempotent and reportable archive restore endpoints
+        .route("/archive/query", axum::routing::get(handlers::query_archive))
+        .route("/archive/restore", axum::routing::post(handlers::restore_from_archive))
+        .route("/archive/restores", axum::routing::get(handlers::list_archive_restores))
+        .route(
+            "/archive/restores/{restore_id}",
+            axum::routing::get(handlers::get_archive_restore_report),
+        )
 }
 
 /// Issue #1258: scoped API key management. Always requires an admin

@@ -1185,6 +1185,38 @@ pub struct Config {
     /// Kafka producer linger time in milliseconds (default: 100ms).
     pub kafka_linger_ms: u64,
 
+    // Issue #1784: Kafka Schema Registry validation hooks
+    /// Optional Confluent-compatible Schema Registry base URL (e.g., "https://schema-registry.internal:8081").
+    pub kafka_schema_registry_url: Option<String>,
+    /// Per-request timeout in milliseconds for Schema Registry calls (default: 3000ms, clamped 100..=30000).
+    pub kafka_schema_registry_timeout_ms: u64,
+    /// Bounded retry count for transient Schema Registry errors (default: 2, clamped 0..=5).
+    pub kafka_schema_registry_max_retries: u32,
+    /// Maximum serialized Kafka event payload size in bytes accepted for schema validation (default: 1 MiB).
+    pub kafka_schema_registry_max_payload_bytes: usize,
+    /// When true, publish even if Schema Registry validation fails (default: false, fail-closed).
+    pub kafka_schema_registry_fail_open: bool,
+    /// Optional Basic Auth username for Schema Registry (never logged).
+    pub kafka_schema_registry_username: Option<String>,
+    /// Optional Basic Auth password/API secret for Schema Registry (never logged).
+    pub kafka_schema_registry_password: Option<String>,
+
+    // Issue #1751: Streaming Parquet export configuration
+    /// Number of rows per Parquet row group when streaming exports (default: 4096, clamped 1..=100000).
+    pub parquet_streaming_row_group_size: usize,
+    /// Bounded async channel capacity (in chunks) for streaming Parquet HTTP responses (default: 16, clamped 1..=256).
+    pub parquet_streaming_channel_capacity: usize,
+
+    // Issue #1757: Archive restore idempotency and reporting
+    /// Maximum number of archive restore reports retained in memory (default: 500, clamped 1..=10000).
+    pub archive_restore_history_limit: usize,
+
+    // Issue #1758: Bounded background job queue metrics
+    /// Maximum tracked queue depth per background job queue (default: 10000, clamped 1..=1000000).
+    pub background_job_queue_max_depth: usize,
+    /// Maximum number of distinct background job queues tracked for metrics (default: 128, clamped 1..=1024).
+    pub background_job_max_tracked_queues: usize,
+
     // Issue #841: SaaS Platform & Multi-Tenant Hosting
     /// Enable SaaS platform features including tenant management and billing integration
     pub saas_enabled: bool,
@@ -1412,6 +1444,18 @@ impl Default for Config {
             kafka_topic: None,
             kafka_batch_size: 16384,
             kafka_linger_ms: 100,
+            kafka_schema_registry_url: None,
+            kafka_schema_registry_timeout_ms: 3_000,
+            kafka_schema_registry_max_retries: 2,
+            kafka_schema_registry_max_payload_bytes: 1_048_576,
+            kafka_schema_registry_fail_open: false,
+            kafka_schema_registry_username: None,
+            kafka_schema_registry_password: None,
+            parquet_streaming_row_group_size: 4_096,
+            parquet_streaming_channel_capacity: 16,
+            archive_restore_history_limit: 500,
+            background_job_queue_max_depth: 10_000,
+            background_job_max_tracked_queues: 128,
             saas_enabled: false,
             billing_provider: None,
             billing_api_key: None,
@@ -2875,6 +2919,57 @@ impl Config {
             kafka_linger_ms: env_or_file("KAFKA_LINGER_MS", &file)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100),
+            // Issue #1784: Kafka Schema Registry validation hooks
+            kafka_schema_registry_url: env_or_file("KAFKA_SCHEMA_REGISTRY_URL", &file),
+            kafka_schema_registry_timeout_ms: env_or_file("KAFKA_SCHEMA_REGISTRY_TIMEOUT_MS", &file)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(3_000)
+                .clamp(100, 30_000),
+            kafka_schema_registry_max_retries: env_or_file("KAFKA_SCHEMA_REGISTRY_MAX_RETRIES", &file)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(2)
+                .clamp(0, 5),
+            kafka_schema_registry_max_payload_bytes: env_or_file(
+                "KAFKA_SCHEMA_REGISTRY_MAX_PAYLOAD_BYTES",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1_048_576)
+            .clamp(1_024, 10_485_760),
+            kafka_schema_registry_fail_open: env_or_file("KAFKA_SCHEMA_REGISTRY_FAIL_OPEN", &file)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))
+                .unwrap_or(false),
+            kafka_schema_registry_username: env_or_file("KAFKA_SCHEMA_REGISTRY_USERNAME", &file),
+            kafka_schema_registry_password: env_or_file("KAFKA_SCHEMA_REGISTRY_PASSWORD", &file),
+            // Issue #1751: Streaming Parquet export configuration
+            parquet_streaming_row_group_size: env_or_file("PARQUET_STREAMING_ROW_GROUP_SIZE", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4_096)
+                .clamp(1, 100_000),
+            parquet_streaming_channel_capacity: env_or_file(
+                "PARQUET_STREAMING_CHANNEL_CAPACITY",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 256),
+            // Issue #1757: Archive restore history limit
+            archive_restore_history_limit: env_or_file("ARCHIVE_RESTORE_HISTORY_LIMIT", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(500)
+                .clamp(1, 10_000),
+            // Issue #1758: Bounded background job queue metrics
+            background_job_queue_max_depth: env_or_file("BACKGROUND_JOB_QUEUE_MAX_DEPTH", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(10_000)
+                .clamp(1, 1_000_000),
+            background_job_max_tracked_queues: env_or_file(
+                "BACKGROUND_JOB_MAX_TRACKED_QUEUES",
+                &file,
+            )
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(128)
+            .clamp(1, 1_024),
             // Issue #841: SaaS Platform
             saas_enabled: env_or_file("SAAS_ENABLED", &file)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "y"))

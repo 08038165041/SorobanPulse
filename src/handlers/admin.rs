@@ -1241,6 +1241,401 @@ pub struct RestoreFromArchiveRequest {
     /// When true, restored events replace existing rows with the same id (upsert).
     #[serde(default)]
     pub upsert: bool,
+    /// Optional caller-supplied idempotency key. When omitted, a deterministic
+    /// key is derived from `(tenant_id, key, upsert)` so duplicate restore
+    /// calls are safely idempotent (issue #1757).
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// When true, parses and validates the archive without writing to the database.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Optional tenant scope for tenant-isolated restore reporting.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+/// Lifecycle status of an archive restore operation (issue #1757).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveRestoreStatus {
+    InProgress,
+    Completed,
+    CompletedWithErrors,
+    DryRun,
+    Failed,
+}
+
+impl ArchiveRestoreStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::CompletedWithErrors => "completed_with_errors",
+            Self::DryRun => "dry_run",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Structured, reportable summary of an archive restore operation (issue #1757).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct ArchiveRestoreReport {
+    /// Unique identifier for this restore execution.
+    pub restore_id: String,
+    /// Idempotency key associated with this restore.
+    pub idempotency_key: String,
+    /// S3 key restored.
+    pub key: String,
+    /// Whether upsert mode was requested.
+    pub upsert: bool,
+    /// Whether the operation ran in dry-run mode.
+    pub dry_run: bool,
+    /// True when this response was served from an idempotent replay of a prior run.
+    pub idempotent_replay: bool,
+    /// Final or current lifecycle status.
+    pub status: ArchiveRestoreStatus,
+    /// Backwards-compatible total of events written (`inserted + updated`).
+    pub restored: usize,
+    /// Number of new rows inserted.
+    pub inserted: usize,
+    /// Number of existing rows updated (when `upsert = true`).
+    pub updated: usize,
+    /// Number of existing rows skipped due to `ON CONFLICT DO NOTHING`.
+    pub skipped: usize,
+    /// Number of malformed lines or DB write errors encountered.
+    pub errors: usize,
+    /// Total non-empty lines inspected in the archive.
+    pub total_lines: usize,
+    /// Hex-encoded SHA-256 checksum of the archive payload (when downloaded).
+    pub archive_sha256: String,
+    /// Timestamp when the restore began.
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Timestamp when the restore completed.
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Elapsed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Optional tenant scope that owns this report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Sanitized failure message if the operation failed before completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+/// Outcome of attempting to start an idempotent archive restore.
+#[derive(Debug)]
+pub enum RestoreBeginOutcome {
+    /// No prior completed/in-progress run exists; caller should execute with this `restore_id`.
+    Proceed(String),
+    /// A prior completed run matches this idempotency key; caller should return this report.
+    Replay(ArchiveRestoreReport),
+    /// A matching restore is currently in progress.
+    InProgress(String),
+}
+
+/// Bounded, thread-safe in-memory tracker for idempotent and reportable archive
+/// restore operations (issue #1757).
+pub struct ArchiveRestoreTracker {
+    max_history: usize,
+    inner: std::sync::Mutex<ArchiveRestoreTrackerState>,
+}
+
+#[derive(Default)]
+struct ArchiveRestoreTrackerState {
+    /// Insertion-ordered restore IDs for bounded FIFO eviction.
+    order: std::collections::VecDeque<String>,
+    /// Map from `restore_id` -> report.
+    by_id: std::collections::HashMap<String, ArchiveRestoreReport>,
+    /// Map from `(tenant_id, idempotency_key)` -> `restore_id`.
+    by_idempotency: std::collections::HashMap<(Option<String>, String), String>,
+}
+
+impl ArchiveRestoreTracker {
+    /// Create a new tracker retaining at most `max_history` restore reports.
+    #[must_use]
+    pub fn new(max_history: usize) -> Self {
+        Self {
+            max_history: max_history.clamp(1, 10_000),
+            inner: std::sync::Mutex::new(ArchiveRestoreTrackerState::default()),
+        }
+    }
+
+    /// Begin a restore operation or replay an existing completed one for the
+    /// same `(tenant_id, idempotency_key)`.
+    pub fn begin_or_replay(
+        &self,
+        idempotency_key: &str,
+        key: &str,
+        upsert: bool,
+        dry_run: bool,
+        tenant_id: Option<String>,
+    ) -> RestoreBeginOutcome {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lookup_key = (tenant_id.clone(), idempotency_key.to_string());
+
+        if let Some(existing_id) = state.by_idempotency.get(&lookup_key).cloned() {
+            if let Some(existing) = state.by_id.get(&existing_id) {
+                match existing.status {
+                    ArchiveRestoreStatus::InProgress => {
+                        return RestoreBeginOutcome::InProgress(existing_id);
+                    }
+                    ArchiveRestoreStatus::Completed
+                    | ArchiveRestoreStatus::CompletedWithErrors
+                    | ArchiveRestoreStatus::DryRun => {
+                        let mut replayed = existing.clone();
+                        replayed.idempotent_replay = true;
+                        return RestoreBeginOutcome::Replay(replayed);
+                    }
+                    ArchiveRestoreStatus::Failed => {
+                        // Allow retrying a previously failed restore with the same key.
+                    }
+                }
+            }
+        }
+
+        let restore_id = uuid::Uuid::new_v4().to_string();
+        let report = ArchiveRestoreReport {
+            restore_id: restore_id.clone(),
+            idempotency_key: idempotency_key.to_string(),
+            key: key.to_string(),
+            upsert,
+            dry_run,
+            idempotent_replay: false,
+            status: ArchiveRestoreStatus::InProgress,
+            restored: 0,
+            inserted: 0,
+            updated: 0,
+            skipped: 0,
+            errors: 0,
+            total_lines: 0,
+            archive_sha256: String::new(),
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+            duration_ms: 0,
+            tenant_id: tenant_id.clone(),
+            failure_reason: None,
+        };
+
+        state.order.push_back(restore_id.clone());
+        state.by_id.insert(restore_id.clone(), report);
+        state.by_idempotency.insert(lookup_key, restore_id.clone());
+        self.evict_if_needed(&mut state);
+
+        RestoreBeginOutcome::Proceed(restore_id)
+    }
+
+    /// Record the final report for an in-progress restore operation.
+    pub fn complete(&self, report: ArchiveRestoreReport) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lookup_key = (report.tenant_id.clone(), report.idempotency_key.clone());
+        let id = report.restore_id.clone();
+        if !state.by_id.contains_key(&id) {
+            state.order.push_back(id.clone());
+        }
+        state.by_id.insert(id.clone(), report);
+        state.by_idempotency.insert(lookup_key, id);
+        self.evict_if_needed(&mut state);
+    }
+
+    /// Fetch a single restore report by `restore_id`, enforcing tenant isolation.
+    #[must_use]
+    pub fn get_report(
+        &self,
+        restore_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Option<ArchiveRestoreReport> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let report = state.by_id.get(restore_id)?;
+        if let Some(req_tenant) = tenant_id {
+            if report.tenant_id.as_deref() != Some(req_tenant) {
+                return None;
+            }
+        }
+        Some(report.clone())
+    }
+
+    /// List recent restore reports (newest first), optionally scoped to `tenant_id`.
+    #[must_use]
+    pub fn list_reports(
+        &self,
+        limit: usize,
+        tenant_id: Option<&str>,
+    ) -> Vec<ArchiveRestoreReport> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounded = limit.clamp(1, 500);
+        state
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| state.by_id.get(id))
+            .filter(|r| match tenant_id {
+                Some(t) => r.tenant_id.as_deref() == Some(t),
+                None => true,
+            })
+            .take(bounded)
+            .cloned()
+            .collect()
+    }
+
+    fn evict_if_needed(&self, state: &mut ArchiveRestoreTrackerState) {
+        while state.order.len() > self.max_history {
+            if let Some(oldest_id) = state.order.pop_front() {
+                if let Some(removed) = state.by_id.remove(&oldest_id) {
+                    let k = (removed.tenant_id, removed.idempotency_key);
+                    if state.by_idempotency.get(&k).map(String::as_str) == Some(oldest_id.as_str())
+                    {
+                        state.by_idempotency.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static ARCHIVE_RESTORE_TRACKER: std::sync::OnceLock<ArchiveRestoreTracker> =
+    std::sync::OnceLock::new();
+
+/// Process-wide archive restore tracker.
+pub fn global_archive_restore_tracker() -> &'static ArchiveRestoreTracker {
+    ARCHIVE_RESTORE_TRACKER.get_or_init(|| ArchiveRestoreTracker::new(500))
+}
+
+/// Validate an untrusted S3 archive key against path traversal, control
+/// characters, excessive length, and configured archive prefix (issue #1757).
+pub fn validate_archive_key(key: &str, allowed_prefix: &str) -> Result<(), AppError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation("key must not be empty".to_string()));
+    }
+    if trimmed.len() > 1024 {
+        return Err(AppError::Validation(
+            "key exceeds maximum length of 1024 characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::Validation(
+            "key contains invalid path characters or traversal sequence".to_string(),
+        ));
+    }
+    let normalized_prefix = allowed_prefix.trim().trim_matches('/');
+    if !normalized_prefix.is_empty()
+        && !(trimmed == normalized_prefix || trimmed.starts_with(&format!("{normalized_prefix}/")))
+    {
+        return Err(AppError::Validation(
+            "key is outside the configured archive prefix".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate or deterministically derive an idempotency key for an archive restore.
+pub fn resolve_archive_idempotency_key(
+    provided: Option<&str>,
+    tenant_id: Option<&str>,
+    key: &str,
+    upsert: bool,
+    dry_run: bool,
+) -> Result<String, AppError> {
+    if let Some(raw) = provided {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(AppError::Validation(
+                "idempotency_key must be between 1 and 128 characters".to_string(),
+            ));
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        {
+            return Err(AppError::Validation(
+                "idempotency_key contains disallowed characters".to_string(),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(tenant_id.unwrap_or("default").as_bytes());
+    hasher.update(b"|");
+    hasher.update(key.as_bytes());
+    hasher.update(b"|");
+    hasher.update(if upsert { b"upsert" } else { b"insert" });
+    hasher.update(b"|");
+    hasher.update(if dry_run { b"dry" } else { b"live" });
+    Ok(format!("auto-{:x}", hasher.finalize()))
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct ListArchiveRestoresParams {
+    /// Maximum number of reports to return (default 50, max 500).
+    pub limit: Option<usize>,
+    /// Optional tenant scope filter.
+    pub tenant_id: Option<String>,
+}
+
+/// `GET /v1/archive/restores` — list recent archive restore reports (issue #1757).
+#[utoipa::path(
+    get,
+    path = "/v1/archive/restores",
+    tag = "archive",
+    params(
+        ("limit" = Option<usize>, Query, description = "Max reports to return (default 50, max 500)"),
+        ("tenant_id" = Option<String>, Query, description = "Filter reports by tenant_id"),
+    ),
+    responses(
+        (status = 200, description = "Recent archive restore reports"),
+    )
+)]
+pub async fn list_archive_restores(
+    Query(params): Query<ListArchiveRestoresParams>,
+) -> Result<Json<Value>, AppError> {
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let reports = global_archive_restore_tracker().list_reports(limit, params.tenant_id.as_deref());
+    Ok(Json(json!({
+        "data": reports,
+        "returned": reports.len(),
+    })))
+}
+
+/// `GET /v1/archive/restores/{restore_id}` — fetch a single archive restore report (issue #1757).
+#[utoipa::path(
+    get,
+    path = "/v1/archive/restores/{restore_id}",
+    tag = "archive",
+    params(
+        ("restore_id" = String, Path, description = "Archive restore execution ID"),
+        ("tenant_id" = Option<String>, Query, description = "Optional tenant scope for isolation"),
+    ),
+    responses(
+        (status = 200, description = "Archive restore report", body = ArchiveRestoreReport),
+        (status = 404, description = "Restore report not found"),
+    )
+)]
+pub async fn get_archive_restore_report(
+    axum::extract::Path(restore_id): axum::extract::Path<String>,
+    Query(params): Query<ListArchiveRestoresParams>,
+) -> Result<Json<ArchiveRestoreReport>, AppError> {
+    let report = global_archive_restore_tracker()
+        .get_report(&restore_id, params.tenant_id.as_deref())
+        .ok_or_else(|| AppError::NotFound(format!("archive restore report '{restore_id}' not found")))?;
+    Ok(Json(report))
 }
 
 /// `GET /v1/archive/query` — query archived event files in cold storage.
@@ -1336,17 +1731,24 @@ pub async fn restore_from_archive(
     State(state): State<AppState>,
     Json(body): Json<RestoreFromArchiveRequest>,
 ) -> Result<Json<Value>, AppError> {
+    // Always validate untrusted input and idempotency key before touching S3 or DB.
+    validate_archive_key(&body.key, &state.config.archive_s3_prefix)?;
+    let idempotency_key = resolve_archive_idempotency_key(
+        body.idempotency_key.as_deref(),
+        body.tenant_id.as_deref(),
+        &body.key,
+        body.upsert,
+        body.dry_run,
+    )?;
+
     #[cfg(feature = "archive")]
     {
         use flate2::read::GzDecoder;
+        use sha2::{Digest, Sha256};
         use std::io::{BufRead, BufReader};
 
-        if body.key.is_empty() {
-            return Err(AppError::Validation("key must not be empty".to_string()));
-        }
-
-        let (bucket, _prefix) = match &state.config.archive_s3_bucket {
-            Some(b) => (b.clone(), state.config.archive_s3_prefix.clone()),
+        let bucket = match &state.config.archive_s3_bucket {
+            Some(b) => b.clone(),
             None => {
                 return Err(AppError::Validation(
                     "ARCHIVE_S3_BUCKET is not configured".to_string(),
@@ -1354,45 +1756,138 @@ pub async fn restore_from_archive(
             }
         };
 
+        let tracker = global_archive_restore_tracker();
+        let restore_id = match tracker.begin_or_replay(
+            &idempotency_key,
+            &body.key,
+            body.upsert,
+            body.dry_run,
+            body.tenant_id.clone(),
+        ) {
+            RestoreBeginOutcome::Replay(report) => {
+                metrics::counter!(
+                    "soroban_pulse_archive_restore_runs_total",
+                    1,
+                    "status" => "idempotent_replay"
+                );
+                return Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| {
+                    json!({
+                        "key": body.key,
+                        "idempotent_replay": true,
+                    })
+                })));
+            }
+            RestoreBeginOutcome::InProgress(active_id) => {
+                return Err(AppError::Validation(format!(
+                    "archive restore already in progress (restore_id={active_id})"
+                )));
+            }
+            RestoreBeginOutcome::Proceed(id) => id,
+        };
+
+        let started_at = chrono::Utc::now();
+        let started_instant = std::time::Instant::now();
+
         let aws_cfg = aws_config::load_from_env().await;
         let s3 = aws_sdk_s3::Client::new(&aws_cfg);
 
-        let resp = s3
+        let resp = match s3
             .get_object()
             .bucket(&bucket)
             .key(&body.key)
             .send()
             .await
-            .map_err(|e| AppError::Internal(format!("S3 get_object failed: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = "S3 get_object failed".to_string();
+                tracing::warn!(restore_id = %restore_id, key = %body.key, error = %e, "Archive download failed");
+                tracker.complete(ArchiveRestoreReport {
+                    restore_id: restore_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    key: body.key.clone(),
+                    upsert: body.upsert,
+                    dry_run: body.dry_run,
+                    idempotent_replay: false,
+                    status: ArchiveRestoreStatus::Failed,
+                    restored: 0,
+                    inserted: 0,
+                    updated: 0,
+                    skipped: 0,
+                    errors: 1,
+                    total_lines: 0,
+                    archive_sha256: String::new(),
+                    started_at,
+                    completed_at: Some(chrono::Utc::now()),
+                    duration_ms: started_instant.elapsed().as_millis() as u64,
+                    tenant_id: body.tenant_id.clone(),
+                    failure_reason: Some(reason.clone()),
+                });
+                metrics::counter!("soroban_pulse_archive_restore_runs_total", 1, "status" => "failed");
+                return Err(AppError::Internal(reason));
+            }
+        };
 
-        let bytes = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read S3 body: {e}")))?
-            .into_bytes();
+        let bytes = match resp.body.collect().await {
+            Ok(agg) => agg.into_bytes(),
+            Err(e) => {
+                let reason = "Failed to read archive payload".to_string();
+                tracing::warn!(restore_id = %restore_id, key = %body.key, error = %e, "Archive read failed");
+                tracker.complete(ArchiveRestoreReport {
+                    restore_id: restore_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    key: body.key.clone(),
+                    upsert: body.upsert,
+                    dry_run: body.dry_run,
+                    idempotent_replay: false,
+                    status: ArchiveRestoreStatus::Failed,
+                    restored: 0,
+                    inserted: 0,
+                    updated: 0,
+                    skipped: 0,
+                    errors: 1,
+                    total_lines: 0,
+                    archive_sha256: String::new(),
+                    started_at,
+                    completed_at: Some(chrono::Utc::now()),
+                    duration_ms: started_instant.elapsed().as_millis() as u64,
+                    tenant_id: body.tenant_id.clone(),
+                    failure_reason: Some(reason.clone()),
+                });
+                metrics::counter!("soroban_pulse_archive_restore_runs_total", 1, "status" => "failed");
+                return Err(AppError::Internal(reason));
+            }
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(bytes.as_ref());
+        let archive_sha256 = format!("{:x}", hasher.finalize());
 
         let decoder = GzDecoder::new(bytes.as_ref());
         let reader = BufReader::new(decoder);
 
-        let mut restored = 0usize;
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
         let mut errors = 0usize;
+        let mut total_lines = 0usize;
 
         for line in reader.lines() {
             let line = match line {
                 Ok(l) if l.trim().is_empty() => continue,
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to read line from archive");
+                    tracing::warn!(restore_id = %restore_id, error = %e, "Failed to read line from archive");
                     errors += 1;
                     continue;
                 }
             };
+            total_lines += 1;
 
             let event: serde_json::Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to parse event JSON from archive");
+                    tracing::warn!(restore_id = %restore_id, error = %e, "Failed to parse event JSON from archive");
                     errors += 1;
                     continue;
                 }
@@ -1405,6 +1900,17 @@ pub async fn restore_from_archive(
             let ledger = event["ledger"].as_i64().unwrap_or(0);
             let timestamp = event["timestamp"].as_str().unwrap_or_default();
             let event_data = &event["event_data"];
+
+            if uuid::Uuid::parse_str(id).is_err() || contract_id.is_empty() || timestamp.is_empty()
+            {
+                errors += 1;
+                continue;
+            }
+
+            if body.dry_run {
+                inserted += 1;
+                continue;
+            }
 
             let result = if body.upsert {
                 sqlx::query(
@@ -1436,24 +1942,90 @@ pub async fn restore_from_archive(
             .await;
 
             match result {
-                Ok(_) => restored += 1,
+                Ok(done) => {
+                    if done.rows_affected() == 0 {
+                        skipped += 1;
+                    } else if body.upsert {
+                        updated += 1;
+                    } else {
+                        inserted += 1;
+                    }
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to restore event from archive");
+                    tracing::warn!(restore_id = %restore_id, error = %e, "Failed to restore event from archive");
                     errors += 1;
                 }
             }
         }
 
-        crate::metrics::record_archive_restore(restored as u64);
-        Ok(Json(json!({
-            "restored": restored,
-            "errors": errors,
-            "key": body.key,
+        let restored = inserted + updated;
+        let status = if body.dry_run {
+            ArchiveRestoreStatus::DryRun
+        } else if errors > 0 {
+            ArchiveRestoreStatus::CompletedWithErrors
+        } else {
+            ArchiveRestoreStatus::Completed
+        };
+
+        let report = ArchiveRestoreReport {
+            restore_id: restore_id.clone(),
+            idempotency_key,
+            key: body.key.clone(),
+            upsert: body.upsert,
+            dry_run: body.dry_run,
+            idempotent_replay: false,
+            status,
+            restored,
+            inserted,
+            updated,
+            skipped,
+            errors,
+            total_lines,
+            archive_sha256,
+            started_at,
+            completed_at: Some(chrono::Utc::now()),
+            duration_ms: started_instant.elapsed().as_millis() as u64,
+            tenant_id: body.tenant_id,
+            failure_reason: None,
+        };
+
+        tracker.complete(report.clone());
+        metrics::counter!(
+            "soroban_pulse_archive_restore_runs_total",
+            1,
+            "status" => status.as_str()
+        );
+        metrics::counter!(
+            "soroban_pulse_archive_restore_events_total",
+            restored as u64,
+            "outcome" => "restored"
+        );
+        metrics::counter!(
+            "soroban_pulse_archive_restore_events_total",
+            skipped as u64,
+            "outcome" => "skipped"
+        );
+        metrics::counter!(
+            "soroban_pulse_archive_restore_events_total",
+            errors as u64,
+            "outcome" => "error"
+        );
+
+        Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| {
+            json!({
+                "restore_id": restore_id,
+                "restored": restored,
+                "inserted": inserted,
+                "updated": updated,
+                "skipped": skipped,
+                "errors": errors,
+                "key": body.key,
+            })
         })))
     }
     #[cfg(not(feature = "archive"))]
     {
-        let _ = (state, body);
+        let _ = (state, body, idempotency_key);
         Err(AppError::Internal("archive feature not enabled".to_string()))
     }
 }
@@ -2455,4 +3027,140 @@ pub async fn get_feature_flag_status(
             "region": context.region,
         }
     })))
+}
+
+#[cfg(test)]
+mod archive_restore_tests {
+    use super::*;
+
+    #[test]
+    fn validate_archive_key_rejects_traversal_and_prefix_escape() {
+        assert!(validate_archive_key("", "archives").is_err());
+        assert!(validate_archive_key("../secret.ndjson.gz", "archives").is_err());
+        assert!(validate_archive_key("archives/../other/file.gz", "archives").is_err());
+        assert!(validate_archive_key("/archives/2026/01/01/events.ndjson.gz", "archives").is_err());
+        assert!(validate_archive_key("other/2026/01/01/events.ndjson.gz", "archives").is_err());
+        assert!(validate_archive_key("archives/2026/01/01/events.ndjson.gz", "archives").is_ok());
+        assert!(validate_archive_key("2026/01/01/events.ndjson.gz", "").is_ok());
+    }
+
+    #[test]
+    fn resolve_idempotency_key_validates_and_derives_deterministically() {
+        assert!(resolve_archive_idempotency_key(Some(""), None, "k", false, false).is_err());
+        assert!(
+            resolve_archive_idempotency_key(Some("bad key/!"), None, "k", false, false).is_err()
+        );
+        let explicit =
+            resolve_archive_idempotency_key(Some("req-123_abc:1"), None, "k", false, false)
+                .unwrap();
+        assert_eq!(explicit, "req-123_abc:1");
+
+        let auto1 = resolve_archive_idempotency_key(None, Some("t1"), "a/b.gz", false, false)
+            .unwrap();
+        let auto2 = resolve_archive_idempotency_key(None, Some("t1"), "a/b.gz", false, false)
+            .unwrap();
+        let auto_upsert =
+            resolve_archive_idempotency_key(None, Some("t1"), "a/b.gz", true, false).unwrap();
+        let auto_other_tenant =
+            resolve_archive_idempotency_key(None, Some("t2"), "a/b.gz", false, false).unwrap();
+        assert_eq!(auto1, auto2);
+        assert_ne!(auto1, auto_upsert);
+        assert_ne!(auto1, auto_other_tenant);
+    }
+
+    #[test]
+    fn tracker_enforces_idempotency_concurrency_and_tenant_isolation() {
+        let tracker = ArchiveRestoreTracker::new(3);
+
+        // First call proceeds.
+        let id = match tracker.begin_or_replay(
+            "idem-1",
+            "archives/2026/01/01/events.ndjson.gz",
+            false,
+            false,
+            Some("tenant-a".to_string()),
+        ) {
+            RestoreBeginOutcome::Proceed(id) => id,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+
+        // Concurrent duplicate while in progress is rejected.
+        match tracker.begin_or_replay(
+            "idem-1",
+            "archives/2026/01/01/events.ndjson.gz",
+            false,
+            false,
+            Some("tenant-a".to_string()),
+        ) {
+            RestoreBeginOutcome::InProgress(active) => assert_eq!(active, id),
+            other => panic!("expected InProgress, got {other:?}"),
+        }
+
+        // Complete the restore.
+        tracker.complete(ArchiveRestoreReport {
+            restore_id: id.clone(),
+            idempotency_key: "idem-1".to_string(),
+            key: "archives/2026/01/01/events.ndjson.gz".to_string(),
+            upsert: false,
+            dry_run: false,
+            idempotent_replay: false,
+            status: ArchiveRestoreStatus::Completed,
+            restored: 42,
+            inserted: 42,
+            updated: 0,
+            skipped: 3,
+            errors: 0,
+            total_lines: 45,
+            archive_sha256: "deadbeef".to_string(),
+            started_at: chrono::Utc::now(),
+            completed_at: Some(chrono::Utc::now()),
+            duration_ms: 15,
+            tenant_id: Some("tenant-a".to_string()),
+            failure_reason: None,
+        });
+
+        // Subsequent call replays the completed report without re-running.
+        match tracker.begin_or_replay(
+            "idem-1",
+            "archives/2026/01/01/events.ndjson.gz",
+            false,
+            false,
+            Some("tenant-a".to_string()),
+        ) {
+            RestoreBeginOutcome::Replay(report) => {
+                assert!(report.idempotent_replay);
+                assert_eq!(report.restored, 42);
+                assert_eq!(report.skipped, 3);
+                assert_eq!(report.restore_id, id);
+            }
+            other => panic!("expected Replay, got {other:?}"),
+        }
+
+        // Tenant isolation: tenant-b cannot view tenant-a's report.
+        assert!(tracker.get_report(&id, Some("tenant-b")).is_none());
+        assert!(tracker.get_report(&id, Some("tenant-a")).is_some());
+        assert!(tracker.list_reports(10, Some("tenant-b")).is_empty());
+        assert_eq!(tracker.list_reports(10, Some("tenant-a")).len(), 1);
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_when_bounded_history_exceeded() {
+        let tracker = ArchiveRestoreTracker::new(2);
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let RestoreBeginOutcome::Proceed(id) = tracker.begin_or_replay(
+                &format!("k-{i}"),
+                &format!("archives/file-{i}.gz"),
+                false,
+                false,
+                None,
+            ) else {
+                panic!("expected Proceed");
+            };
+            ids.push(id);
+        }
+        assert!(tracker.get_report(&ids[0], None).is_none());
+        assert!(tracker.get_report(&ids[1], None).is_some());
+        assert!(tracker.get_report(&ids[2], None).is_some());
+    }
 }

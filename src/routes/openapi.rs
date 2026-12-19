@@ -100,6 +100,8 @@ Set `RATE_LIMIT_PER_MINUTE=0` to disable rate limiting entirely.
         handlers::list_archive,
         handlers::query_archive,
         handlers::restore_from_archive,
+        handlers::list_archive_restores,
+        handlers::get_archive_restore_report,
         handlers::batch_query_events,
         handlers::fulltext_search,
         handlers::events_aggregations,
@@ -170,6 +172,8 @@ Set `RATE_LIMIT_PER_MINUTE=0` to disable rate limiting entirely.
         crate::api_keys::CreateApiKeyRequest,
         crate::api_keys::CreatedApiKey,
         crate::api_keys::ApiKeyInfo,
+        handlers::ArchiveRestoreReport,
+        handlers::ArchiveRestoreStatus,
     )),
     tags(
         (name = "events", description = "Event indexing endpoints"),

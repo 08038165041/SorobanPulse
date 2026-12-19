@@ -33,6 +33,7 @@ pub enum NotificationChannel {
     Webhook,
     EventBridge,
     Sqs,
+    Kafka,
 }
 
 /// Retry policy with unified exponential backoff

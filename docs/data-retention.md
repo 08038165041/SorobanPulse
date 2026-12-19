@@ -365,3 +365,17 @@ Possible causes:
 - Pruning job is crashing (check logs).
 - VACUUM is not keeping up with the deletions (see [pool-optimization.md](pool-optimization.md)).
 - Non-events tables (webhooks, subscriptions, delivery_logs) are accumulating data.
+
+## Idempotent and Reportable Archive Restore
+
+`POST /v1/archive/restore` validates archive keys against path traversal and the configured `ARCHIVE_S3_PREFIX`, enforces idempotency via an optional `idempotency_key` (or deterministic hash of `(tenant_id, key, upsert, dry_run)`), and returns a structured `ArchiveRestoreReport` preserving `restored`, `errors`, and `key` alongside `restore_id`, `idempotent_replay`, `status`, `inserted`, `updated`, `skipped`, `total_lines`, `archive_sha256`, and `duration_ms`.
+
+### Reporting Endpoints
+
+- `GET /v1/archive/restores?limit=50&tenant_id=<optional>` — Lists recent archive restore reports (bounded by `ARCHIVE_RESTORE_HISTORY_LIMIT`, default `500`).
+- `GET /v1/archive/restores/{restore_id}?tenant_id=<optional>` — Retrieves a single restore report with tenant isolation.
+
+### Metrics
+
+- `soroban_pulse_archive_restore_runs_total{status="completed|completed_with_errors|dry_run|failed|idempotent_replay"}`
+- `soroban_pulse_archive_restore_events_total{outcome="restored|skipped|error"}`
