@@ -285,15 +285,20 @@ See `examples/streaming_client.rs` for complete working examples in Rust.
 
 Additional examples available for JavaScript, Python, and Go in the `examples/` directory.
 
-## Streaming Parquet Exports
+## Configurable Event Field Projection
 
-When built with `--features parquet`, `GET /v1/events/export?format=parquet` and `GET /v1/export/parquet` stream Parquet row groups incrementally with bounded memory instead of buffering the entire export in RAM.
+Streaming endpoints (`/v1/events/stream`, `/v1/events/contract/{contract_id}/stream`,
+`/v1/events/stream/multi`, and `/v1/events/ws`) accept an optional `fields` query parameter
+containing a comma-separated list of allowlisted event fields (for example:
+`?fields=id,contract_id,ledger,event_data`).
 
-### Configuration
-
-| Environment Variable | Default | Bounds | Description |
-|---|---|---|---|
-| `PARQUET_STREAMING_ROW_GROUP_SIZE` | `4096` | `1..=100000` | Rows accumulated per flushed Parquet row group |
-| `PARQUET_STREAMING_CHANNEL_CAPACITY` | `16` | `1..=256` | Bounded async chunk channel capacity between DB cursor and HTTP response |
-
-Response headers include `Content-Type: application/vnd.apache.parquet`, `X-Export-Streaming: true`, `X-Total-Count`, and `X-Parquet-Row-Group-Size`. Client disconnects cancel the background producer and release the database cursor immediately.
+- **Server defaults**: Configure `STREAM_DEFAULT_FIELDS` (comma-separated) to apply a default
+  projection whenever clients omit `fields`. When unset, the full event payload is emitted.
+- **Projection cap**: Configure `STREAM_MAX_PROJECTION_FIELDS` (1–16, default `16`) to cap the
+  number of fields a client may request in a single stream.
+- **Validation & isolation**: Unknown fields, empty segments, oversized query strings, and
+  internal/tenant fields (`tenant_id`, `_`-prefixed fields) are rejected with `400 Bad Request`
+  without echoing untrusted input.
+- **Warehouse exports**: `WarehouseExportConfig.projection_fields` supports the same opt-in
+  field projection before loading batches into BigQuery or Snowflake while always excluding
+  internal and tenant metadata.

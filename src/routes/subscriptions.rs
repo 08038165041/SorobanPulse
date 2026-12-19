@@ -41,4 +41,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/subscriptions/{id}/integrations/pagerduty/incidents", axum::routing::get(crate::integration_handlers::list_pagerduty_incidents))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/acknowledge", axum::routing::post(crate::integration_handlers::acknowledge_pagerduty_incident))
         .route("/subscriptions/{id}/integrations/pagerduty/incidents/resolve", axum::routing::post(crate::integration_handlers::resolve_pagerduty_incident))
+        // Issue #1785: SQS dead-letter replay visibility and operator controls
+        .route("/subscriptions/{id}/integrations/sqs/dlq", axum::routing::get(crate::integration_handlers::list_sqs_dlq_deliveries))
+        .route("/subscriptions/{id}/integrations/sqs/dlq/replay", axum::routing::post(crate::integration_handlers::replay_sqs_dlq_deliveries))
+        .route("/subscriptions/{id}/integrations/sqs/dlq/discard", axum::routing::post(crate::integration_handlers::discard_sqs_dlq_deliveries))
+        // Issue #1786: Documented EventBridge event-envelope examples
+        .route("/integrations/eventbridge/envelope-examples", axum::routing::get(crate::integration_handlers::get_eventbridge_envelope_examples))
 }
