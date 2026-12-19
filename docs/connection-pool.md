@@ -260,6 +260,18 @@ let prev_config = tuner_state.rollback()?;
 println!("Rolled back to version: {}", prev_config.config_version);
 ```
 
+## Explainable and Reproducible Adaptive Tuning
+
+Every [`TuningSnapshot`] returned by `GET /v1/admin/pool-config/adaptive` includes a structured `explanation` (`TuningExplanation`) containing:
+
+- `action`: `warming_up`, `disabled`, `hold`, `scale_up`, or `scale_down`
+- `reason`: human-readable rationale describing the observed window fractions, thresholds, and bound clamping
+- `window_samples` / `window_capacity`, `fraction_above_high_water`, `fraction_below_low_water`, and configured thresholds
+- `clamped_by_bound`: whether `min_connections_floor` or `max_connections_ceiling` capped the recommendation
+- `inputs_digest`: deterministic SHA-256 hex digest of canonical inputs, config bounds, and decision
+
+Operators can deterministically reproduce any tuning decision offline using `AdaptiveTunerEngine::replay(samples, &config, current_min, current_max, start_timestamp_secs)`. Runtime config updates submitted to `PUT /v1/admin/pool-config/adaptive/config` are validated via `AdaptivePoolConfig::validate()` and rejected with `400 Bad Request` on invalid bounds or malformed `config_variant`.
+
 ## Performance Benchmarks
 
 ### Throughput

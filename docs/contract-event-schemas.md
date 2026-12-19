@@ -221,3 +221,58 @@ The event schema is tied to the Soroban protocol version. Breaking changes are a
 `next_cursor`) and `limit`. Amounts are decimal strings. Unknown events are not
 decoded and remain unchanged in `events`. `POST /v1/admin/token-transfers/backfill`
 decodes already-indexed events.
+
+## Human-Readable Composite ScVal Rendering (#1772)
+
+`POST /v1/contracts/{contract_id}/scval/render` renders untrusted Soroban `ScVal`
+composite values (base64 XDR or stellar-xdr JSON) into predictable, bounded
+human-readable JSON and concise single-line display strings:
+
+- **Supported composites**: nested `Vec`, `Map` (preserving composite keys without
+  collisions), `Tuple`, `Option`, `ContractInstance` (WASM hash or `stellar_asset`
+  with storage summary), `Error`, `LedgerKeyNonce`, `LedgerKeyContractInstance`,
+  exact base-10 `U256`/`I256` decimals, ISO-8601 `Timepoint`, `Duration`, and
+  spec-aware `UdtStruct`, `UdtUnion`, `UdtEnum`, and `UdtErrorEnum` annotations.
+- **Safety bounds**: `max_depth` (default `16`, hard cap `64`), `max_elements`
+  (default `256`, hard cap `1024`), and `max_bytes_preview` (default `64`, hard
+  cap `4096`). Exceeded bounds emit explicit `"kind": "truncated"` descriptors
+  instead of panicking or overflowing the stack.
+- **Unknown data**: unrecognized payloads emit `"kind": "unknown"` with
+  `display: "<unknown scval>"` and never echo raw untrusted input.
+
+## Contract Metadata Revisions & Optimistic Concurrency (#1781)
+
+Contract metadata records (`GET /v1/contracts/{contract_id}/metadata`,
+`POST /v1/admin/contracts/{contract_id}/metadata`) track a monotonically
+increasing `revision` (starting at `1`) and return a strong `ETag` header
+formatted as `"<contract_id>:<revision>"`:
+
+- Supply `expected_revision` in the JSON body or an `If-Match` header on updates.
+  - `expected_revision: 0` enforces create-only semantics.
+  - `expected_revision: N` (`N >= 1`) succeeds only when the stored revision is `N`.
+- Concurrent updates against a stale revision fail predictably with `409 Conflict`.
+- Historical snapshots are persisted in `contract_metadata_revisions` and
+  exposed via `GET /v1/contracts/{contract_id}/metadata/revisions`.
+
+## Network-Aware Contract Identity (#1782)
+
+Contract endpoints and client models (`ContractSummary`, `ContractDetailSummary`,
+`ContractSearchResult`, `ContractExistsResponse`, `ContractMetadata`, and
+`GET /v1/contracts/{contract_id}/spec`) surface a normalized `network` and
+canonical `contract_identity`:
+
+```json
+{
+  "contract_id": "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA",
+  "network": "mainnet",
+  "qualified_id": "mainnet:CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"
+}
+```
+
+- Network aliases (`public`/`pubnet` -> `mainnet`, `test` -> `testnet`,
+  `future` -> `futurenet`, `local` -> `standalone`) are normalized; unknown
+  environments fall back explicitly to `"unknown"`.
+- Cross-network cache keys are scoped by `qualified_id` (`<network>:<contract_id>`)
+  so contracts sharing a strkey across networks never collide.
+- TypeScript, Python, Go, and JavaScript SDK models include `ContractIdentity`
+  and optional `network` / `contract_identity` fields for full backward compatibility.

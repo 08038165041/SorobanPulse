@@ -324,6 +324,9 @@ pub struct MultiStreamParams {
     pub contract_ids: Option<String>,
     /// Filter by event type: contract, diagnostic, system
     pub event_type: Option<EventType>,
+    /// Comma-separated list of event fields to include in each streamed event (Issue #1767).
+    #[serde(default)]
+    pub fields: Option<String>,
 }
 
 /// Standard error response body returned by all error responses.
@@ -648,6 +651,14 @@ pub struct ContractSummary {
     /// Name from the contract labels registry, if registered (Issue #1255).
     #[sqlx(default)]
     pub label: Option<String>,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 /// Detailed per-contract summary returned by GET /v1/contracts/:contract_id/summary.
@@ -662,6 +673,12 @@ pub struct ContractDetailSummary {
     pub event_type_breakdown: EventTypeBreakdown,
     /// Whether the data was served from the materialized view (true) or a live query (false).
     pub from_cache: bool,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 #[derive(Debug, Serialize, Clone, utoipa::ToSchema)]
@@ -683,6 +700,14 @@ pub struct ContractSearchResult {
     pub contract_id: String,
     pub event_count: i64,
     pub last_event_at: Option<DateTime<Utc>>,
+    /// Normalized Stellar network identifier for this contract (Issue #1782).
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Network-aware canonical contract identity (Issue #1782).
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_identity: Option<crate::contract_specs::ContractIdentity>,
 }
 
 /// Query parameters for GET /v1/contracts/search
@@ -691,6 +716,9 @@ pub struct ContractSearchParams {
     /// Prefix to search for (minimum 4 characters).
     pub q: Option<String>,
     pub limit: Option<i64>,
+    /// Opaque keyset cursor returned by a previous page for stable pagination (Issue #1779).
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Aggregate statistics for indexed events.

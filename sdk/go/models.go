@@ -1,17 +1,41 @@
 package soroban_pulse
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+// ContractIdentity represents a canonical network-aware contract identity (Issue #1782).
+type ContractIdentity struct {
+	ContractID            string `json:"contract_id"`
+	Network               string `json:"network"`
+	QualifiedID           string `json:"qualified_id"`
+	NetworkPassphraseHash string `json:"network_passphrase_hash,omitempty"`
+}
+
+// NewContractIdentity constructs a canonical network-aware ContractIdentity.
+func NewContractIdentity(network, contractID string) ContractIdentity {
+	normNet := strings.ToLower(strings.TrimSpace(network))
+	normID := strings.ToUpper(strings.TrimSpace(contractID))
+	return ContractIdentity{
+		ContractID:  normID,
+		Network:     normNet,
+		QualifiedID: normNet + ":" + normID,
+	}
+}
 
 // Event represents a Soroban contract event
 type Event struct {
-	ID              string                 `json:"id"`
-	ContractID      string                 `json:"contract_id"`
-	EventType       string                 `json:"event_type"`
-	TxHash          string                 `json:"tx_hash"`
-	Ledger          int64                  `json:"ledger"`
-	Timestamp       time.Time              `json:"timestamp"`
-	EventData       map[string]interface{} `json:"event_data"`
-	CreatedAt       time.Time              `json:"created_at"`
+	ID               string                 `json:"id"`
+	ContractID       string                 `json:"contract_id"`
+	Network          string                 `json:"network,omitempty"`
+	ContractIdentity *ContractIdentity      `json:"contract_identity,omitempty"`
+	EventType        string                 `json:"event_type"`
+	TxHash           string                 `json:"tx_hash"`
+	Ledger           int64                  `json:"ledger"`
+	Timestamp        time.Time              `json:"timestamp"`
+	EventData        map[string]interface{} `json:"event_data"`
+	CreatedAt        time.Time              `json:"created_at"`
 }
 
 // EventsResponse represents the API response for event list queries
@@ -32,11 +56,13 @@ type HealthResponse struct {
 
 // ContractSummary represents a summary of contract activity
 type ContractSummary struct {
-	ContractID    string    `json:"contract_id"`
-	EventCount    int64     `json:"event_count"`
-	FirstEventAt  time.Time `json:"first_event_at"`
-	LastEventAt   time.Time `json:"last_event_at"`
-	LastUpdatedAt time.Time `json:"last_updated_at"`
+	ContractID       string            `json:"contract_id"`
+	Network          string            `json:"network,omitempty"`
+	ContractIdentity *ContractIdentity `json:"contract_identity,omitempty"`
+	EventCount       int64             `json:"event_count"`
+	FirstEventAt     time.Time         `json:"first_event_at"`
+	LastEventAt      time.Time         `json:"last_event_at"`
+	LastUpdatedAt    time.Time         `json:"last_updated_at"`
 }
 
 // GetEventsOptions holds options for getting events

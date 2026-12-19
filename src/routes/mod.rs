@@ -135,6 +135,8 @@ pub struct AppState {
     pub role: crate::config::Role,
     /// Issue #959: Serialization cache for hot events (5-second TTL, versioned invalidation).
     pub serialization_cache: std::sync::Arc<crate::serialization_cache::SerializedEventCache>,
+    /// Issue #1753: Versioned runtime operational configuration reload manager.
+    pub config_reload: Arc<crate::config::ConfigReloadManager>,
 }
 
 mod admin;
@@ -338,6 +340,12 @@ pub fn create_router_with_tx_and_tenant_map(
         )
     );
 
+    let config_reload = Arc::new(crate::config::ConfigReloadManager::new(
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
+        config.rate_limit_per_minute,
+        (sse_keepalive_interval_ms / 1000).max(1),
+    ));
+
     let app_state = AppState {
         db: pool.clone(),
         pool,
@@ -370,6 +378,7 @@ pub fn create_router_with_tx_and_tenant_map(
         bulk_export_manager,
         role: config.role.clone(),
         serialization_cache: serialization_cache.clone(),
+        config_reload,
     };
 
     // Spawn cache invalidation task: subscribe to the broadcast channel and
@@ -511,6 +520,10 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/contracts", get(handlers::get_contracts))
         .route("/contracts/search", get(handlers::get_contracts_search))
         .route("/contracts/exists", get(handlers::check_contract_exists))
+        .route(
+            "/contracts/simulation-fixtures",
+            get(handlers::get_contract_simulation_fixtures),
+        )
         .route("/config", get(handlers::get_config))
         .route("/rate-limit/status", get(handlers::get_rate_limit_status))
         .route("/admin/config/reload", axum::routing::post(handlers::reload_config))
@@ -521,6 +534,8 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/cross-chain/trace/{tx_hash}", get(handlers::get_cross_chain_trace))
         .route("/cross-chain/causality", get(handlers::analyze_causality))
         .route("/contracts/{contract_id}/metadata", get(handlers::get_contract_metadata))
+        .route("/contracts/{contract_id}/metadata/revisions", get(handlers::get_contract_metadata_revisions))
+        .route("/contracts/{contract_id}/scval/render", post(handlers::render_contract_scval))
         .route("/contracts/{contract_id}/summary", get(handlers::get_contract_summary))
         .route("/contracts/{contract_id}/event-counts", get(handlers::get_contract_event_counts))
         .route("/admin/replay", axum::routing::post(handlers::replay_events))
@@ -613,6 +628,8 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/accounts/{address}/events", axum::routing::get(crate::account_events::get_account_events))
         .route("/events/sep41", axum::routing::get(crate::sep41::get_sep41_events))
         .route("/contracts/{contract_id}/versions", axum::routing::get(crate::contract_versions::get_contract_versions))
+        // Issue #1768: contract upgrade history with ledger-bounded spec diffs
+        .route("/contracts/{contract_id}/upgrades", axum::routing::get(handlers::get_contract_upgrade_history))
         // Issue #1255: deployment record (deployer, WASM hash, label)
         .route("/contracts/{contract_id}", axum::routing::get(crate::contract_tracker::get_contract))
         // Issue #1253: contract spec auto-fetched from on-chain WASM
@@ -1461,6 +1478,12 @@ pub fn create_minimal_router(
         )
     );
 
+    let config_reload = Arc::new(crate::config::ConfigReloadManager::new(
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
+        config.rate_limit_per_minute,
+        (config.sse_keepalive_interval_ms / 1000).max(1),
+    ));
+
     let app_state = AppState {
         pool: pool.clone(),
         read_pool,
@@ -1493,6 +1516,7 @@ pub fn create_minimal_router(
         bulk_export_manager: crate::bulk_export::BulkExportManager::new(),
         role: config.role.clone(),
         serialization_cache,
+        config_reload,
     };
 
     Router::new()

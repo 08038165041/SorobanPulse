@@ -315,6 +315,16 @@ pub enum SubscriptionError {
     LimitExceeded,
 }
 
+/// Errors originating from real-time event streaming (SSE / WebSocket).
+#[derive(Debug, Error)]
+pub enum StreamError {
+    #[error("too many SSE connections")]
+    GlobalLimitExceeded,
+
+    #[error("too many SSE connections from this IP (limit: {limit})")]
+    IpLimitExceeded { limit: usize },
+}
+
 /// Authentication and authorisation errors.
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -415,6 +425,10 @@ pub enum AppError {
     #[error("Subscription error: {0}")]
     Subscription(SubscriptionError),
 
+    // --- stream domain ----------------------------------------------------
+    #[error("Stream error: {0}")]
+    Stream(StreamError),
+
     // --- auth domain ------------------------------------------------------
     #[error("Authentication error: {0}")]
     Auth(AuthError),
@@ -431,6 +445,9 @@ pub enum AppError {
 
     #[error("Forbidden: {0}")]
     Forbidden(String),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
 
     #[error("Callback URL not allowed: {0}")]
     CallbackUrlNotAllowed(String),
@@ -496,6 +513,12 @@ impl From<WebhookError> for AppError {
 impl From<SubscriptionError> for AppError {
     fn from(e: SubscriptionError) -> Self {
         AppError::Subscription(e)
+    }
+}
+
+impl From<StreamError> for AppError {
+    fn from(e: StreamError) -> Self {
+        AppError::Stream(e)
     }
 }
 
@@ -603,6 +626,21 @@ impl AppError {
         AppError::Forbidden(msg.into())
     }
 
+    /// Create a conflict error (HTTP 409) with a message.
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        AppError::Conflict(msg.into())
+    }
+
+    /// Create an error indicating the global SSE connection limit was reached.
+    pub fn sse_limit_exceeded() -> Self {
+        AppError::Stream(StreamError::GlobalLimitExceeded)
+    }
+
+    /// Create an error indicating the per-IP SSE connection limit was reached.
+    pub fn sse_ip_limit_exceeded(limit: usize) -> Self {
+        AppError::Stream(StreamError::IpLimitExceeded { limit })
+    }
+
     /// Create an error indicating a callback URL was rejected by the allowlist.
     pub fn callback_url_not_allowed(msg: impl Into<String>) -> Self {
         AppError::CallbackUrlNotAllowed(msg.into())
@@ -634,6 +672,15 @@ impl AppError {
             }
 
             AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
+
+            AppError::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+
+            AppError::Stream(StreamError::GlobalLimitExceeded) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "SSE_LIMIT_EXCEEDED")
+            }
+            AppError::Stream(StreamError::IpLimitExceeded { .. }) => {
+                (StatusCode::TOO_MANY_REQUESTS, "SSE_IP_LIMIT_EXCEEDED")
+            }
 
             AppError::CallbackUrlNotAllowed(_) => {
                 (StatusCode::BAD_REQUEST, "CALLBACK_URL_NOT_ALLOWED")
@@ -732,6 +779,14 @@ impl AppError {
             AppError::Validation(msg) => (msg.clone(), None),
             AppError::ValidationWithDetails(msg, errors) => (msg.clone(), Some(errors.clone())),
             AppError::Forbidden(msg) => (msg.clone(), None),
+            AppError::Conflict(msg) => (msg.clone(), None),
+            AppError::Stream(StreamError::GlobalLimitExceeded) => {
+                ("too many SSE connections".to_string(), None)
+            }
+            AppError::Stream(StreamError::IpLimitExceeded { limit }) => (
+                format!("too many SSE connections from this IP (limit: {limit})"),
+                None,
+            ),
             AppError::CallbackUrlNotAllowed(msg) => (msg.clone(), None),
             AppError::Auth(AuthError::Forbidden(msg)) => (msg.clone(), None),
             AppError::DatabaseDomain(DatabaseError::NotFound(msg)) => (msg.clone(), None),
@@ -1294,5 +1349,51 @@ mod tests {
             problem.detail.as_deref(),
             Some("event deduplication persistence failed")
         );
+    }
+
+    // Issue #1759: typed event streaming and conflict API errors.
+
+    #[test]
+    fn stream_global_limit_exceeded_maps_to_503() {
+        let e = AppError::sse_limit_exceeded();
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::SERVICE_UNAVAILABLE, "SSE_LIMIT_EXCEEDED")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.status, 503);
+        assert_eq!(
+            problem.type_uri,
+            "https://sorobanpulse.dev/errors/sse_limit_exceeded"
+        );
+        assert_eq!(problem.detail.as_deref(), Some("too many SSE connections"));
+    }
+
+    #[test]
+    fn stream_ip_limit_exceeded_maps_to_429() {
+        let e = AppError::sse_ip_limit_exceeded(5);
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::TOO_MANY_REQUESTS, "SSE_IP_LIMIT_EXCEEDED")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.status, 429);
+        assert_eq!(
+            problem.type_uri,
+            "https://sorobanpulse.dev/errors/sse_ip_limit_exceeded"
+        );
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("too many SSE connections from this IP (limit: 5)")
+        );
+    }
+
+    #[test]
+    fn conflict_error_maps_to_409() {
+        let e = AppError::conflict("config version mismatch");
+        assert_eq!(e.status_and_code(), (StatusCode::CONFLICT, "CONFLICT"));
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.status, 409);
+        assert_eq!(problem.detail.as_deref(), Some("config version mismatch"));
     }
 }

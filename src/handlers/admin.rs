@@ -1036,26 +1036,128 @@ pub async fn list_feature_flags(State(state): State<AppState>) -> Result<Json<Va
     Ok(Json(json!({ "flags": flags, "count": count })))
 }
 
-/// Return the feature flag audit trail (most recent 100 entries).
+/// Query parameters for the feature-flag audit trail endpoint (Issue #1760).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct FeatureFlagAuditQueryParams {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Return the feature flag audit trail with bounded retention and keyset pagination.
 #[utoipa::path(
     get,
     path = "/v1/admin/feature-flags/audit",
     tag = "admin",
+    params(
+        ("from"   = Option<String>, Query, description = "ISO-8601 start datetime (bounded by retention window)"),
+        ("to"     = Option<String>, Query, description = "ISO-8601 end datetime (inclusive)"),
+        ("limit"  = Option<i64>,    Query, description = "Max entries to return (default 100)"),
+        ("cursor" = Option<String>, Query, description = "Opaque keyset cursor from next_cursor"),
+    ),
     responses(
         (status = 200, description = "Audit trail"),
+        (status = 400, description = "Invalid query parameters", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
-pub async fn get_feature_flag_audit(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    let rows: Vec<(uuid::Uuid, String, String, Option<String>, String, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as(
-            "SELECT a.id, f.name, a.action, a.reason, a.triggered_by, a.created_at
-             FROM feature_flag_audit a
-             JOIN feature_flags f ON f.id = a.flag_id
-             ORDER BY a.created_at DESC LIMIT 100",
-        )
-        .fetch_all(&state.pool)
-        .await?;
+pub async fn get_feature_flag_audit(
+    State(state): State<AppState>,
+    Query(params): Query<FeatureFlagAuditQueryParams>,
+) -> Result<Json<Value>, AppError> {
+    let cursor_key: Option<(DateTime<Utc>, Uuid)> = params
+        .cursor
+        .as_deref()
+        .map(decode_created_at_cursor)
+        .transpose()?;
+
+    let from_dt: Option<DateTime<Utc>> = params
+        .from
+        .as_deref()
+        .map(|s| {
+            s.parse::<DateTime<Utc>>()
+                .map_err(|_| AppError::Validation(format!("invalid 'from' datetime: {s}")))
+        })
+        .transpose()?;
+
+    let to_dt: Option<DateTime<Utc>> = params
+        .to
+        .as_deref()
+        .map(|s| {
+            s.parse::<DateTime<Utc>>()
+                .map_err(|_| AppError::Validation(format!("invalid 'to' datetime: {s}")))
+        })
+        .transpose()?;
+
+    let bounds_cfg = crate::audit_logging::AuditQueryBoundsConfig::from_config(&state.config);
+    let bounds = crate::audit_logging::resolve_audit_query_bounds(
+        Utc::now(),
+        from_dt,
+        to_dt,
+        params.limit,
+        None,
+        cursor_key.is_some(),
+        &bounds_cfg,
+    )?;
+
+    let mut conditions: Vec<String> = vec!["a.created_at >= $1".to_string()];
+    let mut idx: i32 = 2;
+    if bounds.to.is_some() {
+        conditions.push(format!("a.created_at <= ${idx}"));
+        idx += 1;
+    }
+    if cursor_key.is_some() {
+        conditions.push(format!("(a.created_at, a.id) < (${idx}, ${})", idx + 1));
+        idx += 2;
+    }
+
+    let sql = format!(
+        "SELECT a.id, f.name, a.action, a.reason, a.triggered_by, a.created_at \
+         FROM feature_flag_audit a \
+         JOIN feature_flags f ON f.id = a.flag_id \
+         WHERE {} \
+         ORDER BY a.created_at DESC, a.id DESC \
+         LIMIT ${idx}",
+        conditions.join(" AND ")
+    );
+
+    let mut q = sqlx::query_as::<
+        _,
+        (
+            uuid::Uuid,
+            String,
+            String,
+            Option<String>,
+            String,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(&sql)
+    .bind(bounds.effective_from);
+    if let Some(t) = bounds.to {
+        q = q.bind(t);
+    }
+    if let Some((created_at, id)) = cursor_key {
+        q = q.bind(created_at).bind(id);
+    }
+    q = q.bind(bounds.limit + 1);
+
+    let mut rows = q.fetch_all(&state.pool).await?;
+    let has_more = rows.len() as i64 > bounds.limit;
+    if has_more {
+        rows.truncate(bounds.limit as usize);
+    }
+
+    let next_cursor = if has_more {
+        rows.last()
+            .map(|(id, _, _, _, _, created_at)| encode_created_at_cursor(*created_at, *id))
+    } else {
+        None
+    };
 
     let entries: Vec<Value> = rows
         .into_iter()
@@ -1072,7 +1174,16 @@ pub async fn get_feature_flag_audit(State(state): State<AppState>) -> Result<Jso
         .collect();
 
     let count = entries.len();
-    Ok(Json(json!({ "entries": entries, "count": count })))
+    Ok(Json(json!({
+        "entries":           entries,
+        "count":             count,
+        "limit":             bounds.limit,
+        "has_more":          has_more,
+        "next_cursor":       next_cursor,
+        "retention_days":    bounds.retention_days,
+        "retention_cutoff":  bounds.retention_cutoff,
+        "retention_clamped": bounds.retention_clamped,
+    })))
 }
 
 /// Trigger a background migration that gzip-compresses all uncompressed events.
@@ -1368,14 +1479,19 @@ pub async fn restore_from_archive(
 pub async fn get_config(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let snap = state.config_reload.snapshot();
     Json(models::ConfigResponse {
-        log_level: std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
-        rate_limit_per_minute: state.config.rate_limit_per_minute,
-        sse_keepalive_secs: state.sse_keepalive_interval_ms / 1000,
+        config_version: snap.version,
+        last_reloaded_at: snap.last_reloaded_at,
+        log_level: snap.log_level,
+        rate_limit_per_minute: snap.rate_limit_per_minute,
+        sse_keepalive_secs: snap.sse_keepalive_secs,
         health_check_timeout_ms: state.health_check_timeout_ms,
         db_max_connections: state.config.db_max_connections,
         indexer_lag_warn_threshold: state.config.indexer_lag_warn_threshold,
-        slow_query_threshold_ms: state.config.slow_query_threshold_ms,
+        slow_query_threshold_ms: snap
+            .slow_query_threshold_ms
+            .unwrap_or(state.config.slow_query_threshold_ms),
         features: state.config.features.clone(),
     })
 }
@@ -1384,11 +1500,10 @@ pub async fn get_config(
 ///
 /// `POST /v1/admin/config/reload`
 ///
-/// Reloads supported configuration options at runtime:
-/// - Log level (RUST_LOG)
-/// - Rate limits
-/// - SSE keepalive interval
-/// - TTL settings
+/// Validates all requested updates atomically against the current operational
+/// configuration version before applying any changes. Rejected updates leave
+/// the active configuration and version untouched and are returned in
+/// `rejected_updates`. Secret values are never logged or echoed.
 ///
 /// Requires ADMIN_API_KEY.
 #[utoipa::path(
@@ -1398,33 +1513,79 @@ pub async fn get_config(
     request_body = ConfigReloadRequest,
     responses(
         (status = 200, description = "Configuration reloaded successfully", body = ConfigReloadResponse),
-        (status = 400, description = "Invalid configuration"),
+        (status = 400, description = "Configuration reload rejected with rejected_updates", body = ConfigReloadResponse),
         (status = 401, description = "Unauthorized"),
+        (status = 409, description = "Configuration version conflict"),
     )
 )]
 pub async fn reload_config(
     State(state): State<AppState>,
     Json(req): Json<models::ConfigReloadRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    use tracing::info;
-    
-    // Track which settings were updated for audit logging
-    let mut updated_settings = Vec::new();
-    
-    // Validate new config before applying
-    if let Some(ref rate_limit) = req.rate_limit_per_minute {
-        if *rate_limit == 0 {
-            return Err(AppError::Validation(
-                "rate_limit_per_minute must be > 0".to_string(),
-            ));
+) -> Result<(StatusCode, Json<models::ConfigReloadResponse>), AppError> {
+    use tracing::{info, warn};
+
+    let patch = crate::config::OperationalConfigPatch {
+        expected_version: req.expected_version,
+        log_level: req.log_level.clone(),
+        rate_limit_per_minute: req.rate_limit_per_minute,
+        rate_limit_key_per_minute: req.rate_limit_key_per_minute,
+        rate_limit_key_per_hour: req.rate_limit_key_per_hour,
+        rate_limit_key_per_day: req.rate_limit_key_per_day,
+        sse_keepalive_secs: req.sse_keepalive_secs,
+        slow_query_threshold_ms: req.slow_query_threshold_ms,
+        unknown_fields: req.extra.keys().cloned().collect(),
+    };
+
+    let outcome = state.config_reload.apply(&patch).map_err(|err| match err {
+        crate::config::ConfigReloadError::VersionConflict { expected, current } => {
+            AppError::conflict(format!(
+                "configuration version conflict: expected {expected}, current {current}"
+            ))
         }
-        updated_settings.push(format!("rate_limit_per_minute: {}", rate_limit));
+    })?;
+
+    if !outcome.applied {
+        let rejected_names: Vec<&str> = outcome
+            .rejected_updates
+            .iter()
+            .map(|r| r.field.as_str())
+            .collect();
+        crate::audit_logging::log_event(
+            &state.pool,
+            "CONFIG_RELOAD_REJECTED",
+            Some(&format!(
+                "Version {}: rejected fields [{}]",
+                outcome.config_version,
+                rejected_names.join(", ")
+            )),
+        )
+        .await
+        .ok();
+
+        warn!(
+            config_version = outcome.config_version,
+            rejected_fields = ?rejected_names,
+            "operational configuration reload rejected"
+        );
+
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(models::ConfigReloadResponse {
+                success: false,
+                config_version: outcome.config_version,
+                previous_version: outcome.previous_version,
+                reloaded_at: outcome.reloaded_at,
+                message: format!(
+                    "Configuration reload rejected ({} invalid or unsupported update(s)).",
+                    outcome.rejected_updates.len()
+                ),
+                updated_fields: Vec::new(),
+                rejected_updates: outcome.rejected_updates,
+            }),
+        ));
     }
 
-    // Issue #669 / #666: per-key rate limit hot-reload
     if let Some(v) = req.rate_limit_key_per_minute {
-        updated_settings.push(format!("rate_limit_key_per_minute: {}", v));
-        // 0 means "disable" — set the env var so the next config load picks it up
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_MINUTE");
         } else {
@@ -1432,7 +1593,6 @@ pub async fn reload_config(
         }
     }
     if let Some(v) = req.rate_limit_key_per_hour {
-        updated_settings.push(format!("rate_limit_key_per_hour: {}", v));
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_HOUR");
         } else {
@@ -1440,93 +1600,57 @@ pub async fn reload_config(
         }
     }
     if let Some(v) = req.rate_limit_key_per_day {
-        updated_settings.push(format!("rate_limit_key_per_day: {}", v));
         if v == 0 {
             std::env::remove_var("RATE_LIMIT_KEY_PER_DAY");
         } else {
             std::env::set_var("RATE_LIMIT_KEY_PER_DAY", v.to_string());
         }
     }
-    
     if let Some(ref log_level) = req.log_level {
-        // Validate log level is one of: trace, debug, info, warn, error
-        if !matches!(log_level.to_lowercase().as_str(), "trace" | "debug" | "info" | "warn" | "error") {
-            return Err(AppError::Validation(
-                "log_level must be one of: trace, debug, info, warn, error".to_string(),
-            ));
-        }
-        updated_settings.push(format!("log_level: {}", log_level));
-        // Note: Setting RUST_LOG at runtime requires re-initializing the tracing subscriber,
-        // which we don't do in this implementation. In production, you might use
-        // a tracing-reload crate or similar.
-        std::env::set_var("RUST_LOG", log_level);
+        std::env::set_var("RUST_LOG", log_level.trim().to_ascii_lowercase());
     }
-    
-    if let Some(ref sse_keepalive) = req.sse_keepalive_secs {
-        if *sse_keepalive < 1 || *sse_keepalive > 60 {
-            return Err(AppError::Validation(
-                "sse_keepalive_secs must be between 1 and 60".to_string(),
-            ));
-        }
-        updated_settings.push(format!("sse_keepalive_secs: {}", sse_keepalive));
-    }
-    
-    // Audit log the configuration change
-    if !updated_settings.is_empty() {
+
+    if !outcome.updated_fields.is_empty() {
         crate::audit_logging::log_event(
             &state.pool,
             "CONFIG_RELOAD",
-            Some(&format!("Updated: {}", updated_settings.join(", "))),
+            Some(&format!(
+                "Version {} -> {}: Updated {}",
+                outcome.previous_version,
+                outcome.config_version,
+                outcome.updated_fields.join(", ")
+            )),
         )
         .await
         .ok();
-        
+
         info!(
-            updated_fields = ?updated_settings,
+            previous_version = outcome.previous_version,
+            config_version = outcome.config_version,
+            updated_fields = ?outcome.updated_fields,
             "configuration reloaded dynamically"
         );
     }
-    
-    Ok(Json(models::ConfigReloadResponse {
-        success: true,
-        message: format!("Configuration reloaded. Updated {} settings.", updated_settings.len()),
-        updated_fields: updated_settings,
-    }))
+
+    Ok((
+        StatusCode::OK,
+        Json(models::ConfigReloadResponse {
+            success: true,
+            config_version: outcome.config_version,
+            previous_version: outcome.previous_version,
+            reloaded_at: outcome.reloaded_at,
+            message: format!(
+                "Configuration reloaded to version {}. Updated {} settings.",
+                outcome.config_version,
+                outcome.updated_fields.len()
+            ),
+            updated_fields: outcome.updated_fields,
+            rejected_updates: Vec::new(),
+        }),
+    ))
 }
 
-#[derive(serde::Deserialize, utoipa::ToSchema)]
-pub struct ConfigReloadRequest {
-    /// New log level: trace, debug, info, warn, error
-    #[serde(default)]
-    pub log_level: Option<String>,
-    
-    /// New rate limit per minute per IP
-    #[serde(default)]
-    pub rate_limit_per_minute: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per minute (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_minute: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per hour (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_hour: Option<u32>,
-
-    /// Per-API-key rate limit: max requests per day (Issue #669).
-    /// Set to 0 to disable.
-    #[serde(default)]
-    pub rate_limit_key_per_day: Option<u32>,
-    
-    /// New SSE keepalive interval in seconds (1-60)
-    #[serde(default)]
-    pub sse_keepalive_secs: Option<u64>,
-    
-    /// New slow query threshold in milliseconds
-    #[serde(default)]
-    pub slow_query_threshold_ms: Option<u64>,
-}
+pub use crate::models::ConfigReloadRequest;
 
 // ── Issue #618: Anonymization pipeline API handlers ──────────────────────────
 
@@ -1661,11 +1785,13 @@ pub async fn get_audit_logs(
     State(state): State<AppState>,
     Query(params): Query<AuditLogQueryParams>,
 ) -> Result<Json<Value>, AppError> {
-    // Clamp limit
-    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-    let offset = params.offset.unwrap_or(0).max(0);
+    let include_total = params.include_total.unwrap_or(false);
+    let cursor_key: Option<(DateTime<Utc>, Uuid)> = params
+        .cursor
+        .as_deref()
+        .map(decode_created_at_cursor)
+        .transpose()?;
 
-    // Parse optional datetime bounds
     let from_dt: Option<DateTime<Utc>> = params
         .from
         .as_deref()
@@ -1684,17 +1810,22 @@ pub async fn get_audit_logs(
         })
         .transpose()?;
 
-    if let (Some(f), Some(t)) = (from_dt, to_dt) {
-        if f >= t {
-            return Err(AppError::Validation(
-                "'from' must be before 'to'".to_string(),
-            ));
-        }
-    }
+    let bounds_cfg = crate::audit_logging::AuditQueryBoundsConfig::from_config(&state.config);
+    let bounds = crate::audit_logging::resolve_audit_query_bounds(
+        Utc::now(),
+        from_dt,
+        to_dt,
+        params.limit,
+        params.offset,
+        cursor_key.is_some(),
+        &bounds_cfg,
+    )?;
 
-    // Build WHERE conditions with positional bind params
-    let mut conditions: Vec<String> = Vec::new();
-    let mut idx: i32 = 1;
+    let mut conditions: Vec<String> = vec![
+        "(expires_at IS NULL OR expires_at > NOW())".to_string(),
+        "created_at >= $1".to_string(),
+    ];
+    let mut idx: i32 = 2;
 
     if params.event_type.is_some() {
         conditions.push(format!("event_type = ${idx}"));
@@ -1716,34 +1847,35 @@ pub async fn get_audit_logs(
         conditions.push(format!("success = ${idx}"));
         idx += 1;
     }
-    if from_dt.is_some() {
-        conditions.push(format!("created_at >= ${idx}"));
-        idx += 1;
-    }
-    if to_dt.is_some() {
+    if bounds.to.is_some() {
         conditions.push(format!("created_at <= ${idx}"));
         idx += 1;
     }
 
-    let where_clause = if conditions.is_empty() {
-        String::new()
+    let where_clause = format!("WHERE {}", conditions.join(" AND "));
+
+    let total: Option<i64> = if include_total {
+        let count_sql = format!("SELECT COUNT(*) FROM audit_logs {where_clause}");
+        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql).bind(bounds.effective_from);
+        if let Some(ref v) = params.event_type    { count_q = count_q.bind(v); }
+        if let Some(ref v) = params.resource_type { count_q = count_q.bind(v); }
+        if let Some(ref v) = params.user_email    { count_q = count_q.bind(v); }
+        if let Some(ref v) = params.severity      { count_q = count_q.bind(v); }
+        if let Some(v)     = params.success       { count_q = count_q.bind(v); }
+        if let Some(v)     = bounds.to            { count_q = count_q.bind(v); }
+        Some(count_q.fetch_one(&state.pool).await?)
     } else {
-        format!("WHERE {}", conditions.join(" AND "))
+        None
     };
 
-    // Count total matching rows
-    let count_sql = format!("SELECT COUNT(*) FROM audit_logs {where_clause}");
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
-    if let Some(ref v) = params.event_type    { count_q = count_q.bind(v); }
-    if let Some(ref v) = params.resource_type { count_q = count_q.bind(v); }
-    if let Some(ref v) = params.user_email    { count_q = count_q.bind(v); }
-    if let Some(ref v) = params.severity      { count_q = count_q.bind(v); }
-    if let Some(v)     = params.success       { count_q = count_q.bind(v); }
-    if let Some(v)     = from_dt              { count_q = count_q.bind(v); }
-    if let Some(v)     = to_dt               { count_q = count_q.bind(v); }
-    let total: i64 = count_q.fetch_one(&state.pool).await?;
+    let mut data_conditions: Vec<String> = conditions;
+    let mut data_idx: i32 = idx;
+    if cursor_key.is_some() {
+        data_conditions.push(format!("(created_at, id) < (${data_idx}, ${})", data_idx + 1));
+        data_idx += 2;
+    }
+    let data_where = format!("WHERE {}", data_conditions.join(" AND "));
 
-    // Fetch page
     let data_sql = format!(
         "SELECT id, event_type, action, resource_type, resource_id, \
          resource_description, request_path, request_method, \
@@ -1751,23 +1883,37 @@ pub async fn get_audit_logs(
          changes, old_value, new_value, \
          status_code, success, error_message, \
          created_by, severity, created_at, expires_at \
-         FROM audit_logs {where_clause} \
-         ORDER BY created_at DESC \
-         LIMIT ${idx} OFFSET ${}",
-        idx + 1
+         FROM audit_logs {data_where} \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT ${data_idx} OFFSET ${}",
+        data_idx + 1
     );
 
-    let mut data_q = sqlx::query(&data_sql);
+    let mut data_q = sqlx::query(&data_sql).bind(bounds.effective_from);
     if let Some(ref v) = params.event_type    { data_q = data_q.bind(v); }
     if let Some(ref v) = params.resource_type { data_q = data_q.bind(v); }
     if let Some(ref v) = params.user_email    { data_q = data_q.bind(v); }
     if let Some(ref v) = params.severity      { data_q = data_q.bind(v); }
     if let Some(v)     = params.success       { data_q = data_q.bind(v); }
-    if let Some(v)     = from_dt              { data_q = data_q.bind(v); }
-    if let Some(v)     = to_dt               { data_q = data_q.bind(v); }
-    data_q = data_q.bind(limit).bind(offset);
+    if let Some(v)     = bounds.to            { data_q = data_q.bind(v); }
+    if let Some((created_at, id)) = cursor_key { data_q = data_q.bind(created_at).bind(id); }
+    data_q = data_q.bind(bounds.limit + 1).bind(bounds.offset);
 
-    let rows = data_q.fetch_all(&state.pool).await?;
+    let mut rows = data_q.fetch_all(&state.pool).await?;
+    let has_more = rows.len() as i64 > bounds.limit;
+    if has_more {
+        rows.truncate(bounds.limit as usize);
+    }
+
+    let next_cursor: Option<String> = if has_more {
+        rows.last().and_then(|row| {
+            let created_at = row.try_get::<DateTime<Utc>, _>("created_at").ok()?;
+            let id = row.try_get::<Uuid, _>("id").ok()?;
+            Some(encode_created_at_cursor(created_at, id))
+        })
+    } else {
+        None
+    };
 
     let entries: Vec<Value> = rows
         .iter()
@@ -1801,10 +1947,15 @@ pub async fn get_audit_logs(
         .collect();
 
     Ok(Json(json!({
-        "data":   entries,
-        "total":  total,
-        "limit":  limit,
-        "offset": offset,
+        "data":              entries,
+        "total":             total,
+        "limit":             bounds.limit,
+        "offset":            bounds.offset,
+        "has_more":          has_more,
+        "next_cursor":       next_cursor,
+        "retention_days":    bounds.retention_days,
+        "retention_cutoff":  bounds.retention_cutoff,
+        "retention_clamped": bounds.retention_clamped,
     })))
 }
 
@@ -1820,6 +1971,8 @@ pub struct AuditLogQueryParams {
     pub to:            Option<String>,
     pub limit:         Option<i64>,
     pub offset:        Option<i64>,
+    pub cursor:        Option<String>,
+    pub include_total: Option<bool>,
 }
 
 // ── Issue #673: Dedicated /v1/export/* endpoints ─────────────────────────────
@@ -2056,6 +2209,9 @@ pub async fn update_adaptive_pool_config(
     State(state): State<AppState>,
     Json(new_config): Json<crate::db_pool::adaptive::AdaptivePoolConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(e) = new_config.validate() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": e }))));
+    }
     state.adaptive_pool.apply_config(new_config).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;

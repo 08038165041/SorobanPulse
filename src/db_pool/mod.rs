@@ -26,7 +26,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{Executor, PgPool};
 use tracing::{info, warn};
 
-pub use adaptive::{AdaptivePoolConfig, AdaptivePoolStatus, AdaptiveTunerState};
+pub use adaptive::{
+    AdaptivePoolConfig, AdaptivePoolStatus, AdaptiveTunerEngine, AdaptiveTunerState, TuningAction,
+    TuningExplanation, TuningSnapshot,
+};
 pub use monitor::{PoolMonitorConfig, PoolStats};
 
 /// Connection-pool options, resolved once from [`crate::config::Config`].
